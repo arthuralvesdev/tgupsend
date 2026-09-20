@@ -2,11 +2,11 @@
 """
 Telegram Media Uploader v3.2
 =============================
-Correções v3.2:
-  - count() retornava tupla (709,) em vez de int → corrigido
-  - get_video_metadata() acessava lista como dict → corrigido
-  - Progresso de upload: atualiza a cada 10% ou a cada 5s, mostrando MB/s
-  - Confirmação visual no início: mostra quantos arquivos estão no banco
+Changes v3.2:
+  - count() returned tuple (709,) instead of int -> fixed
+  - get_video_metadata() accessed list as dict -> fixed
+  - Upload progress: updates every 10% or every 60s, showing MB/s
+  - Visual confirmation at startup: shows number of recorded files in DB
 """
 
 import os
@@ -58,7 +58,7 @@ def has_cryptg() -> bool:
 
 
 def format_bar(current: float, total: float, width: int = 20) -> str:
-    """Barra de progresso simples: [####----] 40.0%"""
+    """Simple progress bar: [####----] 40.0%"""
     ratio  = max(0.0, min(float(current) / max(float(total), 1), 1.0))
     filled = int(round(ratio * width))
     bar    = "#" * filled + "-" * (width - filled)
@@ -66,15 +66,15 @@ def format_bar(current: float, total: float, width: int = 20) -> str:
 
 
 # ─────────────────────────────────────────────
-# CONFIGURAÇÃO
+# CONFIGURATION
 # ─────────────────────────────────────────────
 def load_config(path: str = "config.json") -> dict:
     if not os.path.exists(path):
         default = {
-            "bot_token": "SEU_TOKEN_AQUI",
-            "chat_id": "SEU_CHAT_ID_AQUI",
-            "telegram_api_id": "SEU_API_ID",
-            "telegram_api_hash": "SEU_API_HASH",
+            "bot_token": "YOUR_BOT_TOKEN_HERE",
+            "chat_id": "YOUR_CHAT_ID_HERE",
+            "telegram_api_id": "YOUR_API_ID",
+            "telegram_api_hash": "YOUR_API_HASH",
             "telegram_session_name": "telegram_uploader",
             "watch_folder": "E:\\Downloads\\Media",
             "max_file_size_mb": 2000,
@@ -89,28 +89,28 @@ def load_config(path: str = "config.json") -> dict:
         }
         with open(path, "w", encoding="utf-8") as f:
             json.dump(default, f, indent=4, ensure_ascii=False)
-        logger.warning("'config.json' criado. Preencha as credenciais e rode novamente.")
+        logger.warning("'config.json' created. Please fill in credentials and run again.")
         sys.exit(0)
 
     with open(path, "r", encoding="utf-8") as f:
         cfg = json.load(f)
 
     for key in ("bot_token", "chat_id", "telegram_api_id", "telegram_api_hash", "watch_folder"):
-        if not cfg.get(key) or str(cfg[key]).startswith("SEU_"):
-            logger.error(f"Campo obrigatorio nao configurado: '{key}' em config.json")
+        if not cfg.get(key) or str(cfg[key]).startswith("YOUR_") or str(cfg[key]).startswith("SEU_"):
+            logger.error(f"Required field not configured: '{key}' in config.json")
             sys.exit(1)
 
     return cfg
 
 
 # ─────────────────────────────────────────────
-# BANCO DE DADOS
+# DATABASE
 # ─────────────────────────────────────────────
 class SentFilesDB:
     """
-    Rastreia arquivos enviados com SQLite.
-    Chave: SHA1 do caminho absoluto — idêntico ao código anterior,
-    garantindo que o histórico seja reconhecido ao reiniciar.
+    Tracks sent files using SQLite.
+    Key: SHA1 of absolute path — ensures previous upload history
+    is recognized upon restarting.
     """
 
     def __init__(self, db_file: str = "sent_files.db"):
@@ -134,7 +134,7 @@ class SentFilesDB:
             """)
             cols = {row[1] for row in conn.execute("PRAGMA table_info(sent_files)")}
             if "file_hash" not in cols:
-                logger.warning("Banco antigo detectado. Recriando tabela...")
+                logger.warning("Legacy database detected. Recreating table...")
                 conn.execute("DROP TABLE IF EXISTS sent_files")
                 conn.execute("""
                     CREATE TABLE sent_files (
@@ -164,15 +164,14 @@ class SentFilesDB:
                 )
 
     def count(self) -> int:
-        """Retorna o número de arquivos já enviados. CORRIGIDO: retorna int, não tupla."""
+        """Returns the number of files already sent."""
         with self._lock:
             with self._connect() as conn:
-                # fetchone() retorna (N,) — pegar [0] para obter o int
                 row = conn.execute("SELECT COUNT(*) FROM sent_files").fetchone()
                 return int(row[0]) if row else 0
 
     def list_sent_paths(self) -> List[str]:
-        """Lista todos os caminhos já enviados (para diagnóstico)."""
+        """Lists all sent file paths (for diagnostic purposes)."""
         with self._lock:
             with self._connect() as conn:
                 rows = conn.execute(
@@ -182,16 +181,16 @@ class SentFilesDB:
 
 
 # ─────────────────────────────────────────────
-# VERIFICAÇÃO DE ARQUIVO COMPLETO
+# FILE READINESS CHECKER
 # ─────────────────────────────────────────────
 class FileReadinessChecker:
     """
-    Garante que o arquivo está 100% gravado antes de processar/enviar.
+    Ensures that the file is fully written before processing/uploading.
 
-    Verificações em sequência:
-      1. Tamanho estável entre N leituras
-      2. mtime não recente
-      3. ffprobe consegue ler o container (detecta 'moov atom not found')
+    Sequential checks:
+      1. Size remains stable across N readings
+      2. mtime is not too recent
+      3. ffprobe successfully reads the container (detects 'moov atom not found')
     """
 
     FFPROBE         = "ffprobe"
@@ -220,12 +219,12 @@ class FileReadinessChecker:
             attempt += 1
             if self.is_ready(path):
                 if attempt > 1:
-                    logger.info(f"Arquivo pronto apos {attempt} verificacoes: {Path(path).name}")
+                    logger.info(f"File ready after {attempt} checks: {Path(path).name}")
                 return True
             size_mb = os.path.getsize(path) / 1024 / 1024 if os.path.exists(path) else 0
-            logger.info(f"Aguardando [{attempt}]: {Path(path).name} ({size_mb:.0f} MB) ...")
+            logger.info(f"Waiting [{attempt}]: {Path(path).name} ({size_mb:.0f} MB) ...")
             time.sleep(self.stable_secs)
-        logger.error(f"Timeout aguardando arquivo: {Path(path).name}")
+        logger.error(f"Timeout waiting for file: {Path(path).name}")
         return False
 
     def _size_stable(self, path: str) -> bool:
@@ -268,7 +267,7 @@ class FileReadinessChecker:
 
 
 # ─────────────────────────────────────────────
-# COMPRESSÃO DE VÍDEO
+# VIDEO COMPRESSION
 # ─────────────────────────────────────────────
 class VideoCompressor:
     FFMPEG   = "ffmpeg"
@@ -306,9 +305,9 @@ class VideoCompressor:
         for key in candidates:
             enc = VideoCompressor.GPU_ENCODERS[key]
             if enc["codec"] in available:
-                logger.info(f"GPU selecionada: {enc['label']} ({enc['codec']})")
+                logger.info(f"GPU selected: {enc['label']} ({enc['codec']})")
                 return key
-        logger.info("Nenhuma GPU disponivel. Usando CPU (libx264).")
+        logger.info("No GPU available. Using CPU (libx264).")
         return None
 
     @staticmethod
@@ -326,8 +325,7 @@ class VideoCompressor:
     @staticmethod
     def get_video_metadata(path: str) -> Optional[dict]:
         """
-        CORRIGIDO: stream era tratado como dict mas é uma lista.
-        Agora acessa corretamente stream[0].
+        Extracts stream metadata width, height, and duration.
         """
         try:
             r = subprocess.run(
@@ -341,7 +339,7 @@ class VideoCompressor:
             streams = data.get("streams") or []
             if not streams:
                 return None
-            stream = streams[0]   # ← CORREÇÃO: era data.get("streams") tratado como dict
+            stream = streams[0]
             dur    = float(data.get("format", {}).get("duration", 0) or 0)
             w      = int(stream.get("width") or 0)
             h      = int(stream.get("height") or 0)
@@ -349,7 +347,7 @@ class VideoCompressor:
                 return None
             return {"duration": dur, "width": w, "height": h}
         except Exception as e:
-            logger.debug(f"ffprobe metadata falhou: {e}")
+            logger.debug(f"ffprobe metadata extraction failed: {e}")
             return None
 
     @classmethod
@@ -418,7 +416,7 @@ class VideoCompressor:
                         except Exception:
                             pass
 
-                    # Loga a cada 10% de progresso OU a cada 30s
+                    # Logs every 10% of progress OR every 30s
                     if pct >= last_pct + 10 or (now - last_log) >= 30:
                         bar = format_bar(pct, 100)
                         logger.info(f"FFmpeg: {bar} {speed}x{eta_str}")
@@ -427,21 +425,21 @@ class VideoCompressor:
 
             proc.wait(timeout=10_800)
             if proc.returncode != 0:
-                logger.error("FFmpeg erro:\n" + "\n".join(err_lines[-20:]))
+                logger.error("FFmpeg error:\n" + "\n".join(err_lines[-20:]))
                 return False
             return True
         except subprocess.TimeoutExpired:
             proc.kill()
-            logger.error("Timeout na compressao (>3h).")
+            logger.error("Compression timeout (>3h).")
         except Exception as e:
-            logger.error(f"Erro no FFmpeg: {e}")
+            logger.error(f"FFmpeg error: {e}")
         return False
 
     @classmethod
     def compress(cls, input_path: str, target_mb: float = 1900,
                  output_dir: str = None, encoder: str = "auto") -> Optional[str]:
         if not cls.is_available():
-            logger.error("FFmpeg nao encontrado.")
+            logger.error("FFmpeg not found.")
             return None
 
         os.makedirs(cls.TEMP_DIR, exist_ok=True)
@@ -449,7 +447,7 @@ class VideoCompressor:
         output_path = os.path.join(out_dir, f"{Path(input_path).stem}_compressed.mp4")
         size_mb     = os.path.getsize(input_path) / (1024 ** 2)
 
-        logger.info(f"Compressao: {size_mb:.0f} MB → alvo {target_mb:.0f} MB")
+        logger.info(f"Compressing: {size_mb:.0f} MB -> target {target_mb:.0f} MB")
 
         gpu_key  = cls.detect_gpu_encoder(encoder)
         duration = cls.get_duration(input_path)
@@ -457,10 +455,10 @@ class VideoCompressor:
         if duration and duration > 0:
             target_bits = target_mb * 8 * (1024 ** 2)
             video_kbps  = max(400, int(((target_bits / duration) - 128_000) / 1000))
-            logger.info(f"Duracao: {duration:.0f}s | Bitrate: {video_kbps} kbps")
+            logger.info(f"Duration: {duration:.0f}s | Bitrate: {video_kbps} kbps")
         else:
             video_kbps = 1500
-            logger.warning("Duracao desconhecida. Bitrate padrao: 1500 kbps")
+            logger.warning("Unknown duration. Default bitrate: 1500 kbps")
 
         cmd = ([cls.FFMPEG, "-y", "-i", input_path]
                + cls._build_video_args(gpu_key, video_kbps)
@@ -468,7 +466,7 @@ class VideoCompressor:
         success = cls._run_ffmpeg(cmd, duration_secs=duration)
 
         if not success and gpu_key:
-            logger.warning("GPU falhou. Tentando CPU...")
+            logger.warning("GPU encoding failed. Retrying with CPU...")
             cmd = ([cls.FFMPEG, "-y", "-i", input_path]
                    + cls._build_video_args(None, video_kbps)
                    + ["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", output_path])
@@ -478,10 +476,10 @@ class VideoCompressor:
             return None
 
         out_mb = os.path.getsize(output_path) / (1024 ** 2)
-        logger.info(f"Compressao concluida: {out_mb:.0f} MB")
+        logger.info(f"Compression completed: {out_mb:.0f} MB")
 
         if out_mb >= target_mb:
-            logger.warning("Ainda acima do limite. Compressao agressiva (720p)...")
+            logger.warning("Still above limit. Applying aggressive compression (720p)...")
             return cls._compress_aggressive(output_path, out_dir, target_mb, gpu_key)
 
         return output_path
@@ -502,13 +500,13 @@ class VideoCompressor:
                + ["-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", output_path])
         if cls._run_ffmpeg(cmd, duration_secs=duration):
             out_mb = os.path.getsize(output_path) / (1024 ** 2)
-            logger.info(f"Compressao agressiva: {out_mb:.0f} MB")
+            logger.info(f"Aggressive compression completed: {out_mb:.0f} MB")
             return output_path
         return None
 
 
 # ─────────────────────────────────────────────
-# CLIENTE TELEGRAM
+# TELEGRAM CLIENT
 # ─────────────────────────────────────────────
 class TelegramMTProtoBot:
     SUPPORTED_IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
@@ -537,16 +535,16 @@ class TelegramMTProtoBot:
         try:
             self.client.start(bot_token=self.token)
             me = self.client.get_me()
-            logger.info(f"Bot conectado: @{getattr(me, 'username', '?')}")
+            logger.info(f"Bot connected: @{getattr(me, 'username', '?')}")
             if has_cryptg():
-                logger.info("cryptg ativo — upload acelerado (C nativo)")
+                logger.info("cryptg active — accelerated upload enabled (native C)")
             else:
-                logger.warning("cryptg NAO instalado. Execute: pipenv install cryptg")
-            logger.info(f"Upload workers: {self.upload_workers} conexoes paralelas")
+                logger.warning("cryptg NOT installed. Run: pip install cryptg")
+            logger.info(f"Upload workers: {self.upload_workers} parallel connections")
             self._connected = True
             return True
         except Exception as e:
-            logger.error(f"Sem conexao MTProto: {e}")
+            logger.error(f"No MTProto connection: {e}")
             return False
 
     def send_message(self, text: str) -> bool:
@@ -554,7 +552,7 @@ class TelegramMTProtoBot:
             self.client.send_message(self.chat_id, text)
             return True
         except Exception as e:
-            logger.error(f"Erro mensagem: {e}")
+            logger.error(f"Message sending error: {e}")
             return False
 
     def send_photo(self, path: str, caption: str = "") -> bool:
@@ -563,13 +561,13 @@ class TelegramMTProtoBot:
     def send_video(self, path: str, caption: str = "",
                    thumb_path: str = None, video_meta: dict = None) -> bool:
         size_mb = os.path.getsize(path) / (1024 ** 2)
-        logger.info(f"Enviando video: {os.path.basename(path)} ({size_mb:.0f} MB)")
+        logger.info(f"Uploading video: {os.path.basename(path)} ({size_mb:.0f} MB)")
         return self._send(path, caption=caption, force_document=False,
                           supports_streaming=True, thumb_path=thumb_path, video_meta=video_meta)
 
     def send_document(self, path: str, caption: str = "") -> bool:
         size_mb = os.path.getsize(path) / (1024 ** 2)
-        logger.info(f"Enviando documento: {os.path.basename(path)} ({size_mb:.0f} MB)")
+        logger.info(f"Uploading document: {os.path.basename(path)} ({size_mb:.0f} MB)")
         return self._send(path, caption=caption, force_document=True)
 
     def _send(self, path, caption, force_document,
@@ -586,14 +584,14 @@ class TelegramMTProtoBot:
         total_bytes = max(os.path.getsize(path), 1)
         basename    = os.path.basename(path)
 
-        # Estado do progresso — atualiza a cada 10% ou 60 segundos
+        # Progress tracking state — updates every 10% or every 60 seconds
         prog = {"last_pct": -1, "last_time": time.time(), "start_time": time.time()}
 
         def progress_callback(sent: int, total: int):
             now   = time.time()
             total = total or total_bytes
             pct   = int((max(sent, 0) / max(total, 1)) * 100)
-            # Só loga se avançou >= 10% ou passaram >= 60s
+            # Only log if progressed >= 10% or >= 60s elapsed
             if pct < prog["last_pct"] + 10 and (now - prog["last_time"]) < 60:
                 return
             elapsed = max(now - prog["start_time"], 0.001)
@@ -624,21 +622,21 @@ class TelegramMTProtoBot:
                 elapsed = time.time() - prog["start_time"]
                 speed   = total_bytes / max(elapsed, 0.001) / (1024 * 1024)
                 logger.info(
-                    f"Upload concluido: {basename} "
+                    f"Upload finished: {basename} "
                     f"{format_bar(total_bytes, total_bytes)} "
-                    f"| media {speed:.1f} MB/s"
+                    f"| avg {speed:.1f} MB/s"
                 )
                 return True
 
             except FloodWaitError as e:
-                logger.warning(f"FloodWait: aguardando {e.seconds}s...")
+                logger.warning(f"FloodWait: waiting {e.seconds}s...")
                 time.sleep(e.seconds + 5)
             except RPCError as e:
-                logger.error(f"Erro RPC '{basename}': {e}")
+                logger.error(f"RPC error '{basename}': {e}")
                 if attempt < 3:
                     time.sleep(15 * attempt)
             except Exception as e:
-                logger.error(f"Falha '{basename}': {e}")
+                logger.error(f"Failure '{basename}': {e}")
                 if attempt < 3:
                     time.sleep(15 * attempt)
 
@@ -659,7 +657,7 @@ class TelegramMTProtoBot:
 
 
 # ─────────────────────────────────────────────
-# MOTOR DE UPLOAD
+# UPLOAD ENGINE
 # ─────────────────────────────────────────────
 class MediaUploader:
     def __init__(self, cfg: dict):
@@ -684,62 +682,61 @@ class MediaUploader:
     def upload_folder(self, folder_path: str, relative_name: str = None):
         name    = relative_name or os.path.basename(folder_path)
         files   = self._list_media(folder_path)
-        # Filtra já enviados AQUI, logo antes de enviar
+        # Filter already sent files right before sending
         pending = [f for f in files if not self.db.is_sent(f)]
 
         if not pending:
-            logger.info(f"Pasta '{name}': todos ja enviados, pulando.")
+            logger.info(f"Folder '{name}': all files already sent, skipping.")
             return
 
         n_done = len(files) - len(pending)
         logger.info(
-            f"=== Pasta '{name}' | {len(pending)} pendente(s)"
-            + (f" | {n_done} ja enviado(s)" if n_done else "")
+            f"=== Folder '{name}' | {len(pending)} pending"
+            + (f" | {n_done} already sent" if n_done else "")
             + " ==="
         )
         self.bot.send_message(
-            f"📁 Enviando: {name}\n"
-            f"📊 {len(pending)} arquivo(s)"
-            + (f" ({n_done} ja enviado(s))" if n_done else "")
+            f"📁 Uploading: {name}\n"
+            f"📊 {len(pending)} file(s)"
+            + (f" ({n_done} already sent)" if n_done else "")
         )
         time.sleep(self.delay)
 
         for fp in pending:
-            # Verifica novamente logo antes de enviar (pode ter sido enviado
-            # por outra pasta se arquivo estiver em mais de um lugar)
+            # Double check right before sending
             if self.db.is_sent(fp):
-                logger.debug(f"Ja enviado (verificacao dupla): {os.path.basename(fp)}")
+                logger.debug(f"Already sent (double-check): {os.path.basename(fp)}")
                 continue
             self.upload_file(fp)
             time.sleep(self.delay)
 
-        logger.info(f"=== Pasta '{name}' concluida ===")
-        self.bot.send_message(f"✅ Concluida: {name}")
+        logger.info(f"=== Folder '{name}' completed ===")
+        self.bot.send_message(f"✅ Completed: {name}")
 
     def upload_file(self, path: str) -> bool:
         if self.db.is_sent(path):
-            logger.debug(f"Ja enviado: {os.path.basename(path)}")
+            logger.debug(f"Already sent: {os.path.basename(path)}")
             return True
 
         ftype = self.bot.file_type(path)
         if ftype == "unknown":
             return False
 
-        logger.info(f"Verificando integridade: {os.path.basename(path)}")
+        logger.info(f"Checking integrity: {os.path.basename(path)}")
         if not self.checker.wait_until_ready(path, max_wait_minutes=120):
-            logger.error(f"Arquivo nunca ficou pronto: {os.path.basename(path)}")
+            logger.error(f"File never stabilized: {os.path.basename(path)}")
             return False
 
-        logger.info(f"Enviando {ftype}: {os.path.basename(path)}")
+        logger.info(f"Uploading {ftype}: {os.path.basename(path)}")
         success = (self._send_image(path, os.path.basename(path))
                    if ftype == "image"
                    else self._send_video(path, os.path.basename(path)))
 
         if success:
             self.db.mark_sent(path)
-            logger.info(f"Enviado: {os.path.basename(path)}")
+            logger.info(f"Sent: {os.path.basename(path)}")
         else:
-            logger.error(f"Falha: {os.path.basename(path)}")
+            logger.error(f"Failed: {os.path.basename(path)}")
         return success
 
     def _send_image(self, path: str, caption: str) -> bool:
@@ -754,7 +751,7 @@ class MediaUploader:
         thumb_file  = None
 
         if size_mb >= self.max_mb:
-            logger.warning(f"Grande: {size_mb:.0f} MB >= {self.max_mb:.0f} MB. Comprimindo...")
+            logger.warning(f"Large file: {size_mb:.0f} MB >= {self.max_mb:.0f} MB. Compressing...")
             compressed = VideoCompressor.compress(
                 path, target_mb=self.target_mb, encoder=self.encoder
             )
@@ -762,12 +759,12 @@ class MediaUploader:
                 actual_path = compressed
                 temp_file   = compressed
             else:
-                logger.error(f"Compressao falhou: {os.path.basename(path)}")
+                logger.error(f"Compression failed: {os.path.basename(path)}")
                 return False
 
         final_mb = os.path.getsize(actual_path) / (1024 ** 2)
         if final_mb >= self.max_mb:
-            logger.error(f"Ainda grande apos compressao: {final_mb:.0f} MB. Nao enviado.")
+            logger.error(f"Still too large after compression: {final_mb:.0f} MB. Not sent.")
             return False
 
         video_meta = VideoCompressor.get_video_metadata(actual_path)
@@ -776,7 +773,7 @@ class MediaUploader:
         result = self.bot.send_video(actual_path, caption=caption,
                                      thumb_path=thumb_file, video_meta=video_meta)
         if not result:
-            logger.info("send_video falhou. Tentando send_document...")
+            logger.info("send_video failed. Trying send_document...")
             result = self.bot.send_document(actual_path, caption=caption)
 
         for tmp in (temp_file, thumb_file):
@@ -794,11 +791,11 @@ class MediaUploader:
             for entry in sorted(os.scandir(folder), key=lambda e: e.name.lower()):
                 if entry.is_file() and Path(entry.name).suffix.lower() in supported:
                     if entry.stat().st_size == 0:
-                        logger.warning(f"Vazio, ignorado: {entry.name}")
+                        logger.warning(f"Empty file, ignored: {entry.name}")
                         continue
                     files.append(entry.path)
         except PermissionError as e:
-            logger.error(f"Sem permissao: {folder}: {e}")
+            logger.error(f"Permission denied: {folder}: {e}")
         return files
 
 
@@ -837,7 +834,7 @@ class FolderTracker:
             rel = os.path.relpath(folder, self.watch_root)
             if rel == ".":
                 rel = os.path.basename(folder)
-            logger.info(f"Pasta pronta: '{rel}'")
+            logger.info(f"Folder ready: '{rel}'")
             self.uploader.upload_folder(folder, relative_name=rel)
 
     def _files_stable(self, folder: str) -> bool:
@@ -879,10 +876,10 @@ class FolderEventHandler(FileSystemEventHandler):
 
 
 # ─────────────────────────────────────────────
-# VARREDURA INICIAL
+# INITIAL SCAN
 # ─────────────────────────────────────────────
 def initial_scan(uploader: MediaUploader, watch_folder: str, tracker: FolderTracker):
-    logger.info("Iniciando varredura inicial...")
+    logger.info("Starting initial scan...")
     supported = TelegramMTProtoBot.SUPPORTED_IMAGES | TelegramMTProtoBot.SUPPORTED_VIDEOS
     total = skipped = 0
 
@@ -899,8 +896,8 @@ def initial_scan(uploader: MediaUploader, watch_folder: str, tracker: FolderTrac
 
     pending = total - skipped
     logger.info(
-        f"Varredura: {total} encontrado(s) | "
-        f"{skipped} ja enviado(s) | {pending} pendente(s)."
+        f"Scan: {total} found | "
+        f"{skipped} already sent | {pending} pending."
     )
 
 
@@ -916,18 +913,18 @@ def main():
     watch_folder = os.path.abspath(cfg["watch_folder"])
     os.makedirs(watch_folder, exist_ok=True)
 
-    logger.info(f"Pasta monitorada: {watch_folder}")
+    logger.info(f"Monitored folder: {watch_folder}")
     logger.info(f"Chat ID         : {cfg['chat_id']}")
 
     uploader = MediaUploader(cfg)
 
     if not uploader.bot.check_connection():
-        logger.error("Sem conexao com Telegram.")
+        logger.error("No Telegram connection.")
         sys.exit(1)
 
-    # Mostra quantos arquivos já estão no banco — confirma que o histórico foi lido
+    # Show how many files are already in the database — confirms history was loaded
     n_sent = uploader.db.count()
-    logger.info(f"Banco de dados: {n_sent} arquivo(s) ja registrado(s). Upload retoma de onde parou.")
+    logger.info(f"Database: {n_sent} file(s) recorded. Upload resumes where it left off.")
 
     tracker = FolderTracker(
         uploader=uploader,
@@ -943,22 +940,22 @@ def main():
     observer.schedule(handler, watch_folder, recursive=True)
     observer.start()
 
-    logger.info("Monitoramento ativo. Ctrl+C para sair.")
+    logger.info("Monitoring active. Press Ctrl+C to exit.")
 
     try:
         while True:
             tracker.tick()
             time.sleep(1)
             if not observer.is_alive():
-                logger.warning("Observer parou. Reiniciando...")
+                logger.warning("Observer stopped. Restarting...")
                 observer.start()
     except KeyboardInterrupt:
-        logger.info("Encerrando...")
+        logger.info("Shutting down...")
     finally:
         observer.stop()
         observer.join()
         uploader.bot.close()
-        logger.info("Encerrado.")
+        logger.info("Stopped.")
 
 
 if __name__ == "__main__":
