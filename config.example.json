@@ -1,0 +1,18 @@
+{
+    "bot_token": "SEU_BOT_TOKEN_AQUI",
+    "chat_id": "-1001234567890",
+    "telegram_api_id": "SEU_API_ID",
+    "telegram_api_hash": "SEU_API_HASH",
+    "telegram_session_name": "telegram_uploader",
+    "watch_folder": "C:\\caminho\\para\\pasta",
+    "max_file_size_mb": 2000,
+    "target_size_mb": 1980,
+    "encoder": "nvenc",
+    "db_file": "sent_files.db",
+    "folder_idle_seconds": 0,
+    "file_stable_seconds": 5,
+    "delay_between_uploads": 2,
+    "request_timeout": 300,
+    "upload_workers": 4,
+    "file_stable_checks": 3
+}
