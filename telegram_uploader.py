@@ -657,6 +657,17 @@ class TelegramMTProtoBot:
 
 
 # ─────────────────────────────────────────────
+# IGNORED FOLDERS RULE
+# ─────────────────────────────────────────────
+IGNORED_FOLDER_NAMES = {"screens"}
+
+
+def is_ignored_path(path: str) -> bool:
+    """Returns True if the folder itself or any parent directory is named 'Screens'."""
+    return any(part.lower() in IGNORED_FOLDER_NAMES for part in Path(path).parts)
+
+
+# ─────────────────────────────────────────────
 # UPLOAD ENGINE
 # ─────────────────────────────────────────────
 class MediaUploader:
@@ -680,6 +691,10 @@ class MediaUploader:
         self.encoder   = cfg.get("encoder", "auto")
 
     def upload_folder(self, folder_path: str, relative_name: str = None):
+        if is_ignored_path(folder_path):
+            logger.info(f"Skipping folder '{folder_path}' (ignored by rule: 'Screens').")
+            return
+
         name    = relative_name or os.path.basename(folder_path)
         files   = self._list_media(folder_path)
         # Filter already sent files right before sending
@@ -714,6 +729,10 @@ class MediaUploader:
         self.bot.send_message(f"✅ Completed: {name}")
 
     def upload_file(self, path: str) -> bool:
+        if is_ignored_path(path):
+            logger.debug(f"Skipping file '{path}' (inside ignored folder rule: 'Screens').")
+            return False
+
         if self.db.is_sent(path):
             logger.debug(f"Already sent: {os.path.basename(path)}")
             return True
@@ -813,6 +832,8 @@ class FolderTracker:
         self._pending    = {}
 
     def notify(self, path: str):
+        if is_ignored_path(path):
+            return
         folder = os.path.dirname(path)
         with self._lock:
             self._pending[folder] = time.time()
@@ -829,7 +850,7 @@ class FolderTracker:
                     else:
                         self._pending[folder] = now
         for folder in ready:
-            if not os.path.isdir(folder):
+            if not os.path.isdir(folder) or is_ignored_path(folder):
                 continue
             rel = os.path.relpath(folder, self.watch_root)
             if rel == ".":
@@ -871,6 +892,8 @@ class FolderEventHandler(FileSystemEventHandler):
             self._handle(event.src_path)
 
     def _handle(self, path: str):
+        if is_ignored_path(path):
+            return
         if Path(path).suffix.lower() in self.SUPPORTED:
             self.tracker.notify(path)
 
@@ -884,6 +907,10 @@ def initial_scan(uploader: MediaUploader, watch_folder: str, tracker: FolderTrac
     total = skipped = 0
 
     for root, dirs, files in os.walk(watch_folder):
+        # Prune ignored folders so os.walk doesn't even enter them
+        dirs[:] = [d for d in dirs if d.lower() not in IGNORED_FOLDER_NAMES]
+        if is_ignored_path(root):
+            continue
         dirs.sort()
         for fname in sorted(files):
             if Path(fname).suffix.lower() in supported:
