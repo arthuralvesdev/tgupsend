@@ -1,0 +1,55 @@
+"""
+Unit tests for SettingsDialog.
+"""
+
+import sys
+import unittest
+from PySide6.QtWidgets import QApplication
+
+from tgupsend.gui.settings_dialog import SettingsDialog
+
+
+app = QApplication.instance() or QApplication(sys.argv)
+
+
+class TestSettingsDialog(unittest.TestCase):
+
+    def setUp(self):
+        self.sample_cfg = {
+            "bot_token": "123456:SAMPLE",
+            "chat_id": "-100123456789",
+            "telegram_api_id": 987654,
+            "telegram_api_hash": "abcdef",
+            "telegram_session_name": "uploader_test",
+            "watch_folder": "/tmp/monitor",
+            "encoder": "nvenc",
+            "upload_workers": 8,
+        }
+        self.dialog = SettingsDialog(self.sample_cfg)
+
+    def tearDown(self):
+        self.dialog.close()
+
+    def test_dialog_loads_config(self):
+        data = self.dialog.get_config_dict()
+        self.assertEqual(data["bot_token"], "123456:SAMPLE")
+        self.assertEqual(data["chat_id"], "-100123456789")
+        self.assertEqual(data["telegram_api_id"], "987654")
+        self.assertEqual(data["telegram_api_hash"], "abcdef")
+        self.assertEqual(data["watch_folder"], "/tmp/monitor")
+        self.assertEqual(data["encoder"], "nvenc")
+        self.assertEqual(data["upload_workers"], 8)
+
+    def test_dialog_field_mutation(self):
+        self.dialog.input_watch_folder.setText("/tmp/new_folder")
+        self.dialog.spin_workers.setValue(12)
+        self.dialog.combo_encoder.setCurrentText("cpu")
+
+        data = self.dialog.get_config_dict()
+        self.assertEqual(data["watch_folder"], "/tmp/new_folder")
+        self.assertEqual(data["upload_workers"], 12)
+        self.assertEqual(data["encoder"], "cpu")
+
+
+if __name__ == "__main__":
+    unittest.main()
