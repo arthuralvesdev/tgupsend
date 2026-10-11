@@ -218,12 +218,32 @@ cp config.example.json config.json
 
 ## ▶️ How to Run
 
-### Direct Execution
+### 1. Native Desktop GUI
 
-To run in the foreground:
+To launch the cross-platform PySide6 graphical interface (Windows, macOS, Linux):
+
+```bash
+python gui_uploader.py
+# or
+python -m tgupsend
+```
+
+**GUI Features:**
+- 📊 **Real-Time Telemetry:** Live upload speed (MB/s), visual progress bar, ETA, and active FFmpeg video transcoding details.
+- ⚙️ **Settings Dialog:** Visual form to manage Telegram credentials, folder picker dialog, and instant connection test button.
+- 🛎️ **System Tray Integration:** Minimizes cleanly to tray while continuing background monitoring; right-click menu to pause, resume, or restore.
+- 📜 **Activity History & Live Logs:** View historical uploads queried directly from SQLite, along with a live streaming colorized log console.
+
+---
+
+### 2. Command-Line Interface (CLI)
+
+To run in headless or terminal mode:
 
 ```bash
 python telegram_uploader.py
+# or
+python -m tgupsend --cli
 ```
 
 Startup sequence:
@@ -233,7 +253,6 @@ Startup sequence:
 4. Starts initial background scan to process any existing unuploaded media.
 5. Starts filesystem watcher (`watchdog`).
 6. Graceful shutdown on `Ctrl+C`.
-
 ---
 
 ### Running as a Linux Systemd Service

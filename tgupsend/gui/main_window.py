@@ -10,8 +10,9 @@ from datetime import datetime
 from typing import Dict, Any, Optional
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor, QTextCursor
+from PySide6.QtGui import QColor, QTextCursor, QCloseEvent
 from PySide6.QtWidgets import (
+    QApplication,
     QMainWindow,
     QWidget,
     QVBoxLayout,
@@ -28,13 +29,14 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QStatusBar,
     QMessageBox,
+    QSystemTrayIcon,
 )
 
 from tgupsend.core.config import load_config, save_config
 from tgupsend.core.db import SentFilesDB
 from tgupsend.gui.worker import EngineWorker
 from tgupsend.gui.settings_dialog import SettingsDialog
-
+from tgupsend.gui.tray import AppTrayIcon, create_default_app_icon
 
 class MainWindow(QMainWindow):
     """Main desktop window for monitoring and controlling tgupsend."""
@@ -50,12 +52,14 @@ class MainWindow(QMainWindow):
 
         self.worker = EngineWorker(self.cfg, parent=self)
         self.db = SentFilesDB(self.cfg.get("db_file", "sent_files.db"))
+        self.tray: Optional[AppTrayIcon] = None
+        self._allow_close = False
 
+        self.setWindowIcon(create_default_app_icon())
         self._init_ui()
         self._connect_signals()
         self._refresh_history_table()
         self._update_status_display("idle", "Not started")
-
     def _init_ui(self) -> None:
         central = QWidget(self)
         self.setCentralWidget(central)
@@ -309,6 +313,8 @@ class MainWindow(QMainWindow):
         self.btn_pause.setText("Resume" if is_paused else "Pause")
         self.btn_stop.setEnabled(is_running)
 
+        if self.tray is not None:
+            self.tray.set_engine_state(is_running, is_paused)
     def _on_status_changed(self, status: str, data: dict) -> None:
         self._update_status_display(status, status.capitalize())
 
@@ -330,9 +336,13 @@ class MainWindow(QMainWindow):
         self.bar_upload.setValue(100)
         self.lbl_upload_stats.setText("Completed")
         self._refresh_history_table()
+        if self.tray is not None and self.tray.isVisible():
+            self.tray.notify("Upload Complete", f"{filename} uploaded successfully.")
 
     def _on_upload_failed(self, path: str, filename: str) -> None:
         self.lbl_upload_stats.setText("<font color='red'>Upload failed</font>")
+        if self.tray is not None and self.tray.isVisible():
+            self.tray.notify("Upload Failed", f"Failed to upload {filename}", QSystemTrayIcon.Warning)
 
     def _on_compression_started(self, path: str, filename: str, size_mb: float, target_mb: float) -> None:
         self.lbl_comp_file.setText(f"{filename} ({size_mb:.0f} MB -> target {target_mb:.0f} MB)")
@@ -384,3 +394,37 @@ class MainWindow(QMainWindow):
         if reply == QMessageBox.Yes:
             self.db.clear()
             self._refresh_history_table()
+    def set_tray_icon(self, tray: AppTrayIcon) -> None:
+        self.tray = tray
+        self.tray.request_show_window.connect(self._restore_from_tray)
+        self.tray.request_toggle_pause.connect(self._on_pause_clicked)
+        self.tray.request_open_settings.connect(self._on_settings_clicked)
+        self.tray.request_quit.connect(self.force_quit)
+
+    def _restore_from_tray(self) -> None:
+        self.show()
+        self.setWindowState(self.windowState() & ~Qt.WindowMinimized | Qt.WindowActive)
+        self.activateWindow()
+        self.raise_()
+
+    def force_quit(self) -> None:
+        self._allow_close = True
+        self.worker.stop()
+        if self.tray is not None:
+            self.tray.hide()
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if not self._allow_close and self.tray is not None and self.tray.isVisible():
+            event.ignore()
+            self.hide()
+            self.tray.notify(
+                "tgupsend Running in Background",
+                "The uploader is running minimized in the system tray. Use the tray menu to open or quit.",
+            )
+        else:
+            self.worker.stop()
+            event.accept()
