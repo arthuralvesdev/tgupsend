@@ -45,11 +45,16 @@ class TelegramMTProtoBot:
     ):
         self.token = str(token).strip()
         self.chat_id = self._norm(chat_id)
-        self.api_id = int(str(api_id).strip())
+        try:
+            self.api_id = int(str(api_id).strip())
+        except (ValueError, TypeError):
+            self.api_id = 0
         self.api_hash = str(api_hash).strip()
         self.upload_workers = int(upload_workers)
         self._connected = False
-        self.client = TelegramClient(session_name, self.api_id, self.api_hash)
+        client_api_id = self.api_id if self.api_id > 0 else 1
+        client_api_hash = self.api_hash or "dummy"
+        self.client = TelegramClient(session_name, client_api_id, client_api_hash)
 
     @staticmethod
     def _norm(chat_id: Any) -> Any:
@@ -59,6 +64,9 @@ class TelegramMTProtoBot:
             return str(chat_id).strip()
 
     def check_connection(self) -> bool:
+        if self.api_id <= 0 or not self.token or self.token.startswith("YOUR_") or self.token.startswith("SEU_"):
+            logger.error("Invalid or unconfigured Telegram credentials.")
+            return False
         try:
             self.client.start(bot_token=self.token)
             me = self.client.get_me()
