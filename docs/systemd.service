@@ -1,0 +1,28 @@
+[Unit]
+Description=Telegram Media Uploader (tgupsend)
+Documentation=https://github.com/arthuralvesdev/tgupsend
+After=network.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=arthur
+Group=arthur
+WorkingDirectory=/home/arthur/tgupsend
+ExecStart=/home/arthur/tgupsend/.venv/bin/python /home/arthur/tgupsend/telegram_uploader.py
+
+# Restart policy on failure
+Restart=on-failure
+RestartSec=10
+
+# Logging to system journal
+StandardOutput=journal
+StandardError=journal
+
+# Process security and environment
+Environment=PYTHONUNBUFFERED=1
+TimeoutStopSec=30
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target
