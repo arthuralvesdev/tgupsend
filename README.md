@@ -220,12 +220,32 @@ cp config.example.json config.json
 
 ## ▶️ Como Executar
 
-### Execução Direta
+### 1. Interface Gráfica Desktop (GUI)
 
-Para iniciar o monitoramento em primeiro plano:
+Para iniciar a interface gráfica nativa (Windows, macOS e Linux):
+
+```bash
+python gui_uploader.py
+# ou
+python -m tgupsend
+```
+
+**Recursos da GUI:**
+- 📊 **Dashboard em Tempo Real:** Telemetria de upload (progresso, MB/s, ETA) e transcodificação FFmpeg.
+- ⚙️ **Diálogo de Configuração:** Gerenciamento visual de credenciais, seletor de pastas e botão para testar a conexão com o Telegram.
+- 🛎️ **Bandeja do Sistema (System Tray):** Minimiza para a bandeja e continua operando em background; menu de contexto com opções para pausar, retomar ou restaurar.
+- 📜 **Histórico & Logs:** Consulta em tempo real aos registros de envio no banco SQLite e console de logs coloridos.
+
+---
+
+### 2. Linha de Comando (CLI)
+
+Para iniciar o monitoramento em modo terminal / servidor:
 
 ```bash
 python telegram_uploader.py
+# ou
+python -m tgupsend --cli
 ```
 
 O ciclo de inicialização executará os seguintes passos:
@@ -235,7 +255,6 @@ O ciclo de inicialização executará os seguintes passos:
 4. Inicialização da **varredura inicial** em background para identificar arquivos pendentes.
 5. Início do observador de eventos do sistema de arquivos (`watchdog`).
 6. Encerramento gracioso ao pressionar `Ctrl+C`.
-
 ---
 
 ### Execução como Serviço no Linux (systemd)

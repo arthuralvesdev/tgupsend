@@ -1,0 +1,107 @@
+"""
+System tray integration and native OS notifications for tgupsend.
+Supports Windows, macOS, and Linux system trays.
+"""
+
+from __future__ import annotations
+
+from typing import Optional
+
+from PySide6.QtCore import Qt, Signal, QPoint
+from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor, QPolygon
+from PySide6.QtWidgets import (
+    QSystemTrayIcon,
+    QMenu,
+    QWidget,
+)
+
+
+def create_default_app_icon(size: int = 64) -> QIcon:
+    """Generates a standalone crisp Telegram-blue icon programmatically."""
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.transparent)
+
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+
+    # Blue circle
+    painter.setBrush(QColor("#2481CC"))
+    painter.setPen(Qt.NoPen)
+    painter.drawEllipse(2, 2, size - 4, size - 4)
+
+    # White paper plane icon
+    painter.setBrush(QColor("#FFFFFF"))
+    # Coordinates normalized for 64x64
+    poly = QPolygon([
+        QPoint(int(size * 0.22), int(size * 0.48)),
+        QPoint(int(size * 0.78), int(size * 0.26)),
+        QPoint(int(size * 0.46), int(size * 0.74)),
+        QPoint(int(size * 0.42), int(size * 0.54)),
+    ])
+    painter.drawPolygon(poly)
+    painter.end()
+
+    return QIcon(pixmap)
+
+
+class AppTrayIcon(QSystemTrayIcon):
+    """System tray icon with context menu and native toast notifications."""
+
+    request_show_window = Signal()
+    request_toggle_pause = Signal()
+    request_open_settings = Signal()
+    request_quit = Signal()
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(create_default_app_icon(), parent)
+        self.setToolTip("tgupsend — Telegram Media Uploader")
+
+        self.menu = QMenu(parent)
+        self._init_menu()
+        self.setContextMenu(self.menu)
+
+        self.activated.connect(self._on_activated)
+
+    def _init_menu(self) -> None:
+        self.action_show = self.menu.addAction("Open Dashboard")
+        self.action_show.triggered.connect(self.request_show_window.emit)
+
+        self.action_status = self.menu.addAction("Status: Idle")
+        self.action_status.setEnabled(False)
+
+        self.menu.addSeparator()
+
+        self.action_pause = self.menu.addAction("Pause Uploads")
+        self.action_pause.triggered.connect(self.request_toggle_pause.emit)
+
+        self.action_settings = self.menu.addAction("Settings...")
+        self.action_settings.triggered.connect(self.request_open_settings.emit)
+
+        self.menu.addSeparator()
+
+        self.action_quit = self.menu.addAction("Quit tgupsend")
+        self.action_quit.triggered.connect(self.request_quit.emit)
+
+    def set_engine_state(self, is_running: bool, is_paused: bool) -> None:
+        """Updates tray menu labels according to engine status."""
+        if not is_running:
+            self.action_status.setText("Status: Stopped")
+            self.action_pause.setEnabled(False)
+            self.action_pause.setText("Pause Uploads")
+        elif is_paused:
+            self.action_status.setText("Status: Paused")
+            self.action_pause.setEnabled(True)
+            self.action_pause.setText("Resume Uploads")
+        else:
+            self.action_status.setText("Status: Running")
+            self.action_pause.setEnabled(True)
+            self.action_pause.setText("Pause Uploads")
+
+    def notify(self, title: str, message: str, icon: QSystemTrayIcon.MessageIcon = QSystemTrayIcon.Information) -> None:
+        """Dispatches native desktop toast notification."""
+        if self.supportsMessages():
+            self.showMessage(title, message, icon, 4000)
+
+    def _on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self.request_show_window.emit()
