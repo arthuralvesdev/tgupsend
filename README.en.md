@@ -254,6 +254,30 @@ Startup sequence:
 5. Starts filesystem watcher (`watchdog`).
 6. Graceful shutdown on `Ctrl+C`.
 ---
+### 3. Standalone Windows Executable (`.exe`)
+
+You can bundle `tgupsend` into a single standalone Windows executable with no Python installation required for end-users:
+
+- **Via Automated Build Scripts:**
+  ```cmd
+  :: Command Prompt (CMD):
+  build_windows.bat
+
+  :: PowerShell:
+  .\build_windows.ps1
+  ```
+  The single-file executable will be produced in `dist\tgupsend.exe`.
+
+- **Via PyInstaller Directly:**
+  ```cmd
+  pip install pyinstaller
+  pyinstaller --clean tgupsend.spec
+  ```
+
+- **Via GitHub Actions (Cloud CI):**
+  The repository includes `.github/workflows/build-exe.yml`, which compiles `tgupsend.exe` automatically on a `windows-latest` runner on every release tag or via manual trigger (*Actions* tab in GitHub).
+
+---
 
 ### Running as a Linux Systemd Service
 
