@@ -256,6 +256,30 @@ O ciclo de inicialização executará os seguintes passos:
 5. Início do observador de eventos do sistema de arquivos (`watchdog`).
 6. Encerramento gracioso ao pressionar `Ctrl+C`.
 ---
+### 3. Gerando Executável para Windows (`.exe` Standalone)
+
+Você pode compilar o `tgupsend` em um arquivo executável único para Windows, sem necessidade de instalar o Python na máquina final:
+
+- **Via Script Automático:**
+  ```cmd
+  :: No Prompt de Comando (CMD):
+  build_windows.bat
+
+  :: Ou no PowerShell:
+  .\build_windows.ps1
+  ```
+  O executável standalone será gerado em `dist\tgupsend.exe`.
+
+- **Via PyInstaller Manual:**
+  ```cmd
+  pip install pyinstaller
+  pyinstaller --clean tgupsend.spec
+  ```
+
+- **Via GitHub Actions (Compilação Automática na Nuvem):**
+  O repositório inclui o workflow `.github/workflows/build-exe.yml`, que compila o binário automaticamente em runners `windows-latest` na nuvem a cada release ou disparo manual (aba *Actions* do GitHub).
+
+---
 
 ### Execução como Serviço no Linux (systemd)
 
