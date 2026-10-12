@@ -1,0 +1,64 @@
+"""
+Desktop application launcher and runtime lifecycle management.
+Configures Qt application, dark styling, system tray, and main window.
+"""
+
+from __future__ import annotations
+
+import sys
+from typing import Optional
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QPalette, QColor
+from PySide6.QtWidgets import QApplication
+
+from tgupsend.gui.tray import create_default_app_icon, AppTrayIcon
+from tgupsend.gui.main_window import MainWindow
+
+
+def apply_dark_theme(app: QApplication) -> None:
+    """Applies a clean, modern cross-platform dark palette to the Qt application."""
+    app.setStyle("Fusion")
+
+    palette = QPalette()
+    palette.setColor(QPalette.Window, QColor(36, 36, 36))
+    palette.setColor(QPalette.WindowText, QColor(220, 220, 220))
+    palette.setColor(QPalette.Base, QColor(25, 25, 25))
+    palette.setColor(QPalette.AlternateBase, QColor(36, 36, 36))
+    palette.setColor(QPalette.ToolTipBase, QColor(255, 255, 255))
+    palette.setColor(QPalette.ToolTipText, QColor(255, 255, 255))
+    palette.setColor(QPalette.Text, QColor(220, 220, 220))
+    palette.setColor(QPalette.Button, QColor(48, 48, 48))
+    palette.setColor(QPalette.ButtonText, QColor(220, 220, 220))
+    palette.setColor(QPalette.BrightText, Qt.red)
+    palette.setColor(QPalette.Link, QColor(42, 130, 218))
+    palette.setColor(QPalette.Highlight, QColor(36, 129, 204))
+    palette.setColor(QPalette.HighlightedText, Qt.white)
+    palette.setColor(QPalette.Disabled, QPalette.Text, QColor(128, 128, 128))
+    palette.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(128, 128, 128))
+
+    app.setPalette(palette)
+
+
+def run_gui(config_path: str = "config.json", start_minimized: bool = False) -> int:
+    """Initializes Qt runtime and starts main GUI loop."""
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication(sys.argv)
+
+    app.setApplicationName("tgupsend")
+    app.setApplicationDisplayName("Telegram Media Uploader")
+    app.setOrganizationName("tgupsend")
+    app.setWindowIcon(create_default_app_icon())
+
+    apply_dark_theme(app)
+
+    window = MainWindow(config_path=config_path)
+    tray = AppTrayIcon(parent=window)
+    tray.show()
+    window.set_tray_icon(tray)
+
+    if not start_minimized:
+        window.show()
+
+    return app.exec()

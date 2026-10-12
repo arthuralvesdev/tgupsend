@@ -1,0 +1,107 @@
+"""
+Unit tests and smoke validation for tgupsend core modules.
+"""
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from tgupsend.core.events import EventEmitter, EventType, Event
+from tgupsend.core.config import validate_config, load_config, save_config, DEFAULT_CONFIG
+from tgupsend.core.db import SentFilesDB
+from tgupsend.core.readiness import FileReadinessChecker
+from tgupsend.core.compressor import format_bar
+from tgupsend.core.engine import is_ignored_path
+
+
+class TestCoreModules(unittest.TestCase):
+
+    def test_event_emitter(self):
+        emitter = EventEmitter()
+        received = []
+
+        def on_event(ev: Event):
+            received.append(ev)
+
+        emitter.subscribe(on_event, EventType.UPLOAD_STARTED)
+        emitter.emit(EventType.UPLOAD_STARTED, filename="photo.jpg")
+        emitter.emit(EventType.UPLOAD_FINISHED, filename="photo.jpg")
+
+        self.assertEqual(len(received), 1)
+        self.assertEqual(received[0].type, EventType.UPLOAD_STARTED)
+        self.assertEqual(received[0].get("filename"), "photo.jpg")
+
+        # Wildcard subscriber
+        wildcard_events = []
+        emitter.subscribe(lambda ev: wildcard_events.append(ev), None)
+        emitter.emit(EventType.STATUS_CHANGED, status="running")
+        self.assertEqual(len(wildcard_events), 1)
+        self.assertEqual(wildcard_events[0].get("status"), "running")
+
+    def test_sent_files_db(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "test.db")
+            db = SentFilesDB(db_path)
+
+            test_file = os.path.join(tmpdir, "sample.mp4")
+            Path(test_file).touch()
+
+            self.assertFalse(db.is_sent(test_file))
+            self.assertEqual(db.count(), 0)
+
+            db.mark_sent(test_file)
+            self.assertTrue(db.is_sent(test_file))
+            self.assertEqual(db.count(), 1)
+
+            recent = db.list_recent(limit=10)
+            self.assertEqual(len(recent), 1)
+            self.assertEqual(recent[0]["filename"], "sample.mp4")
+
+            db.clear()
+            self.assertFalse(db.is_sent(test_file))
+            self.assertEqual(db.count(), 0)
+
+    def test_config_validation(self):
+        # Default placeholder config should report errors
+        errors = validate_config(DEFAULT_CONFIG)
+        self.assertTrue(len(errors) > 0)
+
+        # Valid config
+        valid_cfg = {
+            "bot_token": "123456:ABC-DEF",
+            "chat_id": "-100123456",
+            "telegram_api_id": 999999,
+            "telegram_api_hash": "abcdef123456",
+            "watch_folder": "/valid/path",
+        }
+        self.assertEqual(len(validate_config(valid_cfg)), 0)
+
+    def test_ignored_path_rule(self):
+        self.assertTrue(is_ignored_path("watch/Screens/img.png"))
+        self.assertTrue(is_ignored_path("watch/screens/subfolder/vid.mp4"))
+        self.assertTrue(is_ignored_path("watch/SCREENS"))
+        self.assertFalse(is_ignored_path("watch/Vacation/img.png"))
+        self.assertFalse(is_ignored_path("watch/MyScreenshots/img.png"))
+
+    def test_readiness_checker(self):
+        checker = FileReadinessChecker(stable_secs=0.01, checks=2)
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(b"content")
+            fname = f.name
+
+        try:
+            self.assertTrue(checker._size_stable(fname))
+        finally:
+            if os.path.exists(fname):
+                os.remove(fname)
+
+    def test_format_bar(self):
+        bar_0 = format_bar(0, 100, width=10)
+        self.assertIn("0.0%", bar_0)
+        bar_100 = format_bar(100, 100, width=10)
+        self.assertIn("100.0%", bar_100)
+
+
+if __name__ == "__main__":
+    unittest.main()
