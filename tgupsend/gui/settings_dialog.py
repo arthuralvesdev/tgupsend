@@ -135,6 +135,10 @@ class SettingsDialog(QDialog):
         self.input_db_file = QLineEdit()
         layout.addRow("SQLite Database File:", self.input_db_file)
 
+        self.input_ignored_folders = QLineEdit()
+        self.input_ignored_folders.setPlaceholderText("Screens, temp, .git, previews (comma-separated)")
+        layout.addRow("Ignored Folder Names:", self.input_ignored_folders)
+
     def _setup_performance_tab(self) -> None:
         layout = QFormLayout(self.tab_performance)
 
@@ -188,6 +192,11 @@ class SettingsDialog(QDialog):
 
         self.input_watch_folder.setText(str(self.cfg.get("watch_folder", "")))
         self.input_db_file.setText(str(self.cfg.get("db_file", "sent_files.db")))
+        raw_ignored = self.cfg.get("ignored_folders", ["Screens"])
+        if isinstance(raw_ignored, (list, tuple)):
+            self.input_ignored_folders.setText(", ".join(raw_ignored))
+        else:
+            self.input_ignored_folders.setText(str(raw_ignored))
 
         encoder_idx = self.combo_encoder.findText(str(self.cfg.get("encoder", "auto")))
         if encoder_idx >= 0:
@@ -212,6 +221,7 @@ class SettingsDialog(QDialog):
             "telegram_session_name": self.input_session_name.text().strip() or "telegram_uploader",
             "watch_folder": self.input_watch_folder.text().strip(),
             "db_file": self.input_db_file.text().strip() or "sent_files.db",
+            "ignored_folders": [f.strip() for f in self.input_ignored_folders.text().split(",") if f.strip()] or ["Screens"],
             "encoder": self.combo_encoder.currentText(),
             "max_file_size_mb": float(self.spin_max_mb.value()),
             "target_size_mb": float(self.spin_target_mb.value()),

@@ -17,6 +17,7 @@ from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 
 from tgupsend.core.events import EventEmitter, EventType
+from tgupsend.core.config import get_ignored_folders
 from tgupsend.core.db import SentFilesDB
 from tgupsend.core.readiness import FileReadinessChecker
 from tgupsend.core.compressor import VideoCompressor
@@ -25,12 +26,11 @@ from tgupsend.core.client import TelegramMTProtoBot
 
 logger = logging.getLogger("TelegramUploader")
 
-IGNORED_FOLDER_NAMES = {"screens"}
 
-
-def is_ignored_path(path: str) -> bool:
-    """Returns True if the folder itself or any parent directory is named 'Screens'."""
-    return any(part.lower() in IGNORED_FOLDER_NAMES for part in Path(path).parts)
+def is_ignored_path(path: str, ignored_folders: Optional[Set[str]] = None) -> bool:
+    """Returns True if the folder itself or any parent directory is in ignored_folders."""
+    ignored = ignored_folders if ignored_folders is not None else {"screens"}
+    return any(part.lower() in ignored for part in Path(path).parts)
 
 
 class MediaUploader:
@@ -45,6 +45,7 @@ class MediaUploader:
         self.emitter = emitter or EventEmitter()
         self.stop_event = stop_event or ThreadEvent()
         self.pause_event = pause_event or ThreadEvent()
+        self.ignored_folders = get_ignored_folders(cfg)
 
         self.bot = TelegramMTProtoBot(
             token=cfg["bot_token"],
@@ -68,8 +69,8 @@ class MediaUploader:
         if self.stop_event.is_set():
             return
 
-        if is_ignored_path(folder_path):
-            logger.info(f"Skipping folder '{folder_path}' (ignored by rule: 'Screens').")
+        if is_ignored_path(folder_path, self.ignored_folders):
+            logger.info(f"Skipping folder '{folder_path}' (ignored by exclusion rule).")
             return
 
         name = relative_name or os.path.basename(folder_path)
@@ -125,8 +126,8 @@ class MediaUploader:
 
         self._wait_if_paused()
 
-        if is_ignored_path(path):
-            logger.debug(f"Skipping file '{path}' (inside ignored folder rule: 'Screens').")
+        if is_ignored_path(path, self.ignored_folders):
+            logger.debug(f"Skipping file '{path}' (inside ignored folder rule).")
             return False
 
         if self.db.is_sent(path):
@@ -340,11 +341,12 @@ class FolderTracker:
         self.watch_root = os.path.abspath(watch_root)
         self.idle_secs = idle_secs
         self.stable_secs = stable_secs
+        self.ignored_folders = get_ignored_folders(uploader.cfg)
         self._lock = Lock()
         self._pending: Dict[str, float] = {}
 
     def notify(self, path: str) -> None:
-        if is_ignored_path(path):
+        if is_ignored_path(path, self.ignored_folders):
             return
         folder = os.path.dirname(path)
         with self._lock:
@@ -363,7 +365,7 @@ class FolderTracker:
                         self._pending[folder] = now
 
         for folder in ready:
-            if not os.path.isdir(folder) or is_ignored_path(folder):
+            if not os.path.isdir(folder) or is_ignored_path(folder, self.ignored_folders):
                 continue
             rel = os.path.relpath(folder, self.watch_root)
             if rel == ".":
@@ -405,7 +407,7 @@ class FolderEventHandler(FileSystemEventHandler):
             self._handle(event.src_path)
 
     def _handle(self, path: str):
-        if is_ignored_path(path):
+        if is_ignored_path(path, self.tracker.ignored_folders):
             return
         if Path(path).suffix.lower() in self.SUPPORTED:
             self.tracker.notify(path)
@@ -423,14 +425,14 @@ def run_initial_scan(
 
     supported = TelegramMTProtoBot.SUPPORTED_IMAGES | TelegramMTProtoBot.SUPPORTED_VIDEOS
     total = skipped = 0
-
+    ignored = uploader.ignored_folders
     for root, dirs, files in os.walk(watch_folder):
         if stop_event is not None and stop_event.is_set():
             logger.info("Initial scan cancelled by user stop.")
             return
 
-        dirs[:] = [d for d in dirs if d.lower() not in IGNORED_FOLDER_NAMES]
-        if is_ignored_path(root):
+        dirs[:] = [d for d in dirs if d.lower() not in ignored]
+        if is_ignored_path(root, ignored):
             continue
         dirs.sort()
 

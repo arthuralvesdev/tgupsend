@@ -7,7 +7,7 @@ from __future__ import annotations
 import os
 import json
 import logging
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Set
 
 from tgupsend.core.events import EventEmitter, EventType
 
@@ -29,7 +29,22 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "delay_between_uploads": 1,
     "upload_workers": 4,
     "enable_notifications": True,
+    "ignored_folders": ["Screens"],
 }
+
+
+def get_ignored_folders(cfg: Optional[Dict[str, Any]] = None) -> Set[str]:
+    """Returns normalized lowercase set of ignored folder names from config."""
+    if not cfg:
+        return {"screens"}
+    raw = cfg.get("ignored_folders", ["Screens"])
+    if isinstance(raw, str):
+        items = [x.strip() for x in raw.split(",") if x.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        items = [str(x).strip() for x in raw if str(x).strip()]
+    else:
+        items = ["screens"]
+    return {x.lower() for x in items} if items else {"screens"}
 
 REQUIRED_CONFIG_KEYS = (
     "bot_token",
