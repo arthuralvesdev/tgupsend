@@ -8,8 +8,9 @@ import os
 import sqlite3
 import hashlib
 import logging
+from contextlib import contextmanager
 from threading import Lock
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Generator
 
 
 logger = logging.getLogger("TelegramUploader")
@@ -27,10 +28,15 @@ class SentFilesDB:
         self._lock = Lock()
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Generator[sqlite3.Connection, None, None]:
         conn = sqlite3.connect(self.db_file, timeout=10)
         conn.execute("PRAGMA journal_mode=WAL")
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._connect() as conn:
@@ -57,13 +63,42 @@ class SentFilesDB:
         return hashlib.sha1(os.path.abspath(path).encode("utf-8")).hexdigest()
 
     def is_sent(self, path: str) -> bool:
+        norm_path = os.path.abspath(path)
+        h = self._hash(path)
         with self._lock:
             with self._connect() as conn:
-                return conn.execute(
+                row = conn.execute(
                     "SELECT 1 FROM sent_files WHERE file_hash=?",
-                    (self._hash(path),)
-                ).fetchone() is not None
+                    (h,)
+                ).fetchone()
+                if row is not None:
+                    return True
 
+                # Cross-platform fallback: match if recorded with different OS path separators/drive letters
+                filename = os.path.basename(path)
+                parent_name = os.path.basename(os.path.dirname(path))
+                match = None
+                if parent_name:
+                    subpath_win = f"%\\{parent_name}\\{filename}"
+                    subpath_posix = f"%/{parent_name}/{filename}"
+                    match = conn.execute(
+                        "SELECT file_path FROM sent_files WHERE file_path LIKE ? OR file_path LIKE ? LIMIT 1",
+                        (subpath_win, subpath_posix)
+                    ).fetchone()
+
+                if match is None:
+                    match = conn.execute(
+                        "SELECT file_path FROM sent_files WHERE file_path LIKE ? OR file_path LIKE ? LIMIT 1",
+                        (f"%\\{filename}", f"%/{filename}")
+                    ).fetchone()
+
+                if match is not None:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO sent_files (file_hash, file_path) VALUES (?,?)",
+                        (h, norm_path)
+                    )
+                    return True
+                return False
     def mark_sent(self, path: str) -> None:
         with self._lock:
             with self._connect() as conn:

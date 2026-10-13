@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Telegram Media Uploader
+GenericName=Media Uploader
+Comment=Monitors folders and uploads media files to Telegram via MTProto with automated transcoding
+Exec=python3 -m tgupsend
+Icon=tgupsend
+Terminal=false
+Categories=Network;Utility;FileTransfer;
+Keywords=telegram;uploader;media;video;mtproto;ffmpeg;

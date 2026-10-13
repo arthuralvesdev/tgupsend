@@ -22,3 +22,9 @@ uploader.log
 # Temporary compression files
 temp_compressed/
 *.tmp
+
+# PyInstaller & build outputs
+build/
+dist/
+.build_venv/
+*.spec.bak

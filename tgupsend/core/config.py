@@ -28,6 +28,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "file_stable_checks": 3,
     "delay_between_uploads": 1,
     "upload_workers": 4,
+    "enable_notifications": True,
 }
 
 REQUIRED_CONFIG_KEYS = (

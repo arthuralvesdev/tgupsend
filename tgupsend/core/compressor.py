@@ -18,6 +18,18 @@ from threading import Event
 
 logger = logging.getLogger("TelegramUploader")
 
+NO_WINDOW_FLAG = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+SUBPROCESS_EXTRA: Dict[str, Any] = {"creationflags": NO_WINDOW_FLAG} if os.name == "nt" else {}
+
+def _ensure_ffmpeg_path() -> None:
+    if os.name == "nt":
+        winget_links = os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Links")
+        if os.path.isdir(winget_links) and winget_links not in os.environ.get("PATH", ""):
+            os.environ["PATH"] += os.pathsep + winget_links
+
+_ensure_ffmpeg_path()
+
+
 
 def format_bar(current: float, total: float, width: int = 20) -> str:
     """Renders a simple text progress bar: [####----] 40.0%"""
@@ -59,7 +71,7 @@ class VideoCompressor:
     @staticmethod
     def is_available() -> bool:
         try:
-            subprocess.run([VideoCompressor.FFMPEG, "-version"], capture_output=True, check=True)
+            subprocess.run([VideoCompressor.FFMPEG, "-version"], capture_output=True, check=True, **SUBPROCESS_EXTRA)
             return True
         except (FileNotFoundError, subprocess.CalledProcessError):
             return False
@@ -74,6 +86,7 @@ class VideoCompressor:
                 capture_output=True,
                 text=True,
                 timeout=10,
+                **SUBPROCESS_EXTRA,
             )
             available = r.stdout + r.stderr
         except Exception:
@@ -103,6 +116,7 @@ class VideoCompressor:
                 capture_output=True,
                 text=True,
                 timeout=60,
+                **SUBPROCESS_EXTRA,
             )
             return float(json.loads(r.stdout)["format"]["duration"])
         except Exception:
@@ -124,6 +138,7 @@ class VideoCompressor:
                 capture_output=True,
                 text=True,
                 timeout=60,
+                **SUBPROCESS_EXTRA,
             )
             data = json.loads(r.stdout)
             streams = data.get("streams") or []
@@ -160,7 +175,7 @@ class VideoCompressor:
             thumb_path,
         ]
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, **SUBPROCESS_EXTRA)
             return thumb_path if r.returncode == 0 and os.path.exists(thumb_path) else None
         except Exception:
             return None
@@ -203,6 +218,7 @@ class VideoCompressor:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                **SUBPROCESS_EXTRA,
             )
             last_log = time.time()
             last_pct = -1
