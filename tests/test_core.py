@@ -84,6 +84,12 @@ class TestCoreModules(unittest.TestCase):
         self.assertFalse(is_ignored_path("watch/Vacation/img.png"))
         self.assertFalse(is_ignored_path("watch/MyScreenshots/img.png"))
 
+        # Test custom ignored_folders
+        custom_ignored = {"temp", "previews", ".git"}
+        self.assertTrue(is_ignored_path("watch/temp/vid.mp4", custom_ignored))
+        self.assertTrue(is_ignored_path("watch/Previews/clip.mov", custom_ignored))
+        self.assertTrue(is_ignored_path("watch/.git/config", custom_ignored))
+        self.assertFalse(is_ignored_path("watch/Screens/img.png", custom_ignored))
     def test_readiness_checker(self):
         checker = FileReadinessChecker(stable_secs=0.01, checks=2)
         with tempfile.NamedTemporaryFile(delete=False) as f:

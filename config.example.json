@@ -14,5 +14,7 @@
     "delay_between_uploads": 2,
     "request_timeout": 300,
     "upload_workers": 4,
-    "file_stable_checks": 3
+    "file_stable_checks": 3,
+    "enable_notifications": true,
+    "ignored_folders": ["Screens", "temp"]
 }
