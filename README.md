@@ -276,9 +276,14 @@ Você pode compilar o `tgupsend` em um arquivo executável único para Windows, 
   pyinstaller --clean tgupsend.spec
   ```
 
-- **Via GitHub Actions (Compilação Automática na Nuvem):**
-  O repositório inclui o workflow `.github/workflows/build-exe.yml`, que compila o binário automaticamente em runners `windows-latest` na nuvem a cada release ou disparo manual (aba *Actions* do GitHub).
+- **Via Script Linux:**
+  ```bash
+  ./build_linux.sh
+  ```
+  O executável standalone Linux será gerado em `dist/tgupsend`.
 
+- **Via GitHub Actions (Compilação Multi-plataforma na Nuvem):**
+  O repositório inclui o workflow `.github/workflows/build-binaries.yml`, que compila os binários `dist/tgupsend.exe` (Windows) e `dist/tgupsend` (Linux) automaticamente em runners da nuvem a cada release tag ou disparo manual (aba *Actions* do GitHub).
 ---
 
 ### Execução como Serviço no Linux (systemd)

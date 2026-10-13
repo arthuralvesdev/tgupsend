@@ -274,9 +274,14 @@ You can bundle `tgupsend` into a single standalone Windows executable with no Py
   pyinstaller --clean tgupsend.spec
   ```
 
-- **Via GitHub Actions (Cloud CI):**
-  The repository includes `.github/workflows/build-exe.yml`, which compiles `tgupsend.exe` automatically on a `windows-latest` runner on every release tag or via manual trigger (*Actions* tab in GitHub).
+- **Via Linux Automated Build Script:**
+  ```bash
+  ./build_linux.sh
+  ```
+  The standalone Linux binary will be produced in `dist/tgupsend`.
 
+- **Via GitHub Actions (Multi-Platform Cloud CI):**
+  The repository includes `.github/workflows/build-binaries.yml`, which compiles both `tgupsend.exe` (Windows) and `tgupsend` (Linux) automatically in cloud runners on release tags or via manual workflow trigger (*Actions* tab in GitHub).
 ---
 
 ### Running as a Linux Systemd Service
