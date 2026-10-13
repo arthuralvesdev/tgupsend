@@ -9,13 +9,29 @@ import os
 import time
 import json
 import logging
+import shutil
 import subprocess
 from pathlib import Path
-from typing import Optional, Callable, Set
+from typing import Optional, Callable, Set, Dict, Any
 from threading import Event
 
 
 logger = logging.getLogger("TelegramUploader")
+
+NO_WINDOW_FLAG = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+SUBPROCESS_EXTRA: Dict[str, Any] = {"creationflags": NO_WINDOW_FLAG} if os.name == "nt" else {}
+
+
+def _ensure_ffmpeg_path() -> None:
+    if os.name == "nt":
+        winget_links = os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Links")
+        if os.path.isdir(winget_links) and winget_links not in os.environ.get("PATH", ""):
+            os.environ["PATH"] += os.pathsep + winget_links
+
+
+_ensure_ffmpeg_path()
+
+
 
 
 class FileReadinessChecker:
@@ -30,6 +46,11 @@ class FileReadinessChecker:
 
     FFPROBE = "ffprobe"
     SUPPORTED_VIDEO: Set[str] = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".wmv", ".m4v"}
+    _warned_no_ffprobe: bool = False
+
+    @classmethod
+    def is_ffprobe_available(cls) -> bool:
+        return shutil.which(cls.FFPROBE) is not None
 
     def __init__(self, stable_secs: float = 10, checks: int = 3):
         self.stable_secs = stable_secs
@@ -115,6 +136,11 @@ class FileReadinessChecker:
             return False
 
     def _ffprobe_ok(self, path: str) -> bool:
+        if not self.is_ffprobe_available():
+            if not FileReadinessChecker._warned_no_ffprobe:
+                logger.warning("ffprobe not found in PATH; skipping video container integrity checks.")
+                FileReadinessChecker._warned_no_ffprobe = True
+            return True
         try:
             r = subprocess.run(
                 [
@@ -128,6 +154,7 @@ class FileReadinessChecker:
                 capture_output=True,
                 text=True,
                 timeout=30,
+                **SUBPROCESS_EXTRA,
             )
             if r.returncode != 0:
                 return False

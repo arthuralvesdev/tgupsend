@@ -8,6 +8,17 @@ This CLI runner wraps the modular tgupsend.core engine.
 
 import os
 import sys
+
+# Auto-reexec inside local virtualenv if running outside one and dependencies are missing
+if sys.prefix == getattr(sys, "base_prefix", sys.prefix):
+    repo_dir = os.path.dirname(os.path.abspath(__file__))
+    venv_python = os.path.join(repo_dir, ".venv", "bin", "python")
+    if os.path.isfile(venv_python) and os.access(venv_python, os.X_OK):
+        try:
+            import telethon  # noqa: F401
+            import watchdog  # noqa: F401
+        except ImportError:
+            os.execv(venv_python, [venv_python] + sys.argv)
 import time
 import logging
 from threading import Thread
@@ -34,12 +45,18 @@ def main():
     logger.info("  Telegram Media Uploader v3.3")
     logger.info("=" * 60)
 
-    if not os.path.exists("config.json"):
-        load_config("config.json", create_default_if_missing=True)
-        logger.warning("'config.json' created. Please fill in credentials and run again.")
+    config_file = "config.json"
+    for arg in sys.argv[1:]:
+        if not arg.startswith("--"):
+            config_file = arg
+            break
+
+    if not os.path.exists(config_file):
+        load_config(config_file, create_default_if_missing=True)
+        logger.warning(f"'{config_file}' created. Please fill in credentials and run again.")
         sys.exit(0)
 
-    cfg = load_config("config.json")
+    cfg = load_config(config_file)
     errors = validate_config(cfg)
     if errors:
         for err in errors:
@@ -83,7 +100,12 @@ def main():
             time.sleep(1)
             if not observer.is_alive():
                 logger.warning("Observer stopped. Restarting...")
-                observer.start()
+                try:
+                    observer = Observer()
+                    observer.schedule(handler, watch_folder, recursive=True)
+                    observer.start()
+                except Exception as e:
+                    logger.error(f"Failed to restart observer: {e}")
     except KeyboardInterrupt:
         logger.info("Shutting down...")
     finally:

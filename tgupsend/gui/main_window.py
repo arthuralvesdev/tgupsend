@@ -287,6 +287,8 @@ class MainWindow(QMainWindow):
         self.lbl_folder_info.setText(f"Folder: {self.cfg.get('watch_folder', 'Not set')}")
         self.worker.reload_config(self.cfg)
         self.db = SentFilesDB(self.cfg.get("db_file", "sent_files.db"))
+        if self.tray is not None:
+            self.tray.set_notifications_enabled(self.cfg.get("enable_notifications", True))
         self._refresh_history_table()
 
     def _update_status_display(self, status: str, text: str) -> None:
@@ -396,6 +398,7 @@ class MainWindow(QMainWindow):
             self._refresh_history_table()
     def set_tray_icon(self, tray: AppTrayIcon) -> None:
         self.tray = tray
+        self.tray.set_notifications_enabled(self.cfg.get("enable_notifications", True))
         self.tray.request_show_window.connect(self._restore_from_tray)
         self.tray.request_toggle_pause.connect(self._on_pause_clicked)
         self.tray.request_open_settings.connect(self._on_settings_clicked)

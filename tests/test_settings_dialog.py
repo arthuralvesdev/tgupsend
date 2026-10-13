@@ -39,7 +39,7 @@ class TestSettingsDialog(unittest.TestCase):
         self.assertEqual(data["watch_folder"], "/tmp/monitor")
         self.assertEqual(data["encoder"], "nvenc")
         self.assertEqual(data["upload_workers"], 8)
-
+        self.assertTrue(data["enable_notifications"])
     def test_dialog_field_mutation(self):
         self.dialog.input_watch_folder.setText("/tmp/new_folder")
         self.dialog.spin_workers.setValue(12)
@@ -49,7 +49,8 @@ class TestSettingsDialog(unittest.TestCase):
         self.assertEqual(data["watch_folder"], "/tmp/new_folder")
         self.assertEqual(data["upload_workers"], 12)
         self.assertEqual(data["encoder"], "cpu")
-
+        self.dialog.chk_notifications.setChecked(False)
+        self.assertFalse(self.dialog.get_config_dict()["enable_notifications"])
 
 if __name__ == "__main__":
     unittest.main()

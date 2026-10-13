@@ -10,7 +10,7 @@ from typing import Optional
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPalette, QColor
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 from tgupsend.gui.tray import create_default_app_icon, AppTrayIcon
 from tgupsend.gui.main_window import MainWindow
@@ -54,11 +54,14 @@ def run_gui(config_path: str = "config.json", start_minimized: bool = False) -> 
     apply_dark_theme(app)
 
     window = MainWindow(config_path=config_path)
-    tray = AppTrayIcon(parent=window)
-    tray.show()
-    window.set_tray_icon(tray)
+    if QSystemTrayIcon.isSystemTrayAvailable():
+        notifications_on = window.cfg.get("enable_notifications", True)
+        tray = AppTrayIcon(parent=window, notifications_enabled=notifications_on)
+        tray.show()
+        window.set_tray_icon(tray)
 
     if not start_minimized:
         window.show()
-
+        window.raise_()
+        window.activateWindow()
     return app.exec()

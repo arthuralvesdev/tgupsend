@@ -5,6 +5,7 @@ Supports Windows, macOS, and Linux system trays.
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 from PySide6.QtCore import Qt, Signal, QPoint
@@ -17,7 +18,14 @@ from PySide6.QtWidgets import (
 
 
 def create_default_app_icon(size: int = 64) -> QIcon:
-    """Generates a standalone crisp Telegram-blue icon programmatically."""
+    """Generates a standalone crisp Telegram-blue icon programmatically, using assets/icon.png if present."""
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    asset_icon = os.path.join(repo_root, "assets", "icon.png")
+    if os.path.isfile(asset_icon):
+        icon = QIcon(asset_icon)
+        if not icon.isNull():
+            return icon
+
     pixmap = QPixmap(size, size)
     pixmap.fill(Qt.transparent)
 
@@ -52,8 +60,9 @@ class AppTrayIcon(QSystemTrayIcon):
     request_open_settings = Signal()
     request_quit = Signal()
 
-    def __init__(self, parent: Optional[QWidget] = None):
+    def __init__(self, parent: Optional[QWidget] = None, notifications_enabled: bool = True):
         super().__init__(create_default_app_icon(), parent)
+        self.notifications_enabled = bool(notifications_enabled)
         self.setToolTip("tgupsend — Telegram Media Uploader")
 
         self.menu = QMenu(parent)
@@ -97,8 +106,13 @@ class AppTrayIcon(QSystemTrayIcon):
             self.action_pause.setEnabled(True)
             self.action_pause.setText("Pause Uploads")
 
+    def set_notifications_enabled(self, enabled: bool) -> None:
+        self.notifications_enabled = bool(enabled)
+
     def notify(self, title: str, message: str, icon: QSystemTrayIcon.MessageIcon = QSystemTrayIcon.Information) -> None:
         """Dispatches native desktop toast notification."""
+        if not self.notifications_enabled:
+            return
         if self.supportsMessages():
             self.showMessage(title, message, icon, 4000)
 

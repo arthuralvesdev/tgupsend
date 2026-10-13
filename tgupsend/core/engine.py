@@ -536,7 +536,13 @@ class UploaderEngine:
             time.sleep(1)
             if not self.observer.is_alive() and not self.stop_event.is_set():
                 logger.warning("Observer stopped unexpectedly. Restarting...")
-                self.observer.start()
+                try:
+                    handler = FolderEventHandler(self.tracker)
+                    self.observer = Observer()
+                    self.observer.schedule(handler, self.watch_folder, recursive=True)
+                    self.observer.start()
+                except Exception as e:
+                    logger.error(f"Failed to restart observer: {e}")
         logger.info("Engine loop exited.")
 
     def pause(self) -> None:

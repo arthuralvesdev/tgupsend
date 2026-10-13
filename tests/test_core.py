@@ -96,6 +96,10 @@ class TestCoreModules(unittest.TestCase):
             if os.path.exists(fname):
                 os.remove(fname)
 
+    def test_ffprobe_availability_flag(self):
+        # Should return boolean without throwing
+        available = FileReadinessChecker.is_ffprobe_available()
+        self.assertIsInstance(available, bool)
     def test_format_bar(self):
         bar_0 = format_bar(0, 100, width=10)
         self.assertIn("0.0%", bar_0)

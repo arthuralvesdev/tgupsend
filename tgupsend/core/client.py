@@ -7,13 +7,15 @@ from __future__ import annotations
 
 import os
 import time
+import asyncio
 import logging
+import threading
 import importlib.util
 from pathlib import Path
 from typing import Optional, Set, Callable, Any, Dict
 from threading import Event
 
-from telethon.sync import TelegramClient
+from telethon import TelegramClient
 from telethon.errors import RPCError, FloodWaitError
 from telethon.tl.types import DocumentAttributeVideo
 
@@ -52,9 +54,22 @@ class TelegramMTProtoBot:
         self.api_hash = str(api_hash).strip()
         self.upload_workers = int(upload_workers)
         self._connected = False
+
+        self._loop = asyncio.new_event_loop()
+        self._loop_thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._loop_thread.start()
+
         client_api_id = self.api_id if self.api_id > 0 else 1
         client_api_hash = self.api_hash or "dummy"
-        self.client = TelegramClient(session_name, client_api_id, client_api_hash)
+        self.client = TelegramClient(session_name, client_api_id, client_api_hash, loop=self._loop)
+
+    def _run_loop(self) -> None:
+        asyncio.set_event_loop(self._loop)
+        self._loop.run_forever()
+
+    def _run(self, coro: Any) -> Any:
+        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        return future.result()
 
     @staticmethod
     def _norm(chat_id: Any) -> Any:
@@ -68,8 +83,11 @@ class TelegramMTProtoBot:
             logger.error("Invalid or unconfigured Telegram credentials.")
             return False
         try:
-            self.client.start(bot_token=self.token)
-            me = self.client.get_me()
+            async def _connect():
+                await self.client.start(bot_token=self.token)
+                return await self.client.get_me()
+
+            me = self._run(_connect())
             username = getattr(me, "username", "?")
             logger.info(f"Bot connected: @{username}")
             if has_cryptg():
@@ -85,7 +103,7 @@ class TelegramMTProtoBot:
 
     def send_message(self, text: str) -> bool:
         try:
-            self.client.send_message(self.chat_id, text)
+            self._run(self.client.send_message(self.chat_id, text))
             return True
         except Exception as e:
             logger.error(f"Message sending error: {e}")
@@ -191,16 +209,18 @@ class TelegramMTProtoBot:
             try:
                 prog["start_time"] = time.time()
                 prog["last_pct"] = -1
-                self.client.send_file(
-                    self.chat_id,
-                    file=path,
-                    caption=caption[:1024],
-                    force_document=force_document,
-                    supports_streaming=supports_streaming,
-                    thumb=thumb_path,
-                    attributes=attributes,
-                    progress_callback=progress_callback,
-                    workers=self.upload_workers,
+                self._run(
+                    self.client.send_file(
+                        self.chat_id,
+                        file=path,
+                        caption=caption[:1024],
+                        force_document=force_document,
+                        supports_streaming=supports_streaming,
+                        thumb=thumb_path,
+                        attributes=attributes,
+                        progress_callback=progress_callback,
+                        workers=self.upload_workers,
+                    )
                 )
                 elapsed = time.time() - prog["start_time"]
                 speed = total_bytes / max(elapsed, 0.001) / (1024 * 1024)
@@ -237,9 +257,16 @@ class TelegramMTProtoBot:
         return "unknown"
 
     def close(self) -> None:
-        if self._connected:
+        if hasattr(self, "client") and self.client is not None:
             try:
-                self.client.disconnect()
+                self._run(self.client.disconnect())
+            except Exception:
+                pass
+        if hasattr(self, "_loop") and self._loop.is_running():
+            try:
+                self._loop.call_soon_threadsafe(self._loop.stop)
+                if hasattr(self, "_loop_thread") and self._loop_thread.is_alive():
+                    self._loop_thread.join(timeout=3)
             except Exception:
                 pass
             self._connected = False

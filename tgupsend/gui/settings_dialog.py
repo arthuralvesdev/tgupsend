@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QLabel,
     QMessageBox,
+    QCheckBox,
     QDialogButtonBox,
 )
 
@@ -175,6 +176,9 @@ class SettingsDialog(QDialog):
         self.spin_idle_secs.setSuffix(" s")
         layout.addRow("Folder Idle Duration:", self.spin_idle_secs)
 
+        self.chk_notifications = QCheckBox("Enable Desktop Toast Notifications")
+        layout.addRow("Notifications:", self.chk_notifications)
+
     def _load_values(self) -> None:
         self.input_bot_token.setText(str(self.cfg.get("bot_token", "")))
         self.input_chat_id.setText(str(self.cfg.get("chat_id", "")))
@@ -196,6 +200,7 @@ class SettingsDialog(QDialog):
         self.spin_stable_secs.setValue(float(self.cfg.get("file_stable_seconds", 10.0)))
         self.spin_stable_checks.setValue(int(self.cfg.get("file_stable_checks", 3)))
         self.spin_idle_secs.setValue(float(self.cfg.get("folder_idle_seconds", 0.0)))
+        self.chk_notifications.setChecked(bool(self.cfg.get("enable_notifications", True)))
 
     def get_config_dict(self) -> Dict[str, Any]:
         """Collects current dialog values into a dictionary."""
@@ -215,6 +220,7 @@ class SettingsDialog(QDialog):
             "file_stable_seconds": float(self.spin_stable_secs.value()),
             "file_stable_checks": int(self.spin_stable_checks.value()),
             "folder_idle_seconds": float(self.spin_idle_secs.value()),
+            "enable_notifications": self.chk_notifications.isChecked(),
         }
 
     def _toggle_token_visibility(self) -> None:
@@ -253,7 +259,12 @@ class SettingsDialog(QDialog):
             )
             success = bot.check_connection()
             bot.close()
-
+            for ext in (".session", ".session-journal"):
+                if os.path.exists("test_session" + ext):
+                    try:
+                        os.remove("test_session" + ext)
+                    except OSError:
+                        pass
             if success:
                 self.lbl_conn_result.setText("<font color='green'>Connected successfully!</font>")
             else:

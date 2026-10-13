@@ -11,9 +11,9 @@ from typing import Dict, Any, Optional
 from PySide6.QtCore import QObject, QThread, Signal
 
 from tgupsend.core.events import EventEmitter, EventType
+from tgupsend.core.config import setup_logging
 from tgupsend.core.engine import UploaderEngine
 from tgupsend.gui.signals import EngineSignals, QtEventBridge
-
 
 logger = logging.getLogger("TelegramUploader")
 
@@ -33,9 +33,9 @@ class EngineWorker(QObject):
         super().__init__(parent)
         self.cfg = dict(cfg)
         self.emitter = EventEmitter()
+        setup_logging("uploader.log", emitter=self.emitter)
         self.signals = EngineSignals(self)
         self.bridge = QtEventBridge(self.emitter, self.signals)
-
         self.engine = UploaderEngine(self.cfg, emitter=self.emitter)
         self._thread: Optional[QThread] = None
 
