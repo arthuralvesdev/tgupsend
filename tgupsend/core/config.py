@@ -30,6 +30,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "upload_workers": 4,
     "enable_notifications": True,
     "ignored_folders": ["Screens"],
+    "autostart_on_boot": False,
 }
 
 

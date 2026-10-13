@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 
 from tgupsend.core.config import DEFAULT_CONFIG, validate_config
 from tgupsend.core.client import TelegramMTProtoBot
+from tgupsend.core.autostart import set_autostart, is_autostart_enabled
 
 
 class SettingsDialog(QDialog):
@@ -183,6 +184,9 @@ class SettingsDialog(QDialog):
         self.chk_notifications = QCheckBox("Enable Desktop Toast Notifications")
         layout.addRow("Notifications:", self.chk_notifications)
 
+        self.chk_autostart = QCheckBox("Start automatically on system login")
+        layout.addRow("System Autostart:", self.chk_autostart)
+
     def _load_values(self) -> None:
         self.input_bot_token.setText(str(self.cfg.get("bot_token", "")))
         self.input_chat_id.setText(str(self.cfg.get("chat_id", "")))
@@ -210,6 +214,7 @@ class SettingsDialog(QDialog):
         self.spin_stable_checks.setValue(int(self.cfg.get("file_stable_checks", 3)))
         self.spin_idle_secs.setValue(float(self.cfg.get("folder_idle_seconds", 0.0)))
         self.chk_notifications.setChecked(bool(self.cfg.get("enable_notifications", True)))
+        self.chk_autostart.setChecked(bool(self.cfg.get("autostart_on_boot", is_autostart_enabled())))
 
     def get_config_dict(self) -> Dict[str, Any]:
         """Collects current dialog values into a dictionary."""
@@ -231,6 +236,7 @@ class SettingsDialog(QDialog):
             "file_stable_checks": int(self.spin_stable_checks.value()),
             "folder_idle_seconds": float(self.spin_idle_secs.value()),
             "enable_notifications": self.chk_notifications.isChecked(),
+            "autostart_on_boot": self.chk_autostart.isChecked(),
         }
 
     def _toggle_token_visibility(self) -> None:
@@ -295,5 +301,6 @@ class SettingsDialog(QDialog):
             )
             return
 
+        set_autostart(cfg.get("autostart_on_boot", False))
         self.config_saved.emit(cfg)
         self.accept()

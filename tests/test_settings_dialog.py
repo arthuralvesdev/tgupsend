@@ -41,6 +41,7 @@ class TestSettingsDialog(unittest.TestCase):
         self.assertEqual(data["upload_workers"], 8)
         self.assertTrue(data["enable_notifications"])
         self.assertEqual(data["ignored_folders"], ["Screens"])
+        self.assertFalse(data["autostart_on_boot"])
     def test_dialog_field_mutation(self):
         self.dialog.input_watch_folder.setText("/tmp/new_folder")
         self.dialog.spin_workers.setValue(12)
@@ -54,6 +55,8 @@ class TestSettingsDialog(unittest.TestCase):
         self.assertFalse(self.dialog.get_config_dict()["enable_notifications"])
         self.dialog.input_ignored_folders.setText("temp, previews, .cache")
         self.assertEqual(self.dialog.get_config_dict()["ignored_folders"], ["temp", "previews", ".cache"])
+        self.dialog.chk_autostart.setChecked(True)
+        self.assertTrue(self.dialog.get_config_dict()["autostart_on_boot"])
 
 if __name__ == "__main__":
     unittest.main()
