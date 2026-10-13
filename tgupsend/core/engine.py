@@ -11,13 +11,13 @@ import time
 import logging
 from pathlib import Path
 from threading import Thread, Lock, Event as ThreadEvent
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Union, Set
 
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 
 from tgupsend.core.events import EventEmitter, EventType
-from tgupsend.core.config import get_ignored_folders
+from tgupsend.core.config import get_ignored_folders, get_watch_folders
 from tgupsend.core.db import SentFilesDB
 from tgupsend.core.readiness import FileReadinessChecker
 from tgupsend.core.compressor import VideoCompressor
@@ -333,12 +333,16 @@ class FolderTracker:
     def __init__(
         self,
         uploader: MediaUploader,
-        watch_root: str,
+        watch_root: Union[str, List[str]],
         idle_secs: float = 0,
         stable_secs: float = 10,
     ):
         self.uploader = uploader
-        self.watch_root = os.path.abspath(watch_root)
+        if isinstance(watch_root, (list, tuple, set)):
+            self.watch_roots = [os.path.abspath(r) for r in watch_root if r]
+        else:
+            self.watch_roots = [os.path.abspath(watch_root)] if watch_root else []
+        self.watch_root = self.watch_roots[0] if self.watch_roots else os.path.abspath("./monitorar")
         self.idle_secs = idle_secs
         self.stable_secs = stable_secs
         self.ignored_folders = get_ignored_folders(uploader.cfg)
@@ -367,8 +371,16 @@ class FolderTracker:
         for folder in ready:
             if not os.path.isdir(folder) or is_ignored_path(folder, self.ignored_folders):
                 continue
-            rel = os.path.relpath(folder, self.watch_root)
-            if rel == ".":
+            rel = None
+            for root in self.watch_roots:
+                try:
+                    diff = os.path.relpath(folder, root)
+                    if not diff.startswith(".."):
+                        rel = diff if diff != "." else os.path.basename(folder)
+                        break
+                except ValueError:
+                    pass
+            if not rel:
                 rel = os.path.basename(folder)
             logger.info(f"Folder ready: '{rel}'")
             self.uploader.upload_folder(folder, relative_name=rel)
@@ -415,26 +427,34 @@ class FolderEventHandler(FileSystemEventHandler):
 
 def run_initial_scan(
     uploader: MediaUploader,
-    watch_folder: str,
+    watch_folder: Union[str, List[str]],
     tracker: FolderTracker,
     stop_event: Optional[ThreadEvent] = None,
 ) -> None:
-    """Recursively walks watch folder to identify un-uploaded media."""
-    logger.info("Starting initial scan...")
-    uploader.emitter.emit(EventType.SCAN_STARTED, watch_folder=watch_folder)
+    """Recursively walks watch folders to identify un-uploaded media."""
+    roots = [os.path.abspath(r) for r in ([watch_folder] if isinstance(watch_folder, str) else watch_folder)]
+    logger.info(f"Starting initial scan across {len(roots)} folder(s)...")
+    uploader.emitter.emit(EventType.SCAN_STARTED, watch_folder=roots[0] if len(roots) == 1 else roots)
 
     supported = TelegramMTProtoBot.SUPPORTED_IMAGES | TelegramMTProtoBot.SUPPORTED_VIDEOS
     total = skipped = 0
     ignored = uploader.ignored_folders
-    for root, dirs, files in os.walk(watch_folder):
+    for root_dir in roots:
         if stop_event is not None and stop_event.is_set():
             logger.info("Initial scan cancelled by user stop.")
             return
-
-        dirs[:] = [d for d in dirs if d.lower() not in ignored]
-        if is_ignored_path(root, ignored):
+        if not os.path.isdir(root_dir) or is_ignored_path(root_dir, ignored):
             continue
-        dirs.sort()
+
+        for root, dirs, files in os.walk(root_dir):
+            if stop_event is not None and stop_event.is_set():
+                logger.info("Initial scan cancelled by user stop.")
+                return
+
+            dirs[:] = [d for d in dirs if d.lower() not in ignored]
+            if is_ignored_path(root, ignored):
+                continue
+            dirs.sort()
 
         for fname in sorted(files):
             if Path(fname).suffix.lower() in supported:
@@ -474,12 +494,14 @@ class UploaderEngine:
             pause_event=self.pause_event,
         )
 
-        self.watch_folder = os.path.abspath(self.cfg["watch_folder"])
-        os.makedirs(self.watch_folder, exist_ok=True)
+        self.watch_folders = get_watch_folders(self.cfg)
+        self.watch_folder = self.watch_folders[0] if self.watch_folders else os.path.abspath("./monitorar")
+        for folder in self.watch_folders:
+            os.makedirs(folder, exist_ok=True)
 
         self.tracker = FolderTracker(
             uploader=self.uploader,
-            watch_root=self.watch_folder,
+            watch_root=self.watch_folders,
             idle_secs=float(self.cfg.get("folder_idle_seconds", 0)),
             stable_secs=float(self.cfg.get("file_stable_seconds", 10)),
         )
@@ -516,13 +538,15 @@ class UploaderEngine:
 
         handler = FolderEventHandler(self.tracker)
         self.observer = Observer()
-        self.observer.schedule(handler, self.watch_folder, recursive=True)
+        for folder in self.watch_folders:
+            if os.path.isdir(folder):
+                self.observer.schedule(handler, folder, recursive=True)
         self.observer.start()
 
         # Start initial scan in daemon thread
         Thread(
             target=run_initial_scan,
-            args=(self.uploader, self.watch_folder, self.tracker, self.stop_event),
+            args=(self.uploader, self.watch_folders, self.tracker, self.stop_event),
             daemon=True,
         ).start()
 
@@ -541,7 +565,9 @@ class UploaderEngine:
                 try:
                     handler = FolderEventHandler(self.tracker)
                     self.observer = Observer()
-                    self.observer.schedule(handler, self.watch_folder, recursive=True)
+                    for folder in self.watch_folders:
+                        if os.path.isdir(folder):
+                            self.observer.schedule(handler, folder, recursive=True)
                     self.observer.start()
                 except Exception as e:
                     logger.error(f"Failed to restart observer: {e}")

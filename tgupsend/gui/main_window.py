@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
     QSystemTrayIcon,
 )
 
-from tgupsend.core.config import load_config, save_config
+from tgupsend.core.config import load_config, save_config, get_watch_folders
 from tgupsend.core.db import SentFilesDB
 from tgupsend.gui.worker import EngineWorker
 from tgupsend.gui.settings_dialog import SettingsDialog
@@ -60,6 +60,12 @@ class MainWindow(QMainWindow):
         self._connect_signals()
         self._refresh_history_table()
         self._update_status_display("idle", "Not started")
+
+    def _get_folder_info_text(self) -> str:
+        folders = get_watch_folders(self.cfg)
+        if len(folders) == 1:
+            return f"Folder: {folders[0]}"
+        return f"Folders ({len(folders)}): {', '.join(os.path.basename(f) or f for f in folders)}"
     def _init_ui(self) -> None:
         central = QWidget(self)
         self.setCentralWidget(central)
@@ -76,7 +82,7 @@ class MainWindow(QMainWindow):
         )
         top_bar.addWidget(self.lbl_status_badge)
 
-        self.lbl_folder_info = QLabel(f"Folder: {self.cfg.get('watch_folder', 'Not set')}")
+        self.lbl_folder_info = QLabel(self._get_folder_info_text())
         self.lbl_folder_info.setStyleSheet("color: #555555; font-size: 12px;")
         top_bar.addWidget(self.lbl_folder_info)
 
@@ -284,7 +290,7 @@ class MainWindow(QMainWindow):
     def _on_config_updated(self, new_cfg: Dict[str, Any]) -> None:
         self.cfg = new_cfg
         save_config(self.cfg, self.config_path)
-        self.lbl_folder_info.setText(f"Folder: {self.cfg.get('watch_folder', 'Not set')}")
+        self.lbl_folder_info.setText(self._get_folder_info_text())
         self.worker.reload_config(self.cfg)
         self.db = SentFilesDB(self.cfg.get("db_file", "sent_files.db"))
         if self.tray is not None:

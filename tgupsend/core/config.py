@@ -35,6 +35,27 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 
+def get_watch_folders(cfg: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Returns a list of normalized absolute paths for all configured watch folders."""
+    if not cfg:
+        return [os.path.abspath("./monitorar")]
+    folders: List[str] = []
+    raw_multi = cfg.get("watch_folders")
+    if raw_multi:
+        if isinstance(raw_multi, (list, tuple, set)):
+            folders = [os.path.abspath(str(p).strip()) for p in raw_multi if str(p).strip()]
+        elif isinstance(raw_multi, str):
+            folders = [os.path.abspath(p.strip()) for p in raw_multi.split(";") if p.strip()]
+    if not folders:
+        raw_single = cfg.get("watch_folder")
+        if raw_single:
+            if isinstance(raw_single, (list, tuple, set)):
+                folders = [os.path.abspath(str(p).strip()) for p in raw_single if str(p).strip()]
+            elif isinstance(raw_single, str):
+                folders = [os.path.abspath(p.strip()) for p in raw_single.split(";") if p.strip()]
+    return folders if folders else [os.path.abspath("./monitorar")]
+
+
 def get_ignored_folders(cfg: Optional[Dict[str, Any]] = None) -> Set[str]:
     """Returns normalized lowercase set of ignored folder names from config."""
     if not cfg:

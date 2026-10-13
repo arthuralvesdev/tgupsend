@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
 )
 
-from tgupsend.core.config import DEFAULT_CONFIG, validate_config
+from tgupsend.core.config import DEFAULT_CONFIG, validate_config, get_watch_folders
 from tgupsend.core.client import TelegramMTProtoBot
 from tgupsend.core.autostart import set_autostart, is_autostart_enabled
 
@@ -45,6 +45,8 @@ class SettingsDialog(QDialog):
         self.setMinimumSize(480, 420)
 
         self.cfg = dict(DEFAULT_CONFIG)
+        if "watch_folder" in current_config and "watch_folders" not in current_config:
+            self.cfg.pop("watch_folders", None)
         self.cfg.update(current_config)
 
         self._init_ui()
@@ -127,11 +129,12 @@ class SettingsDialog(QDialog):
 
         folder_row = QHBoxLayout()
         self.input_watch_folder = QLineEdit()
-        self.btn_browse_folder = QPushButton("Browse...")
+        self.input_watch_folder.setPlaceholderText("/path/folder1; /path/folder2 (semicolon-separated)")
+        self.btn_browse_folder = QPushButton("Add Folder...")
         self.btn_browse_folder.clicked.connect(self._on_browse_folder)
         folder_row.addWidget(self.input_watch_folder)
         folder_row.addWidget(self.btn_browse_folder)
-        layout.addRow("Monitored Folder:", folder_row)
+        layout.addRow("Monitored Folders:", folder_row)
 
         self.input_db_file = QLineEdit()
         layout.addRow("SQLite Database File:", self.input_db_file)
@@ -196,7 +199,8 @@ class SettingsDialog(QDialog):
         self.input_api_hash.setText(str(self.cfg.get("telegram_api_hash", "")))
         self.input_session_name.setText(str(self.cfg.get("telegram_session_name", "telegram_uploader")))
 
-        self.input_watch_folder.setText(str(self.cfg.get("watch_folder", "")))
+        watch_folders = get_watch_folders(self.cfg)
+        self.input_watch_folder.setText("; ".join(watch_folders))
         self.input_db_file.setText(str(self.cfg.get("db_file", "sent_files.db")))
         raw_ignored = self.cfg.get("ignored_folders", ["Screens"])
         if isinstance(raw_ignored, (list, tuple)):
@@ -227,7 +231,8 @@ class SettingsDialog(QDialog):
             "telegram_api_id": self.input_api_id.text().strip(),
             "telegram_api_hash": self.input_api_hash.text().strip(),
             "telegram_session_name": self.input_session_name.text().strip() or "telegram_uploader",
-            "watch_folder": self.input_watch_folder.text().strip(),
+            "watch_folder": [p.strip() for p in self.input_watch_folder.text().split(";") if p.strip()][0] if [p.strip() for p in self.input_watch_folder.text().split(";") if p.strip()] else "./monitorar",
+            "watch_folders": [p.strip() for p in self.input_watch_folder.text().split(";") if p.strip()] or ["./monitorar"],
             "db_file": self.input_db_file.text().strip() or "sent_files.db",
             "ignored_folders": [f.strip() for f in self.input_ignored_folders.text().split(",") if f.strip()] or ["Screens"],
             "encoder": self.combo_encoder.currentText(),
@@ -253,10 +258,21 @@ class SettingsDialog(QDialog):
 
     def _on_browse_folder(self) -> None:
         current = self.input_watch_folder.text().strip()
-        start_dir = current if os.path.isdir(current) else os.getcwd()
+        start_dir = os.getcwd()
+        if current:
+            first_path = [p.strip() for p in current.split(";") if p.strip()]
+            if first_path and os.path.isdir(first_path[0]):
+                start_dir = first_path[0]
         selected = QFileDialog.getExistingDirectory(self, "Select Folder to Monitor", start_dir)
         if selected:
-            self.input_watch_folder.setText(os.path.abspath(selected))
+            abs_sel = os.path.abspath(selected)
+            if not current:
+                self.input_watch_folder.setText(abs_sel)
+            else:
+                existing = [p.strip() for p in current.split(";") if p.strip()]
+                if abs_sel not in existing:
+                    existing.append(abs_sel)
+                self.input_watch_folder.setText("; ".join(existing))
 
     def _on_test_connection(self) -> None:
         data = self.get_config_dict()

@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 from tgupsend.core.events import EventEmitter, EventType, Event
-from tgupsend.core.config import validate_config, load_config, save_config, DEFAULT_CONFIG
+from tgupsend.core.config import validate_config, load_config, save_config, DEFAULT_CONFIG, get_watch_folders
 from tgupsend.core.db import SentFilesDB
 from tgupsend.core.readiness import FileReadinessChecker
 from tgupsend.core.compressor import format_bar
@@ -129,6 +129,22 @@ class TestCoreModules(unittest.TestCase):
             self.assertTrue(is_autostart_enabled())
         finally:
             set_autostart(initial)
+
+    def test_multi_watch_folders(self):
+        cfg_single = {"watch_folder": "/path/one"}
+        self.assertEqual(get_watch_folders(cfg_single), [os.path.abspath("/path/one")])
+
+        cfg_multi_list = {"watch_folders": ["/path/one", "/path/two"]}
+        self.assertEqual(
+            get_watch_folders(cfg_multi_list),
+            [os.path.abspath("/path/one"), os.path.abspath("/path/two")],
+        )
+
+        cfg_multi_str = {"watch_folders": "/path/one; /path/two"}
+        self.assertEqual(
+            get_watch_folders(cfg_multi_str),
+            [os.path.abspath("/path/one"), os.path.abspath("/path/two")],
+        )
 
 if __name__ == "__main__":
     unittest.main()

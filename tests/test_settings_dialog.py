@@ -37,6 +37,7 @@ class TestSettingsDialog(unittest.TestCase):
         self.assertEqual(data["telegram_api_id"], "987654")
         self.assertEqual(data["telegram_api_hash"], "abcdef")
         self.assertEqual(data["watch_folder"], "/tmp/monitor")
+        self.assertEqual(data["watch_folders"], ["/tmp/monitor"])
         self.assertEqual(data["encoder"], "nvenc")
         self.assertEqual(data["upload_workers"], 8)
         self.assertTrue(data["enable_notifications"])
@@ -50,6 +51,10 @@ class TestSettingsDialog(unittest.TestCase):
 
         data = self.dialog.get_config_dict()
         self.assertEqual(data["watch_folder"], "/tmp/new_folder")
+        self.assertEqual(data["watch_folders"], ["/tmp/new_folder"])
+        self.dialog.input_watch_folder.setText("/tmp/folder_a; /tmp/folder_b")
+        self.assertEqual(self.dialog.get_config_dict()["watch_folders"], ["/tmp/folder_a", "/tmp/folder_b"])
+        self.assertEqual(self.dialog.get_config_dict()["watch_folder"], "/tmp/folder_a")
         self.assertEqual(data["upload_workers"], 12)
         self.assertEqual(data["encoder"], "cpu")
         self.dialog.chk_notifications.setChecked(False)
