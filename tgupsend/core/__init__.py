@@ -9,6 +9,8 @@ from tgupsend.core.config import (
     save_config,
     validate_config,
     setup_logging,
+    get_watch_folders,
+    get_ignored_folders,
 )
 from tgupsend.core.db import SentFilesDB
 from tgupsend.core.readiness import FileReadinessChecker
@@ -31,6 +33,8 @@ __all__ = [
     "save_config",
     "validate_config",
     "setup_logging",
+    "get_watch_folders",
+    "get_ignored_folders",
     "SentFilesDB",
     "FileReadinessChecker",
     "VideoCompressor",

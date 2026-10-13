@@ -29,6 +29,7 @@ from tgupsend.core import (
     load_config,
     validate_config,
     setup_logging,
+    get_watch_folders,
     MediaUploader,
     FolderTracker,
     FolderEventHandler,
@@ -63,12 +64,12 @@ def main():
             logger.error(err)
         sys.exit(1)
 
-    watch_folder = os.path.abspath(cfg["watch_folder"])
-    os.makedirs(watch_folder, exist_ok=True)
+    watch_folders = get_watch_folders(cfg)
+    for folder in watch_folders:
+        os.makedirs(folder, exist_ok=True)
 
-    logger.info(f"Monitored folder: {watch_folder}")
-    logger.info(f"Chat ID         : {cfg['chat_id']}")
-
+    logger.info(f"Monitored folder(s): {', '.join(watch_folders)}")
+    logger.info(f"Chat ID            : {cfg['chat_id']}")
     uploader = MediaUploader(cfg)
 
     if not uploader.bot.check_connection():
@@ -80,16 +81,18 @@ def main():
 
     tracker = FolderTracker(
         uploader=uploader,
-        watch_root=watch_folder,
+        watch_root=watch_folders,
         idle_secs=float(cfg.get("folder_idle_seconds", 0)),
         stable_secs=float(cfg.get("file_stable_seconds", 10)),
     )
 
-    Thread(target=run_initial_scan, args=(uploader, watch_folder, tracker), daemon=True).start()
+    Thread(target=run_initial_scan, args=(uploader, watch_folders, tracker), daemon=True).start()
 
     handler = FolderEventHandler(tracker)
     observer = Observer()
-    observer.schedule(handler, watch_folder, recursive=True)
+    for folder in watch_folders:
+        if os.path.isdir(folder):
+            observer.schedule(handler, folder, recursive=True)
     observer.start()
 
     logger.info("Monitoring active. Press Ctrl+C to exit.")
@@ -102,7 +105,9 @@ def main():
                 logger.warning("Observer stopped. Restarting...")
                 try:
                     observer = Observer()
-                    observer.schedule(handler, watch_folder, recursive=True)
+                    for folder in watch_folders:
+                        if os.path.isdir(folder):
+                            observer.schedule(handler, folder, recursive=True)
                     observer.start()
                 except Exception as e:
                     logger.error(f"Failed to restart observer: {e}")
