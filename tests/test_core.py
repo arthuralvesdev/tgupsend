@@ -13,7 +13,12 @@ from tgupsend.core.db import SentFilesDB
 from tgupsend.core.readiness import FileReadinessChecker
 from tgupsend.core.compressor import format_bar
 from tgupsend.core.engine import is_ignored_path
-
+from tgupsend.core.autostart import (
+    is_autostart_supported,
+    is_autostart_enabled,
+    set_autostart,
+    get_launch_command,
+)
 
 class TestCoreModules(unittest.TestCase):
 
@@ -112,6 +117,18 @@ class TestCoreModules(unittest.TestCase):
         bar_100 = format_bar(100, 100, width=10)
         self.assertIn("100.0%", bar_100)
 
+
+    def test_autostart_support_and_command(self):
+        self.assertTrue(is_autostart_supported())
+        cmd = get_launch_command()
+        self.assertTrue(len(cmd) > 0)
+        initial = is_autostart_enabled()
+        try:
+            ok = set_autostart(True)
+            self.assertTrue(ok)
+            self.assertTrue(is_autostart_enabled())
+        finally:
+            set_autostart(initial)
 
 if __name__ == "__main__":
     unittest.main()
