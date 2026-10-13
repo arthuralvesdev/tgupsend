@@ -1,4 +1,4 @@
-name: Build Windows Standalone Executable
+name: Build Standalone Binaries (Windows & Linux)
 
 on:
   workflow_dispatch:
@@ -53,5 +53,54 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/tgupsend.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build-linux:
+    name: Build tgupsend (Linux x64)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Build Standalone Executable
+        run: |
+          pyinstaller --clean -y tgupsend.spec
+
+      - name: Verify Executable Exists
+        run: |
+          if [ -f "dist/tgupsend" ]; then
+            chmod +x dist/tgupsend
+            ls -lh dist/tgupsend
+          else
+            echo "Binary dist/tgupsend not found!" >&2
+            exit 1
+          fi
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tgupsend-linux-x64
+          path: dist/tgupsend
+          retention-days: 14
+
+      - name: Create Release Asset
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/tgupsend
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
