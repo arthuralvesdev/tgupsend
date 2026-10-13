@@ -187,6 +187,8 @@ class SettingsDialog(QDialog):
         self.chk_autostart = QCheckBox("Start automatically on system login")
         layout.addRow("System Autostart:", self.chk_autostart)
 
+        self.chk_start_minimized = QCheckBox("Start minimized to system tray")
+        layout.addRow("Tray Behavior:", self.chk_start_minimized)
     def _load_values(self) -> None:
         self.input_bot_token.setText(str(self.cfg.get("bot_token", "")))
         self.input_chat_id.setText(str(self.cfg.get("chat_id", "")))
@@ -215,6 +217,7 @@ class SettingsDialog(QDialog):
         self.spin_idle_secs.setValue(float(self.cfg.get("folder_idle_seconds", 0.0)))
         self.chk_notifications.setChecked(bool(self.cfg.get("enable_notifications", True)))
         self.chk_autostart.setChecked(bool(self.cfg.get("autostart_on_boot", is_autostart_enabled())))
+        self.chk_start_minimized.setChecked(bool(self.cfg.get("start_minimized", False)))
 
     def get_config_dict(self) -> Dict[str, Any]:
         """Collects current dialog values into a dictionary."""
@@ -237,6 +240,7 @@ class SettingsDialog(QDialog):
             "folder_idle_seconds": float(self.spin_idle_secs.value()),
             "enable_notifications": self.chk_notifications.isChecked(),
             "autostart_on_boot": self.chk_autostart.isChecked(),
+            "start_minimized": self.chk_start_minimized.isChecked(),
         }
 
     def _toggle_token_visibility(self) -> None:

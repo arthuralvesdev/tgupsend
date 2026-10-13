@@ -32,7 +32,8 @@ def main():
             if not arg.startswith("--"):
                 config_path = arg
                 break
-        sys.exit(run_gui(config_path=config_path))
+        start_min = True if ("--minimized" in sys.argv or "-m" in sys.argv) else None
+        sys.exit(run_gui(config_path=config_path, start_minimized=start_min))
 
 
 if __name__ == "__main__":

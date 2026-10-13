@@ -40,7 +40,7 @@ def apply_dark_theme(app: QApplication) -> None:
     app.setPalette(palette)
 
 
-def run_gui(config_path: str = "config.json", start_minimized: bool = False) -> int:
+def run_gui(config_path: str = "config.json", start_minimized: Optional[bool] = None) -> int:
     """Initializes Qt runtime and starts main GUI loop."""
     app = QApplication.instance()
     if app is None:
@@ -54,14 +54,20 @@ def run_gui(config_path: str = "config.json", start_minimized: bool = False) -> 
     apply_dark_theme(app)
 
     window = MainWindow(config_path=config_path)
-    if QSystemTrayIcon.isSystemTrayAvailable():
+    tray_available = QSystemTrayIcon.isSystemTrayAvailable()
+    if tray_available:
         notifications_on = window.cfg.get("enable_notifications", True)
         tray = AppTrayIcon(parent=window, notifications_enabled=notifications_on)
         tray.show()
         window.set_tray_icon(tray)
 
-    if not start_minimized:
+    minimized = start_minimized if start_minimized is not None else bool(window.cfg.get("start_minimized", False))
+    if not minimized:
         window.show()
         window.raise_()
         window.activateWindow()
+    elif not tray_available:
+        window.showMinimized()
+    else:
+        window.hide()
     return app.exec()

@@ -31,6 +31,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "enable_notifications": True,
     "ignored_folders": ["Screens"],
     "autostart_on_boot": False,
+    "start_minimized": False,
 }
 
 
