@@ -27,6 +27,7 @@ def main():
         print("Usage:")
         print("  tgupsend [CONFIG_PATH]          Launch desktop GUI (default)")
         print("  tgupsend --cli [CONFIG_PATH]    Run in headless CLI monitoring mode")
+        print("  tgupsend --minimized            Start directly minimized into system tray")
         print("  tgupsend --help                 Show this help message")
         sys.exit(0)
 
@@ -39,7 +40,8 @@ def main():
             if not arg.startswith("--"):
                 config_file = arg
                 break
-        sys.exit(run_gui(config_path=config_file))
+        start_min = True if ("--minimized" in sys.argv or "-m" in sys.argv) else None
+        sys.exit(run_gui(config_path=config_file, start_minimized=start_min))
 
 
 if __name__ == "__main__":
