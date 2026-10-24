@@ -456,14 +456,14 @@ def run_initial_scan(
                 continue
             dirs.sort()
 
-        for fname in sorted(files):
-            if Path(fname).suffix.lower() in supported:
-                full = os.path.join(root, fname)
-                total += 1
-                if uploader.db.is_sent(full):
-                    skipped += 1
-                else:
-                    tracker.notify(full)
+            for fname in sorted(files):
+                if Path(fname).suffix.lower() in supported:
+                    full = os.path.join(root, fname)
+                    total += 1
+                    if uploader.db.is_sent(full):
+                        skipped += 1
+                    else:
+                        tracker.notify(full)
 
     pending = total - skipped
     logger.info(f"Scan: {total} found | {skipped} already sent | {pending} pending.")

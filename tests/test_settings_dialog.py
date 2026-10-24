@@ -2,6 +2,7 @@
 Unit tests for SettingsDialog.
 """
 
+import os
 import sys
 import unittest
 from PySide6.QtWidgets import QApplication
@@ -36,8 +37,8 @@ class TestSettingsDialog(unittest.TestCase):
         self.assertEqual(data["chat_id"], "-100123456789")
         self.assertEqual(data["telegram_api_id"], "987654")
         self.assertEqual(data["telegram_api_hash"], "abcdef")
-        self.assertEqual(data["watch_folder"], "/tmp/monitor")
-        self.assertEqual(data["watch_folders"], ["/tmp/monitor"])
+        self.assertEqual(data["watch_folder"], os.path.abspath("/tmp/monitor"))
+        self.assertEqual(data["watch_folders"], [os.path.abspath("/tmp/monitor")])
         self.assertEqual(data["encoder"], "nvenc")
         self.assertEqual(data["upload_workers"], 8)
         self.assertTrue(data["enable_notifications"])

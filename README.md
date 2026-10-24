@@ -1,93 +1,99 @@
 # 📡 Telegram Media Uploader (`tgupsend`)
 
-Monitoramento automatizado de diretórios locais com upload de fotos e vídeos em alta performance para grupos e canais do Telegram, utilizando o protocolo MTProto via **Telethon**, compressão acelerada por hardware (**FFmpeg / GPU**) e persistência transacional em **SQLite**.
+Automated local directory monitoring with high-performance media uploading (photos & videos) to Telegram channels and groups, powered by native MTProto via **Telethon**, hardware-accelerated video compression (**FFmpeg / GPU**), and transactional SQLite state tracking.
 
 ---
 
 <p align="center">
-  🌐 <b>Idiomas / Languages:</b>
-  <a href="README.md">Português</a> |
-  <a href="README.en.md">English</a>
+  🌐 <b>Languages / Idiomas:</b>
+  <b>English</b> |
+  <a href="README.pt.md">Português</a> |
+  <a href="README.es.md">Español</a>
 </p>
 
 ---
 
-## 📑 Sumário
+## 📑 Table of Contents
 
-- [Visão Geral](#-visão-geral)
-- [Funcionalidades Principais](#-funcionalidades-principais)
-- [Pré-requisitos](#-pré-requisitos)
-- [Instalação](#-instalação)
-- [Obtenção de Credenciais do Telegram](#-obtenção-de-credenciais-do-telegram)
-- [Configuração (`config.json`)](#-configuração-configjson)
-  - [Exemplo de Arquivo](#exemplo-de-configjson)
-  - [Tabela de Parâmetros](#tabela-de-parâmetros)
-- [Como Executar](#-como-executar)
-  - [Execução Direta](#execução-direta)
-  - [Execução como Serviço no Linux (systemd)](#execução-como-serviço-no-linux-systemd)
-- [Estrutura de Pastas e Comportamento](#-estrutura-de-pastas-e-comportamento)
-  - [Exemplo de Árvore de Diretórios](#exemplo-de-árvore-de-diretórios)
-  - [Mensagens Enviadas no Telegram](#mensagens-enviadas-no-telegram)
-  - [Regra de Pastas Ignoradas (`Screens`)](#regra-de-pastas-ignoradas-screens)
-- [Mecanismo de Compressão de Vídeo & GPU](#-mecanismo-de-compressão-de-vídeo--gpu)
-- [Verificação de Integridade de Arquivos](#-verificação-de-integridade-de-arquivos)
-- [Banco de Dados e Histórico (`sent_files.db`)](#-banco-de-dados-e-histórico-sent_filesdb)
-- [Logs e Monitoramento](#-logs-e-monitoramento)
-- [Resolução de Problemas (FAQ)](#-resolução-de-problemas-faq)
-- [Arquitetura do Projeto](#-arquitetura-do-projeto)
-
----
-
-## 🔎 Visão Geral
-
-O **Telegram Media Uploader v3.2** foi projetado para automação contínua de bibliotecas de mídia locais. Em vez de depender da API HTTP de bots tradicional (limitada a uploads lentos e arquivos menores), o projeto utiliza uma sessão **MTProto nativa** via biblioteca **Telethon**. Isso permite:
-
-- Upload de arquivos de até **2 GB** (limite oficial de bots no MTProto).
-- Upload acelerado com múltiplas conexões paralelas simultâneas (`workers`).
-- Compressão automática em dois estágios para vídeos que excedam 2 GB.
-- Rastreamento robusto em SQLite que sobrevive a reinicializações e falhas de conexão.
+- [Overview](#-overview)
+- [Key Features](#-key-features)
+- [Prerequisites](#-prerequisites)
+- [Installation](#-installation)
+- [Obtaining Telegram Credentials](#-obtaining-telegram-credentials)
+- [Configuration (`config.json`)](#-configuration-configjson)
+  - [Example Configuration](#example-configjson)
+  - [Parameter Reference](#parameter-reference)
+- [How to Run](#-how-to-run)
+  - [1. Native Desktop GUI](#1-native-desktop-gui)
+  - [2. Command-Line Interface (CLI)](#2-command-line-interface-cli)
+  - [3. Windows Standalone Executable & Setup Wizard](#3-windows-standalone-executable--setup-wizard-exe--installer)
+  - [4. Running as a Linux Systemd Service](#4-running-as-a-linux-systemd-service)
+- [Folder Structure and Behavior](#-folder-structure-and-behavior)
+  - [Directory Tree Example](#directory-tree-example)
+  - [Telegram Notification Flow](#telegram-notification-flow)
+  - [Ignored Folders Rule](#ignored-folders-rule)
+- [Video Compression Engine & GPU Acceleration](#-video-compression-engine--gpu-acceleration)
+- [File Integrity & Stability Checking](#-file-integrity--stability-checking)
+- [Database & State History (`sent_files.db`)](#-database--state-history-sent_filesdb)
+- [Logging & Progress Reporting](#-logging--progress-reporting)
+- [Troubleshooting & FAQ](#-troubleshooting--faq)
+- [System Architecture](#-system-architecture)
 
 ---
 
-## ⚡ Funcionalidades Principais
+## 🔎 Overview
 
-- 🚀 **Protocolo MTProto com Telethon:** Upload rápido com suporte a chunks paralelos (`upload_workers=4`) e criptografia acelerada em C com `cryptg`.
-- 👁️ **Monitoramento em Tempo Real:** Escuta contínua de eventos do sistema de arquivos (`create`, `modify`, `move`) via `watchdog`.
-- 🔍 **Varredura Inicial Inteligente:** Escaneia a pasta monitorada na inicialização em background, processando arquivos pendentes sem travar o início da escuta.
-- 🎬 **Compressão Inteligente de Vídeo:**
-  - Acionamento automático para arquivos que excedem `max_file_size_mb` (2000 MB).
-  - Cálculo dinâmico de bitrate baseado na duração do vídeo para atingir `target_size_mb` (1900 MB).
-  - Aceleração por hardware via GPU: **NVIDIA NVENC** (`h264_nvenc`), **AMD AMF** (`h264_amf`) ou **Intel QuickSync** (`h264_qsv`), com fallback automático para CPU (`libx264`).
-  - Segundo estágio de compressão agressiva (720p) se o primeiro passe ainda exceder o limite.
-  - Geração automática de miniatura/thumbnail e metadados de vídeo (`width`, `height`, `duration`, streaming flag).
-- 🛡️ **Verificação de Prontidão e Integridade (`FileReadinessChecker`):**
-  - Checagem de tamanho estático em múltiplos intervalos (`file_stable_checks`).
-  - Verificação de idade do arquivo (`file_stable_seconds`).
-  - Inspeção de container via `ffprobe` para garantir que o vídeo não esteja incompleto ou com atom `moov` ausente durante cópias/downloads.
-- 🗃️ **Persistência SQLite Confiável:**
-  - Banco `sent_files.db` com modo WAL (`Write-Ahead Logging`) e threads sincronizadas.
-  - Chave primária SHA-1 do caminho absoluto para garantir idempotência e evitar reenvios.
-- 📁 **Organização e Notificações por Subpasta:**
-  - Envia cabeçalho informando a pasta e a quantidade de arquivos (`📁 Uploading: <nome> | 📊 N file(s)`).
-  - Upload ordenado com intervalo anti-flood configurável (`delay_between_uploads`).
-  - Notificação de encerramento da pasta (`✅ Completed: <nome>`).
-- 🚫 **Regra de Exclusão Automática:**
-  - Ignora automaticamente qualquer pasta com o nome `Screens` (case-insensitive) e todo o seu conteúdo.
-- 📊 **Progresso Balanceado:**
-  - Exibe porcentagem, taxa de transferência em MB/s e barra visual no terminal e logs a cada 10% ou a cada 60 segundos, evitando poluição de logs.
-- 🔄 **Resiliência e Recuperação:**
-  - Tratamento automático de `FloodWaitError` do Telegram com pausa dinâmica.
-  - Até 3 tentativas de reenvio em caso de falhas transitórias de rede ou RPC.
+**Telegram Media Uploader** (`tgupsend`) is designed for continuous, unattended automation of local media libraries. Rather than relying on the standard HTTP Bot API (which imposes strict file size limits of 50 MB and slow single-thread uploads), the project connects via **native MTProto** using the **Telethon** library. This delivers:
+
+- Media uploads up to **2 GB** (Telegram's official bot limit on MTProto).
+- Multi-connection parallel chunk streaming (`upload_workers`).
+- Automatic two-stage video compression for files exceeding 2 GB with GPU acceleration (NVENC, AMF, QuickSync) or CPU fallback.
+- Multi-folder real-time monitoring and recursive subfolder scanning.
+- Transactional SQLite state tracking that seamlessly resumes across reboots, network interruptions, or crashes.
+- Modern desktop GUI built with PySide6 (Qt) featuring system tray integration, autostart on boot, and a full Windows installer wizard.
 
 ---
 
-## 📋 Pré-requisitos
+## ⚡ Key Features
 
-1. **Python 3.9+** instalado.
-2. **FFmpeg** e **ffprobe** instalados e acessíveis no `PATH` do sistema.
-3. Compilador C (opcional, recomendado para instalar a biblioteca `cryptg`).
+- 🚀 **Native MTProto Protocol (Telethon):** Fast uploads utilizing parallel connection workers (`upload_workers=4`) and C-accelerated encryption via `cryptg`.
+- 🖥️ **Modern Desktop GUI (PySide6):** Real-time telemetry, upload speed (MB/s), visual progress bar, colorized live logs, and searchable upload history.
+- 🛎️ **System Tray & Desktop Notifications:** Minimizes cleanly to tray while continuing background monitoring; native desktop alerts on upload completion or failure.
+- 📂 **Multi-Folder Monitoring (`watch_folders`):** Monitor multiple distinct directories simultaneously in a single process.
+- 👁️ **Real-Time Directory Monitoring:** Instant notification on file creation, modification, or move events using `watchdog`.
+- 🔍 **Recursive Background Initial Scan:** Recursively walks watch directories and nested subfolders upon startup, queuing pending files without blocking the UI or event listeners.
+- 🎬 **Smart Video Compression:**
+  - Automatically triggers when video file size $\ge$ `max_file_size_mb` (2000 MB).
+  - Dynamically calculates target video bitrate from exact duration to hit `target_size_mb` (1900 MB).
+  - Hardware GPU acceleration: **NVIDIA NVENC** (`h264_nvenc`), **AMD AMF** (`h264_amf`), or **Intel QuickSync** (`h264_qsv`), with automatic fallback to CPU (`libx264`).
+  - Second-stage aggressive downscaling (720p) if the first pass remains above the size ceiling.
+  - Generates custom thumbnail image and embeds video stream attributes (width, height, duration, faststart streaming flag).
+- 🛡️ **File Readiness & Anti-Corruption (`FileReadinessChecker`):**
+  - Multi-reading size stability verification (`file_stable_checks`).
+  - Inactivity window check (`file_stable_seconds`).
+  - Container inspection via `ffprobe` to ensure the file is complete and not actively downloading or missing the MP4 `moov` atom.
+- 🗃️ **Reliable SQLite Tracking:**
+  - Thread-safe SQLite database (`sent_files.db`) with Write-Ahead Logging (`WAL`).
+  - Indexed primary key using SHA-1 hash of the normalized absolute path.
+- 📁 **Subfolder Organization & Grouping:**
+  - Dispatches folder announcement messages (`📁 Uploading: <name> | 📊 N file(s)`).
+  - Uploads files sequentially with anti-flood delay (`delay_between_uploads`).
+  - Sends folder completion messages (`✅ Completed: <name>`).
+- 🚫 **Configurable Folder Exclusions (`ignored_folders`):**
+  - Automatically skips configured folder names (e.g., `Screens`, `temp`, `.git`) and all nested subfolders.
+- 📦 **Standalone Binaries & Windows Installer:**
+  - Inno Setup 6 installer wizard for Windows with Start Menu shortcuts, Desktop icon, and uninstaller.
+  - Standalone single-file executable requiring no pre-installed Python.
 
-### Instalando o FFmpeg
+---
+
+## 📋 Prerequisites
+
+1. **Python 3.9+** installed.
+2. **FFmpeg** and **ffprobe** installed and available in system `PATH`.
+3. *(Optional)* C Compiler (recommended for building `cryptg`).
+
+### Installing FFmpeg
 
 - **Ubuntu / Debian:**
   ```bash
@@ -105,76 +111,79 @@ O **Telegram Media Uploader v3.2** foi projetado para automação contínua de b
   ```
 
 - **Windows:**
-  - Baixe o pacote executável no site oficial [ffmpeg.org](https://ffmpeg.org/download.html) ou instale via `winget`:
+  - Via `winget`:
     ```powershell
     winget install Gyan.FFmpeg
     ```
-  - Certifique-se de que `ffmpeg` e `ffprobe` estejam nas variáveis de ambiente do sistema (`PATH`).
+  - Or download official binaries from [ffmpeg.org](https://ffmpeg.org/download.html) and add the `bin` folder to system `PATH`.
 
 ---
 
-## 🔧 Instalação
+## 🔧 Installation
 
-1. **Clone o repositório:**
+1. **Clone the repository:**
    ```bash
    git clone https://github.com/arthuralvesdev/tgupsend.git
    cd tgupsend
    ```
 
-2. **Crie e ative um ambiente virtual:**
+2. **Create and activate a virtual environment:**
    ```bash
-   python3 -m venv .venv
+   python -m venv .venv
+
+   # On Linux/macOS:
    source .venv/bin/activate
-   # No Windows:
-   # .venv\Scripts\activate
+
+   # On Windows (PowerShell):
+   .\.venv\Scripts\Activate.ps1
+   # On Windows (CMD):
+   .\.venv\Scripts\activate.bat
    ```
 
-3. **Instale as dependências do projeto:**
+3. **Install project dependencies:**
    ```bash
    pip install -r requirements.txt
    ```
 
-4. *(Opcional, altamente recomendado)* **Instale o `cryptg` para aceleração C do Telethon:**
+4. *(Optional, highly recommended)* **Install `cryptg` for C-accelerated encryption:**
    ```bash
    pip install cryptg
    ```
-   > ℹ️ O `cryptg` acelera a criptografia e descriptografia do protocolo MTProto utilizando rotinas nativas em C. Quando presente, a velocidade de upload pode aumentar consideravelmente.
 
 ---
 
-## 🔑 Obtenção de Credenciais do Telegram
+## 🔑 Obtaining Telegram Credentials
 
-O `tgupsend` utiliza a autenticação de bot conectada à infraestrutura MTProto do Telegram. Para isso, você precisará de três informações essenciais:
+`tgupsend` connects a bot account through MTProto. Three credentials are required:
 
 ### 1. Bot Token
-1. No Telegram, converse com o [@BotFather](https://t.me/BotFather).
-2. Envie o comando `/newbot` e siga os passos fornecidos.
-3. Guarde o **Token de Acesso HTTP** fornecido (formato: `123456789:ABCdefGHI-jklMNOpqrSTUvwxYZ`).
+1. Open Telegram and search for [@BotFather](https://t.me/BotFather).
+2. Send `/newbot` and follow the instructions to set a name and username.
+3. Save the generated token (e.g., `123456789:ABCdefGHI-jklMNOpqrSTUvwxYZ`).
 
-### 2. Telegram API ID e API Hash
-1. Acesse o portal oficial de desenvolvedores do Telegram: [https://my.telegram.org](https://my.telegram.org).
-2. Faça login com o número de telefone da sua conta do Telegram.
-3. Vá para a seção **API development tools**.
-4. Crie uma aplicação (o nome e a descrição podem ser qualquer texto simples, ex: `tgupsend`).
-5. Anote o valor numérico do **`api_id`** e a string hexadecimal do **`api_hash`**.
+### 2. Telegram API ID and API Hash
+1. Log in to [https://my.telegram.org](https://my.telegram.org) with your Telegram phone number.
+2. Navigate to **API development tools**.
+3. Create a new app (title and short name can be arbitrary, e.g. `tgupsend`).
+4. Note your numeric **`api_id`** and hexadecimal string **`api_hash`**.
 
-### 3. Chat ID do Grupo ou Canal de Destino
-- Adicione seu bot como **Administrador** no grupo ou canal de destino (com permissões para enviar mensagens e mídias).
-- Para obter o Chat ID numérico:
-  - **Opção A:** Adicione temporariamente o bot [@userinfobot](https://t.me/userinfobot) ou [@RawDataBot](https://t.me/RawDataBot) ao grupo e copie o ID exibido (geralmente começa com `-100`).
-  - **Opção B:** Acesse a URL `https://api.telegram.org/bot<SEU_BOT_TOKEN>/getUpdates` no navegador e busque por `"chat":{"id": -100xxxxxxxxxx}` após enviar uma mensagem no grupo.
+### 3. Destination Chat ID
+- Add your bot as an **Administrator** in the target channel or group.
+- To obtain the Chat ID:
+  - Add [@userinfobot](https://t.me/userinfobot) or [@RawDataBot](https://t.me/RawDataBot) to the group, or:
+  - Visit `https://api.telegram.org/bot<YOUR_BOT_TOKEN>/getUpdates` and look for `"chat":{"id": -100xxxxxxxxxx}`.
 
 ---
 
-## ⚙️ Configuração (`config.json`)
+## ⚙️ Configuration (`config.json`)
 
-Crie seu arquivo de configuração copiando o modelo de exemplo:
+You can configure settings via the GUI **Settings** dialog or by editing `config.json`:
 
 ```bash
 cp config.example.json config.json
 ```
 
-### Exemplo de `config.json`
+### Example `config.json`
 
 ```json
 {
@@ -183,7 +192,10 @@ cp config.example.json config.json
     "telegram_api_id": 12345678,
     "telegram_api_hash": "0123456789abcdef0123456789abcdef",
     "telegram_session_name": "telegram_uploader",
-    "watch_folder": "/caminho/para/pasta/monitorar",
+    "watch_folders": [
+        "C:\\Media\\Folder1",
+        "C:\\Media\\Folder2"
+    ],
     "max_file_size_mb": 2000,
     "target_size_mb": 1900,
     "encoder": "auto",
@@ -192,105 +204,115 @@ cp config.example.json config.json
     "file_stable_seconds": 10,
     "file_stable_checks": 3,
     "delay_between_uploads": 1,
-    "upload_workers": 4
+    "upload_workers": 4,
+    "enable_notifications": true,
+    "ignored_folders": ["Screens", "temp", ".git"],
+    "autostart_on_boot": false,
+    "start_minimized": false
 }
 ```
 
-### Tabela de Parâmetros
+### Parameter Reference
 
-| Campo | Tipo | Padrão | Descrição |
+| Parameter | Type | Default | Description |
 |---|---|---|---|
-| `bot_token` | `string` | *(obrigatório)* | Token de autenticação gerado pelo `@BotFather`. |
-| `chat_id` | `string` / `int` | *(obrigatório)* | ID do chat, grupo ou canal de destino (ex: `"-1001234567890"`). |
-| `telegram_api_id` | `int` | *(obrigatório)* | API ID numérico obtido em `my.telegram.org`. |
-| `telegram_api_hash` | `string` | *(obrigatório)* | API Hash alfanumérico obtido em `my.telegram.org`. |
-| `telegram_session_name` | `string` | `"telegram_uploader"` | Nome base do arquivo de sessão do Telethon (`.session`). |
-| `watch_folder` | `string` | *(obrigatório)* | Caminho absoluto ou relativo da pasta a ser monitorada. |
-| `max_file_size_mb` | `float` | `2000` | Tamanho limite em MB. Vídeos acima deste tamanho serão comprimidos automaticamente. |
-| `target_size_mb` | `float` | `1900` | Tamanho alvo em MB para o qual o compressor ajustará o bitrate. |
-| `encoder` | `string` | `"auto"` | Mecanismo de codificação de vídeo: `"auto"`, `"nvenc"`, `"amf"`, `"qsv"` ou `"cpu"`. |
-| `db_file` | `string` | `"sent_files.db"` | Caminho do arquivo de banco de dados SQLite para registro de arquivos enviados. |
-| `folder_idle_seconds` | `float` | `0` | Tempo mínimo de inatividade (em segundos) de uma pasta antes de iniciar o upload. |
-| `file_stable_seconds` | `float` | `10` | Tempo mínimo em que o arquivo deve permanecer sem modificação de data/tamanho. |
-| `file_stable_checks` | `int` | `3` | Número de medições consecutivas para confirmar que o tamanho do arquivo não está variando. |
-| `delay_between_uploads` | `float` | `1` | Intervalo em segundos entre envios sucessivos para evitar limites de flood. |
-| `upload_workers` | `int` | `4` | Conexões paralelas simultâneas para upload de partes dos arquivos no Telegram. |
+| `bot_token` | `string` | *(required)* | Telegram Bot Token from `@BotFather`. |
+| `chat_id` | `string` / `int` | *(required)* | Target channel, group, or user ID (e.g., `"-1001234567890"`). |
+| `telegram_api_id` | `int` | *(required)* | Numeric API ID from `my.telegram.org`. |
+| `telegram_api_hash` | `string` | *(required)* | Alphanumeric API Hash from `my.telegram.org`. |
+| `telegram_session_name` | `string` | `"telegram_uploader"` | Base filename for the Telethon session storage (`.session`). |
+| `watch_folder` / `watch_folders` | `string` / `array` | *(required)* | Single path or list of paths to directories being monitored. |
+| `max_file_size_mb` | `float` | `2000` | Size threshold in MB. Videos at or above this limit trigger compression. |
+| `target_size_mb` | `float` | `1900` | Target size in MB used for calculating compression bitrate. |
+| `encoder` | `string` | `"auto"` | Video encoder selector: `"auto"`, `"nvenc"`, `"amf"`, `"qsv"`, or `"cpu"`. |
+| `db_file` | `string` | `"sent_files.db"` | Path to SQLite database file tracking uploaded files. |
+| `folder_idle_seconds` | `float` | `0` | Quiet period (in seconds) required for a folder before dispatching uploads. |
+| `file_stable_seconds` | `float` | `10` | Minimum file age without modification before considering it ready. |
+| `file_stable_checks` | `int` | `3` | Number of consecutive readings verifying file size invariance. |
+| `delay_between_uploads` | `float` | `1` | Delay in seconds between successive uploads to prevent rate limiting. |
+| `upload_workers` | `int` | `4` | Number of parallel chunk upload workers for Telethon MTProto client. |
+| `enable_notifications` | `bool` | `true` | Enables native system desktop notifications via tray icon. |
+| `ignored_folders` | `array` | `["Screens"]` | List of folder names automatically ignored during scanning. |
+| `autostart_on_boot` | `bool` | `false` | Automatically launches the application on system user login. |
+| `start_minimized` | `bool` | `false` | Starts the application minimized into the system tray. |
 
 ---
 
-## ▶️ Como Executar
+## ▶️ How to Run
 
-### 1. Interface Gráfica Desktop (GUI)
+### 1. Native Desktop GUI
 
-Para iniciar a interface gráfica nativa (Windows, macOS e Linux):
+To launch the cross-platform PySide6 graphical interface (Windows, macOS, Linux):
 
 ```bash
 python gui_uploader.py
-# ou
+# or
 python -m tgupsend
 ```
 
-**Recursos da GUI:**
-- 📊 **Dashboard em Tempo Real:** Telemetria de upload (progresso, MB/s, ETA) e transcodificação FFmpeg.
-- ⚙️ **Diálogo de Configuração:** Gerenciamento visual de credenciais, seletor de pastas e botão para testar a conexão com o Telegram.
-- 🛎️ **Bandeja do Sistema (System Tray):** Minimiza para a bandeja e continua operando em background; menu de contexto com opções para pausar, retomar ou restaurar.
-- 📜 **Histórico & Logs:** Consulta em tempo real aos registros de envio no banco SQLite e console de logs coloridos.
+**GUI Features:**
+- 📊 **Real-Time Telemetry:** Live upload speed (MB/s), visual progress bar, ETA, and active FFmpeg video transcoding details.
+- ⚙️ **Settings Dialog:** Visual form to manage Telegram credentials, folder picker dialog, and instant connection test button.
+- 🛎️ **System Tray Integration:** Minimizes cleanly to tray while continuing background monitoring; right-click menu to pause, resume, or restore.
+- 📜 **Activity History & Live Logs:** View historical uploads queried directly from SQLite, along with a live streaming colorized log console.
 
 ---
 
-### 2. Linha de Comando (CLI)
+### 2. Command-Line Interface (CLI)
 
-Para iniciar o monitoramento em modo terminal / servidor:
+To run in headless or terminal mode:
 
 ```bash
 python telegram_uploader.py
-# ou
+# or
 python -m tgupsend --cli
 ```
 
-O ciclo de inicialização executará os seguintes passos:
-1. Validação das configurações e diretórios.
-2. Conexão MTProto com os servidores do Telegram.
-3. Carregamento do histórico a partir do SQLite (`sent_files.db`) exibindo quantos arquivos já foram enviados no passado.
-4. Inicialização da **varredura inicial** em background para identificar arquivos pendentes.
-5. Início do observador de eventos do sistema de arquivos (`watchdog`).
-6. Encerramento gracioso ao pressionar `Ctrl+C`.
+Startup sequence:
+1. Validates configuration and verifies mandatory fields.
+2. Connects to MTProto servers and authenticates bot.
+3. Loads SQLite history and displays recorded upload count.
+4. Starts recursive background initial scan to identify and queue pending files.
+5. Starts filesystem watcher (`watchdog`).
+6. Graceful shutdown on `Ctrl+C`.
+
 ---
-### 3. Gerando Executável para Windows (`.exe` Standalone)
 
-Você pode compilar o `tgupsend` em um arquivo executável único para Windows, sem necessidade de instalar o Python na máquina final:
+### 3. Windows Standalone Executable & Setup Wizard (`.exe` & Installer)
 
-- **Via Script Automático:**
+You can bundle `tgupsend` into a single standalone Windows executable or a full setup installer wizard with Start Menu shortcuts, Desktop icon, and uninstaller:
+
+- **Via Automated Build Scripts:**
   ```cmd
-  :: No Prompt de Comando (CMD):
+  :: Command Prompt (CMD):
   build_windows.bat
 
-  :: Ou no PowerShell:
+  :: PowerShell:
   .\build_windows.ps1
   ```
-  O executável standalone será gerado em `dist\tgupsend.exe`.
+  The standalone executable will be generated at `dist\tgupsend.exe`, and if Inno Setup is installed, the setup wizard installer will be compiled to `dist\tgupsend-setup-v3.3.0.exe`.
 
-- **Via PyInstaller Manual:**
+- **Via Inno Setup Directly (after PyInstaller build):**
   ```cmd
-  pip install pyinstaller
-  pyinstaller --clean tgupsend.spec
+  "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\tgupsend.iss
   ```
 
-- **Via Script Linux:**
+- **Via Linux Automated Build Script:**
   ```bash
   ./build_linux.sh
   ```
-  O executável standalone Linux será gerado em `dist/tgupsend`.
+  The standalone Linux binary will be produced in `dist/tgupsend`.
 
-- **Via GitHub Actions (Compilação Multi-plataforma na Nuvem):**
-  O repositório inclui o workflow `.github/workflows/build-binaries.yml`, que compila os binários `dist/tgupsend.exe` (Windows) e `dist/tgupsend` (Linux) automaticamente em runners da nuvem a cada release tag ou disparo manual (aba *Actions* do GitHub).
+- **Via GitHub Actions (Multi-Platform Cloud CI):**
+  The repository includes `.github/workflows/build-binaries.yml`, which compiles `dist/tgupsend.exe` and `dist/tgupsend-setup-*.exe` (Windows), plus `dist/tgupsend` (Linux) automatically in cloud runners on release tags or via manual workflow trigger (*Actions* tab in GitHub).
+
 ---
 
-### Execução como Serviço no Linux (systemd)
+### 4. Running as a Linux Systemd Service
 
-Para manter o serviço em execução permanente em servidores ou estações Linux:
+For continuous 24/7 background operation:
 
-1. Crie o arquivo de serviço `/etc/systemd/system/telegram-uploader.service`:
+1. Create `/etc/systemd/system/telegram-uploader.service`:
 
 ```ini
 [Unit]
@@ -306,118 +328,104 @@ Restart=on-failure
 RestartSec=10
 StandardOutput=journal
 StandardError=journal
-
-# Variáveis opcionais
 Environment=PYTHONUNBUFFERED=1
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-> ⚠️ **Atenção:** Substitua `User`, `WorkingDirectory` e o caminho do interpretador Python para os valores reais da sua máquina.
+> ⚠️ Replace `User`, `WorkingDirectory`, and the Python binary path with the appropriate values for your system.
 
-2. Ative e inicie o serviço:
-
+2. Enable and start the service:
 ```bash
 sudo systemctl daemon-reload
 sudo systemctl enable telegram-uploader
 sudo systemctl start telegram-uploader
 ```
 
-3. Para visualizar os logs em tempo real:
-
-```bash
-journalctl -u telegram-uploader -f
-```
-
 ---
 
-## 📁 Estrutura de Pastas e Comportamento
+## 📁 Folder Structure and Behavior
 
-O uploader varre recursivamente a pasta configurada em `watch_folder`. Os arquivos na raiz da pasta e em qualquer subpasta são agrupados e enviados de forma organizada.
+The uploader recursively monitors all directories specified in `watch_folders`. Files in the root and in any subfolders are grouped and uploaded systematically.
 
-### Exemplo de Árvore de Diretórios
+### Directory Tree Example
 
 ```
 monitorar/
-├── Viagem_2026/
-│   ├── praia.jpg
+├── Vacation_2026/
+│   ├── beach.jpg
 │   ├── drone_4k.mp4
-│   └── Screens/                <-- IGNORADO AUTOMATICAMENTE
+│   └── Screens/                <-- AUTOMATICALLY IGNORED
 │       ├── screenshot_01.png
 │       └── screenshot_02.png
-├── Documentos/
-│   ├── comprovante.png
-│   └── aula.mkv
-└── foto_avulsa.jpg
+├── Documents/
+│   ├── receipt.png
+│   └── lecture.mkv
+└── standalone_photo.jpg
 ```
 
-### Mensagens Enviadas no Telegram
+### Telegram Notification Flow
 
-Ao processar a pasta `Viagem_2026`:
+When processing `Vacation_2026`:
 
-1. **Mensagem de Abertura:**
+1. **Folder Announcement:**
    ```
-   📁 Uploading: Viagem_2026
+   📁 Uploading: Vacation_2026
    📊 2 file(s)
    ```
-2. **Arquivos Enviados:**
-   - `praia.jpg` (enviado como foto de alta resolução).
-   - `drone_4k.mp4` (enviado como vídeo com suporte a streaming, miniatura automática e metadados).
-3. **Mensagem de Conclusão:**
+2. **Uploaded Files:**
+   - `beach.jpg` (sent as high-resolution photo).
+   - `drone_4k.mp4` (sent as streaming video with embedded thumbnail and duration attributes).
+3. **Folder Completion:**
    ```
-   ✅ Completed: Viagem_2026
+   ✅ Completed: Vacation_2026
    ```
 
-### Regra de Pastas Ignoradas (`Screens`)
+### Ignored Folders Rule
 
-Por padrão, a aplicação inclui a constante:
-```python
-IGNORED_FOLDER_NAMES = {"screens"}
-```
-
-Qualquer pasta cujo nome seja exatamente `Screens` (sem distinção de maiúsculas e minúsculas), bem como quaisquer arquivos contidos dentro dela ou de suas subpastas, são **completamente ignorados** durante a varredura inicial e em tempo real.
+By default, any folder whose name matches an entry in `ignored_folders` (case-insensitive, e.g., `Screens`, `temp`, `.git`), along with all nested contents, is **completely ignored** during startup scans and real-time monitoring.
 
 ---
 
-## 🎬 Mecanismo de Compressão de Vídeo & GPU
+## 🎬 Video Compression Engine & GPU Acceleration
 
-Quando um vídeo tem tamanho igual ou superior a `max_file_size_mb` (2000 MB):
+When a video file meets or exceeds `max_file_size_mb` (2000 MB):
 
-1. **Detecção de Duração e Bitrate:**
-   O sistema executa `ffprobe` para extrair a duração exata do arquivo. O bitrate do vídeo é calculado pela fórmula:
+1. **Duration & Bitrate Calculation:**
+   The engine executes `ffprobe` to determine precise duration. Bitrate is calculated via:
    $$\text{bitrate (kbps)} = \max\left(400, \frac{\text{target\_bits} - \text{audio\_bits}}{\text{duration}}\right)$$
-   garantindo que o arquivo final fique próximo a `target_size_mb` (1900 MB).
+   guaranteeing the output remains near `target_size_mb` (1900 MB).
 
-2. **Seleção de Codificador:**
-   - `"auto"`: Testa a disponibilidade de codificadores na seguinte ordem:
-     1. **NVIDIA NVENC** (`h264_nvenc` com preset `p4`)
-     2. **AMD AMF** (`h264_amf` com qualidade `speed`)
-     3. **Intel QuickSync** (`h264_qsv` com preset `veryfast`)
-     4. Fallback para **CPU** (`libx264` com preset `veryfast`)
-   - Caso a codificação por GPU falhe durante a execução, o sistema automaticamente tenta uma segunda vez utilizando a CPU.
+2. **Encoder Selection:**
+   - `"auto"` checks availability in order:
+     1. **NVIDIA NVENC** (`h264_nvenc` with preset `p4`)
+     2. **AMD AMF** (`h264_amf` with quality `speed`)
+     3. **Intel QuickSync** (`h264_qsv` with preset `veryfast`)
+     4. CPU Fallback (`libx264` with preset `veryfast`)
+   - If GPU transcoding fails mid-process, the engine automatically retries with CPU encoding.
 
-3. **Segundo Estágio de Compressão (Agressivo):**
-   Se após o primeiro passe o arquivo gerado ainda estiver acima de `target_size_mb`, é aplicado um segundo passe reduzindo a resolução para **720p** (`scale=1280:-2`) e áudio em 96 kbps.
+3. **Second-Stage Aggressive Downscale:**
+   If the output file remains above `target_size_mb` after the first pass, a second pass is executed downscaling to **720p** (`scale=1280:-2`) with 96 kbps audio.
 
-4. **Limpeza Automática:**
-   Arquivos temporários criados em `temp_compressed/` são excluídos automaticamente assim que o upload for finalizado.
-
----
-
-## 🛡️ Verificação de Integridade de Arquivos
-
-Para evitar o upload de arquivos corrompidos ou que ainda estejam sendo gravados (por download, renderização ou cópia de rede), o componente `FileReadinessChecker` realiza três validações antes de liberar qualquer arquivo:
-
-1. **Estabilidade de Tamanho:** Realiza leituras consecutivas (`file_stable_checks`) com intervalos fracionados para certificar que os bytes não estão aumentando.
-2. **Tempo de Modificação (`mtime`):** O arquivo precisa ter sua última data de modificação anterior ao limite estipulado em `file_stable_seconds`.
-3. **Validação de Container (`ffprobe`):** Em vídeos, o `ffprobe` inspeciona os streams de vídeo. Se o container estiver corrompido ou o atom `moov` ainda não foi gravado no final do arquivo MP4, o uploader aguarda até que a gravação termine (com timeout configurável de até 120 minutos).
+4. **Automatic Cleanup:**
+   Temporary transcode files generated in `temp_compressed/` are safely deleted immediately following successful upload.
 
 ---
 
-## 🗄️ Banco de Dados e Histórico (`sent_files.db`)
+## 🛡️ File Integrity & Stability Checking
 
-O rastreamento de envios utiliza SQLite local com a seguinte estrutura de tabela:
+To prevent uploading partially-written files (from active downloads, network transfers, or video rendering), `FileReadinessChecker` conducts three validations:
+
+1. **Size Invariance:** Performs consecutive readings (`file_stable_checks`) separated by fractional delays to ensure size is stationary.
+2. **Modification Timestamp (`mtime`):** Verifies file has not been modified within `file_stable_seconds`.
+3. **Container Integrity (`ffprobe`):** For video files, `ffprobe` validates the stream and verifies the MP4 `moov` atom is present before initiating transfer.
+
+---
+
+## 🗄️ Database & State History (`sent_files.db`)
+
+Uploaded files are tracked in a local SQLite database:
 
 ```sql
 CREATE TABLE sent_files (
@@ -427,29 +435,29 @@ CREATE TABLE sent_files (
 );
 ```
 
-- O `file_hash` é gerado pelo hash SHA-1 do caminho absoluto normalizado do arquivo:
+- `file_hash` is computed as the SHA-1 digest of the normalized absolute path:
   ```python
   hashlib.sha1(os.path.abspath(path).encode()).hexdigest()
   ```
-- Ao reiniciar a aplicação, a lista é preservada integralmente. Se você mover arquivos ou desejar reenviar itens específicos, você pode inspecionar ou limpar registros via `sqlite3`:
+- Upload history persists across reboots. You can inspect or clear records using `sqlite3`:
 
 ```bash
-# Ver quantidade de arquivos enviados:
+# Query uploaded count:
 sqlite3 sent_files.db "SELECT count(*) FROM sent_files;"
 
-# Ver os últimos 10 arquivos enviados:
+# Inspect last 10 uploads:
 sqlite3 sent_files.db "SELECT file_path, sent_at FROM sent_files ORDER BY sent_at DESC LIMIT 10;"
 
-# Limpar todo o histórico para forçar reenvio:
+# Reset upload database:
 sqlite3 sent_files.db "DELETE FROM sent_files;"
 ```
 
 ---
 
-## 📝 Logs e Monitoramento
+## 📝 Logging & Progress Reporting
 
-- **Console / stdout:** Mensagens formatadas em nível `INFO`.
-- **Arquivo de Log (`uploader.log`):** Registros detalhados em nível `DEBUG`, com timestamps precisos no formato:
+- **Console / stdout:** Clean, formatted output at `INFO` level.
+- **Log File (`uploader.log`):** In-depth `DEBUG` entries with timestamps:
   ```
   [2026-10-11 14:32:01] INFO     Uploading video: drone_4k.mp4 (1450 MB)
   [2026-10-11 14:32:30] INFO     Upload drone_4k.mp4: [##########----------]  50.0% (725/1450 MB | 24.2 MB/s)
@@ -458,42 +466,42 @@ sqlite3 sent_files.db "DELETE FROM sent_files;"
 
 ---
 
-## ❓ Resolução de Problemas (FAQ)
+## ❓ Troubleshooting & FAQ
 
 ### 1. `cryptg NOT installed. Run: pip install cryptg`
-- **Causa:** O pacote C de aceleração não está instalado no ambiente Python.
-- **Solução:** Execute `pip install cryptg`. Se falhar por falta de compilador C, instale `gcc` / `build-essential` no Linux ou as ferramentas de compilação do Visual Studio no Windows. O sistema continuará funcionando normalmente sem ele, apenas com throughput de upload menor.
+- **Cause:** C acceleration extension is not installed in the Python environment.
+- **Solution:** Run `pip install cryptg`. If compilation fails due to a missing compiler, install `gcc` / `build-essential` on Linux or Visual Studio C++ Build Tools on Windows. The program continues to function without it, using pure-Python encryption with reduced upload throughput.
 
 ### 2. `FloodWaitError: waiting X seconds...`
-- **Causa:** O Telegram aplicou uma taxa de limitação temporária por excesso de requisições na API.
-- **Comportamento:** O uploader pausa automaticamente a execução pelo tempo estipulado (`e.seconds + 5`) e retoma o envio em seguida sem perder o estado.
+- **Cause:** Telegram API rate limits triggered by excessive requests.
+- **Behavior:** The uploader automatically sleeps for the requested interval (`e.seconds + 5`) and resumes without dropping jobs.
 
 ### 3. `Required field not configured: 'key' in config.json`
-- **Causa:** Um dos campos obrigatórios (`bot_token`, `chat_id`, `telegram_api_id`, `telegram_api_hash`, `watch_folder`) ainda possui o valor padrão ou está em branco.
-- **Solução:** Preencha suas credenciais reais no `config.json`.
+- **Cause:** A required parameter (`bot_token`, `chat_id`, `telegram_api_id`, `telegram_api_hash`, `watch_folders`) retains its default placeholder value or is empty.
+- **Solution:** Enter valid credentials in `config.json` or configure them via the desktop Settings dialog.
 
 ### 4. `No MTProto connection`
-- **Causa:** Falha ao autenticar com o Telegram ou credenciais de API inválidas.
-- **Solução:**
-  - Verifique se o `bot_token` é válido com o `@BotFather`.
-  - Verifique se o `telegram_api_id` é um número inteiro válido e `telegram_api_hash` corresponde exatamente ao registrado em `my.telegram.org`.
-  - Verifique se há conectividade com os IPs do Telegram (portas 443 e 80).
+- **Cause:** Authentication failure or invalid credentials.
+- **Solution:**
+  - Verify `bot_token` with `@BotFather`.
+  - Verify numeric `telegram_api_id` and hexadecimal `telegram_api_hash` match `my.telegram.org`.
+  - Confirm outbound network connectivity on ports 443 and 80.
 
-### 5. Arquivos grandes falham ao comprimir
-- **Causa:** FFmpeg não encontrado ou sem espaço em disco no diretório temporário.
-- **Solução:**
-  - Teste a execução do FFmpeg no terminal: `ffmpeg -version`.
-  - Certifique-se de haver espaço livre suficiente para salvar o arquivo intermediário em `temp_compressed/`.
+### 5. Large files fail during compression
+- **Cause:** FFmpeg missing from `PATH` or insufficient free disk space.
+- **Solution:**
+  - Verify `ffmpeg -version` in terminal.
+  - Ensure enough free space exists for temporary transcode storage in `temp_compressed/`.
 
 ---
 
-## 🏛️ Arquitetura do Projeto
+## 🏛️ System Architecture
 
-Para detalhes aprofundados sobre a arquitetura dos componentes internos, fluxo de dados assíncrono e diagramas conceituais, consulte o documento:
+For in-depth architectural details, event bus lifecycle, and component interaction diagrams:
 👉 **[docs/architecture.md](docs/architecture.md)**
 
 ---
 
 <p align="center">
-  Desenvolvido com foco em velocidade, estabilidade e automação resiliente de mídia.
+  Engineered for speed, stability, and resilient media automation.
 </p>

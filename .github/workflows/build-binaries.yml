@@ -3,9 +3,13 @@ name: Build Standalone Binaries (Windows & Linux)
 on:
   workflow_dispatch:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
-
+  pull_request:
+    branches:
+      - main
 jobs:
   build-windows:
     name: Build tgupsend.exe (Windows x64)
@@ -40,22 +44,39 @@ jobs:
             Write-Error "Binary dist\tgupsend.exe not found!"
             exit 1
           }
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Build Windows Setup Installer
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\tgupsend.iss
+          if (Test-Path "dist\tgupsend-setup-*.exe") {
+            $setup = (Get-Item "dist\tgupsend-setup-*.exe")
+            $size = [math]::Round($setup.Length / 1MB, 2)
+            Write-Host "Installer built successfully: $($setup.Name) ($size MB)"
+          } else {
+            Write-Error "Installer dist\tgupsend-setup-*.exe not found!"
+            exit 1
+          }
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: tgupsend-windows-x64
-          path: dist/tgupsend.exe
+          path: |
+            dist/tgupsend.exe
+            dist/tgupsend-setup-*.exe
           retention-days: 14
 
       - name: Create Release Asset
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/tgupsend.exe
+          files: |
+            dist/tgupsend.exe
+            dist/tgupsend-setup-*.exe
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
   build-linux:
     name: Build tgupsend (Linux x64)
     runs-on: ubuntu-latest

@@ -12,7 +12,7 @@ from tgupsend.core.config import validate_config, load_config, save_config, DEFA
 from tgupsend.core.db import SentFilesDB
 from tgupsend.core.readiness import FileReadinessChecker
 from tgupsend.core.compressor import format_bar
-from tgupsend.core.engine import is_ignored_path
+from tgupsend.core.engine import is_ignored_path, run_initial_scan
 from tgupsend.core.autostart import (
     is_autostart_supported,
     is_autostart_enabled,
@@ -145,6 +145,68 @@ class TestCoreModules(unittest.TestCase):
             get_watch_folders(cfg_multi_str),
             [os.path.abspath("/path/one"), os.path.abspath("/path/two")],
         )
+    def test_run_initial_scan_recursive_nested_subfolders(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root1 = os.path.join(tmpdir, "watch1")
+            sub_a = os.path.join(root1, "sub_a")
+            sub_b = os.path.join(root1, "sub_b", "nested")
+            ignored_dir = os.path.join(root1, "Screens")
+            os.makedirs(sub_a, exist_ok=True)
+            os.makedirs(sub_b, exist_ok=True)
+            os.makedirs(ignored_dir, exist_ok=True)
+
+            f1 = os.path.join(root1, "root_video.mp4")
+            f2 = os.path.join(sub_a, "photo_a.jpg")
+            f3 = os.path.join(sub_b, "video_b.mkv")
+            f4_ignored = os.path.join(ignored_dir, "ignored.jpg")
+            f5_nonmedia = os.path.join(sub_a, "document.txt")
+            for f in (f1, f2, f3, f4_ignored, f5_nonmedia):
+                Path(f).touch()
+
+            emitter = EventEmitter()
+            events = []
+            emitter.subscribe(lambda ev: events.append(ev))
+
+            notified_files = []
+
+            class DummyTracker:
+                def notify(self, path: str):
+                    notified_files.append(os.path.normpath(path))
+
+            db_path = os.path.join(tmpdir, "sent.db")
+            db = SentFilesDB(db_path)
+            # Mark f2 as already sent
+            db.mark_sent(f2)
+
+            class DummyUploader:
+                def __init__(self):
+                    self.emitter = emitter
+                    self.ignored_folders = {"screens"}
+                    self.db = db
+
+            uploader = DummyUploader()
+            tracker = DummyTracker()
+
+            run_initial_scan(uploader, root1, tracker)
+
+            # Verify that all non-ignored, un-sent media across root and all subdirectories were notified
+            self.assertIn(os.path.normpath(f1), notified_files)
+            self.assertIn(os.path.normpath(f3), notified_files)
+            # f2 was already marked sent
+            self.assertNotIn(os.path.normpath(f2), notified_files)
+            # f4 is in ignored directory
+            self.assertNotIn(os.path.normpath(f4_ignored), notified_files)
+            # f5 is not a supported media type
+            self.assertNotIn(os.path.normpath(f5_nonmedia), notified_files)
+            self.assertEqual(len(notified_files), 2)
+
+            # Verify events
+            finished_events = [ev for ev in events if ev.type == EventType.SCAN_FINISHED]
+            self.assertEqual(len(finished_events), 1)
+            # Total supported non-ignored media files = f1, f2, f3 (3 files)
+            self.assertEqual(finished_events[0].get("total"), 3)
+            self.assertEqual(finished_events[0].get("skipped"), 1)
+            self.assertEqual(finished_events[0].get("pending"), 2)
 
 if __name__ == "__main__":
     unittest.main()
