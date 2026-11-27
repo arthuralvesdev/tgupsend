@@ -9,19 +9,23 @@ import os
 import sys
 
 # Auto-reexec inside local virtualenv if running outside one and dependencies are missing
-if sys.prefix == getattr(sys, "base_prefix", sys.prefix):
+if not getattr(sys, "frozen", False) and sys.prefix == getattr(sys, "base_prefix", sys.prefix):
     repo_dir = os.path.dirname(os.path.abspath(__file__))
-    venv_python = os.path.join(repo_dir, ".venv", "bin", "python")
+    venv_path = ("Scripts", "python.exe") if os.name == "nt" else ("bin", "python")
+    venv_python = os.path.join(repo_dir, ".venv", *venv_path)
     if os.path.isfile(venv_python) and os.access(venv_python, os.X_OK):
         try:
             import PySide6   # noqa: F401
             import telethon  # noqa: F401
         except ImportError:
             os.execv(venv_python, [venv_python] + sys.argv)
-from tgupsend.gui.app import run_gui
 
 
 def main():
+    if "--version" in sys.argv:
+        from tgupsend import __version__
+        print(__version__)
+        return
     if "--help" in sys.argv or "-h" in sys.argv:
         print("Telegram Media Uploader (tgupsend)")
         print("Usage:")
@@ -35,9 +39,13 @@ def main():
         from telegram_uploader import main as cli_main
         cli_main()
     else:
-        config_file = "config.json"
+        from tgupsend.gui.app import run_gui
+        config_file = os.path.join(
+            os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.getcwd(),
+            "config.json",
+        )
         for arg in sys.argv[1:]:
-            if not arg.startswith("--"):
+            if not arg.startswith("-"):
                 config_file = arg
                 break
         start_min = True if ("--minimized" in sys.argv or "-m" in sys.argv) else None

@@ -30,6 +30,7 @@ class TestMainWindow(unittest.TestCase):
         self.window = MainWindow(config_path=self.config_file)
 
     def tearDown(self):
+        self.window.worker.shutdown(wait=True)
         self.window.close()
         self.tmpdir.cleanup()
 

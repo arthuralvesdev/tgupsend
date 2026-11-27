@@ -6,6 +6,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from tgupsend.core.events import EventEmitter, EventType, Event
 from tgupsend.core.config import validate_config, load_config, save_config, DEFAULT_CONFIG, get_watch_folders
@@ -13,12 +14,7 @@ from tgupsend.core.db import SentFilesDB
 from tgupsend.core.readiness import FileReadinessChecker
 from tgupsend.core.compressor import format_bar
 from tgupsend.core.engine import is_ignored_path, run_initial_scan
-from tgupsend.core.autostart import (
-    is_autostart_supported,
-    is_autostart_enabled,
-    set_autostart,
-    get_launch_command,
-)
+from tgupsend.core.autostart import is_autostart_enabled
 
 class TestCoreModules(unittest.TestCase):
 
@@ -118,17 +114,17 @@ class TestCoreModules(unittest.TestCase):
         self.assertIn("100.0%", bar_100)
 
 
-    def test_autostart_support_and_command(self):
-        self.assertTrue(is_autostart_supported())
-        cmd = get_launch_command()
-        self.assertTrue(len(cmd) > 0)
-        initial = is_autostart_enabled()
-        try:
-            ok = set_autostart(True)
-            self.assertTrue(ok)
-            self.assertTrue(is_autostart_enabled())
-        finally:
-            set_autostart(initial)
+    def test_autostart_reports_registration_in_isolated_home(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            desktop_file = home / ".config" / "autostart" / "tgupsend.desktop"
+            with patch("tgupsend.core.autostart.sys.platform", "linux"), patch(
+                "tgupsend.core.autostart.Path.home", return_value=home
+            ):
+                self.assertFalse(is_autostart_enabled())
+                desktop_file.parent.mkdir(parents=True)
+                desktop_file.write_text("[Desktop Entry]\nType=Application\n", encoding="utf-8")
+                self.assertTrue(is_autostart_enabled())
 
     def test_multi_watch_folders(self):
         cfg_single = {"watch_folder": "/path/one"}

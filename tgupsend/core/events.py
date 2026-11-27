@@ -27,6 +27,9 @@ class EventType(str, Enum):
     # Folder batching
     FOLDER_STARTED = "folder_started"
     FOLDER_FINISHED = "folder_finished"
+    FOLDER_STATUS = "folder_status"
+    JOB_CHANGED = "job_changed"
+    QUEUE_STATUS = "queue_status"
 
     # File lifecycle
     FILE_DETECTED = "file_detected"
