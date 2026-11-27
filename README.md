@@ -45,9 +45,8 @@ Automated local directory monitoring with high-performance media uploading (phot
 
 **Telegram Media Uploader** (`tgupsend`) is designed for continuous, unattended automation of local media libraries. Rather than relying on the standard HTTP Bot API (which imposes strict file size limits of 50 MB and slow single-thread uploads), the project connects via **native MTProto** using the **Telethon** library. This delivers:
 
-- Media uploads up to **2 GB** (Telegram's official bot limit on MTProto).
-- Multi-connection parallel chunk streaming (`upload_workers`).
-- Automatic two-stage video compression for files exceeding 2 GB with GPU acceleration (NVENC, AMF, QuickSync) or CPU fallback.
+- Uploads up to a conservative MTProto bot cap of **2,000 MiB**, with serial file blocks and `cryptg` acceleration.
+- Adaptive video compression and optional independently playable parts; GPU encoding with CPU fallback.
 - Multi-folder real-time monitoring and recursive subfolder scanning.
 - Transactional SQLite state tracking that seamlessly resumes across reboots, network interruptions, or crashes.
 - Modern desktop GUI built with PySide6 (Qt) featuring system tray integration, autostart on boot, and a full Windows installer wizard.
@@ -56,29 +55,20 @@ Automated local directory monitoring with high-performance media uploading (phot
 
 ## ⚡ Key Features
 
-- 🚀 **Native MTProto Protocol (Telethon):** Fast uploads utilizing parallel connection workers (`upload_workers=4`) and C-accelerated encryption via `cryptg`.
+- **Native MTProto (Telethon):** `cryptg` accelerates encryption without adding upload connections.
 - 🖥️ **Modern Desktop GUI (PySide6):** Real-time telemetry, upload speed (MB/s), visual progress bar, colorized live logs, and searchable upload history.
 - 🛎️ **System Tray & Desktop Notifications:** Minimizes cleanly to tray while continuing background monitoring; native desktop alerts on upload completion or failure.
 - 📂 **Multi-Folder Monitoring (`watch_folders`):** Monitor multiple distinct directories simultaneously in a single process.
 - 👁️ **Real-Time Directory Monitoring:** Instant notification on file creation, modification, or move events using `watchdog`.
 - 🔍 **Recursive Background Initial Scan:** Recursively walks watch directories and nested subfolders upon startup, queuing pending files without blocking the UI or event listeners.
 - 🎬 **Smart Video Compression:**
-  - Automatically triggers when video file size $\ge$ `max_file_size_mb` (2000 MB).
-  - Dynamically calculates target video bitrate from exact duration to hit `target_size_mb` (1900 MB).
+  - Compresses videos above the effective upload cap. The target config guides bitrate; the actual bytes determine acceptance.
   - Hardware GPU acceleration: **NVIDIA NVENC** (`h264_nvenc`), **AMD AMF** (`h264_amf`), or **Intel QuickSync** (`h264_qsv`), with automatic fallback to CPU (`libx264`).
-  - Second-stage aggressive downscaling (720p) if the first pass remains above the size ceiling.
+  - Recalculates from measured output, re-encoding the original within a bounded number of attempts.
   - Generates custom thumbnail image and embeds video stream attributes (width, height, duration, faststart streaming flag).
-- 🛡️ **File Readiness & Anti-Corruption (`FileReadinessChecker`):**
-  - Multi-reading size stability verification (`file_stable_checks`).
-  - Inactivity window check (`file_stable_seconds`).
-  - Container inspection via `ffprobe` to ensure the file is complete and not actively downloading or missing the MP4 `moov` atom.
-- 🗃️ **Reliable SQLite Tracking:**
-  - Thread-safe SQLite database (`sent_files.db`) with Write-Ahead Logging (`WAL`).
-  - Indexed primary key using SHA-1 hash of the normalized absolute path.
-- 📁 **Subfolder Organization & Grouping:**
-  - Dispatches folder announcement messages (`📁 Uploading: <name> | 📊 N file(s)`).
-  - Uploads files sequentially with anti-flood delay (`delay_between_uploads`).
-  - Sends folder completion messages (`✅ Completed: <name>`).
+- **Readiness and integrity:** Debounced filesystem events, periodic reconciliation, source generation checks and strict media decoding.
+- **Durable SQLite queue:** Destination-scoped jobs, SHA-256 content deduplication, retry deadlines and confirmed Telegram receipts.
+- **Folder status:** Shown in the dashboard. A failed file cannot make its folder complete.
 - 🚫 **Configurable Folder Exclusions (`ignored_folders`):**
   - Automatically skips configured folder names (e.g., `Screens`, `temp`, `.git`) and all nested subfolders.
 - 📦 **Standalone Binaries & Windows Installer:**
@@ -204,7 +194,7 @@ cp config.example.json config.json
     "file_stable_seconds": 10,
     "file_stable_checks": 3,
     "delay_between_uploads": 1,
-    "upload_workers": 4,
+    "split_oversize": false,
     "enable_notifications": true,
     "ignored_folders": ["Screens", "temp", ".git"],
     "autostart_on_boot": false,
@@ -222,15 +212,15 @@ cp config.example.json config.json
 | `telegram_api_hash` | `string` | *(required)* | Alphanumeric API Hash from `my.telegram.org`. |
 | `telegram_session_name` | `string` | `"telegram_uploader"` | Base filename for the Telethon session storage (`.session`). |
 | `watch_folder` / `watch_folders` | `string` / `array` | *(required)* | Single path or list of paths to directories being monitored. |
-| `max_file_size_mb` | `float` | `2000` | Size threshold in MB. Videos at or above this limit trigger compression. |
-| `target_size_mb` | `float` | `1900` | Target size in MB used for calculating compression bitrate. |
+| `max_file_size_mb` | `float` | `2000` | Hard limit in MiB, clamped to the transport ceiling. Videos strictly above it are compressed. |
+| `target_size_mb` | `float` | `1900` | Compression planning target in MiB. |
 | `encoder` | `string` | `"auto"` | Video encoder selector: `"auto"`, `"nvenc"`, `"amf"`, `"qsv"`, or `"cpu"`. |
 | `db_file` | `string` | `"sent_files.db"` | Path to SQLite database file tracking uploaded files. |
 | `folder_idle_seconds` | `float` | `0` | Quiet period (in seconds) required for a folder before dispatching uploads. |
 | `file_stable_seconds` | `float` | `10` | Minimum file age without modification before considering it ready. |
 | `file_stable_checks` | `int` | `3` | Number of consecutive readings verifying file size invariance. |
 | `delay_between_uploads` | `float` | `1` | Delay in seconds between successive uploads to prevent rate limiting. |
-| `upload_workers` | `int` | `4` | Number of parallel chunk upload workers for Telethon MTProto client. |
+| `split_oversize` | `bool` | `false` | Allow separate playable parts when one video cannot fit. |
 | `enable_notifications` | `bool` | `true` | Enables native system desktop notifications via tray icon. |
 | `ignored_folders` | `array` | `["Screens"]` | List of folder names automatically ignored during scanning. |
 | `autostart_on_boot` | `bool` | `false` | Automatically launches the application on system user login. |
@@ -365,22 +355,9 @@ monitorar/
 └── standalone_photo.jpg
 ```
 
-### Telegram Notification Flow
+### Folder status
 
-When processing `Vacation_2026`:
-
-1. **Folder Announcement:**
-   ```
-   📁 Uploading: Vacation_2026
-   📊 2 file(s)
-   ```
-2. **Uploaded Files:**
-   - `beach.jpg` (sent as high-resolution photo).
-   - `drone_4k.mp4` (sent as streaming video with embedded thumbnail and duration attributes).
-3. **Folder Completion:**
-   ```
-   ✅ Completed: Vacation_2026
-   ```
+The dashboard distinguishes waiting, processing, retry, paused, partial, failed, and confirmed completion. Telegram receives media messages, not unconditional folder completion announcements.
 
 ### Ignored Folders Rule
 
@@ -388,69 +365,11 @@ By default, any folder whose name matches an entry in `ignored_folders` (case-in
 
 ---
 
-## 🎬 Video Compression Engine & GPU Acceleration
+## Compression, integrity and storage
 
-When a video file meets or exceeds `max_file_size_mb` (2000 MB):
+See the [architecture guide](docs/architecture.md) for byte limits, adaptive encoding, validation, queue states, and reconciliation. Preserve the database and its `.tgupsend-parts` workspace when updating. Removing sent history does not reset durable receipts.
 
-1. **Duration & Bitrate Calculation:**
-   The engine executes `ffprobe` to determine precise duration. Bitrate is calculated via:
-   $$\text{bitrate (kbps)} = \max\left(400, \frac{\text{target\_bits} - \text{audio\_bits}}{\text{duration}}\right)$$
-   guaranteeing the output remains near `target_size_mb` (1900 MB).
-
-2. **Encoder Selection:**
-   - `"auto"` checks availability in order:
-     1. **NVIDIA NVENC** (`h264_nvenc` with preset `p4`)
-     2. **AMD AMF** (`h264_amf` with quality `speed`)
-     3. **Intel QuickSync** (`h264_qsv` with preset `veryfast`)
-     4. CPU Fallback (`libx264` with preset `veryfast`)
-   - If GPU transcoding fails mid-process, the engine automatically retries with CPU encoding.
-
-3. **Second-Stage Aggressive Downscale:**
-   If the output file remains above `target_size_mb` after the first pass, a second pass is executed downscaling to **720p** (`scale=1280:-2`) with 96 kbps audio.
-
-4. **Automatic Cleanup:**
-   Temporary transcode files generated in `temp_compressed/` are safely deleted immediately following successful upload.
-
----
-
-## 🛡️ File Integrity & Stability Checking
-
-To prevent uploading partially-written files (from active downloads, network transfers, or video rendering), `FileReadinessChecker` conducts three validations:
-
-1. **Size Invariance:** Performs consecutive readings (`file_stable_checks`) separated by fractional delays to ensure size is stationary.
-2. **Modification Timestamp (`mtime`):** Verifies file has not been modified within `file_stable_seconds`.
-3. **Container Integrity (`ffprobe`):** For video files, `ffprobe` validates the stream and verifies the MP4 `moov` atom is present before initiating transfer.
-
----
-
-## 🗄️ Database & State History (`sent_files.db`)
-
-Uploaded files are tracked in a local SQLite database:
-
-```sql
-CREATE TABLE sent_files (
-    file_hash TEXT PRIMARY KEY,
-    file_path TEXT,
-    sent_at   TEXT DEFAULT (datetime('now','localtime'))
-);
-```
-
-- `file_hash` is computed as the SHA-1 digest of the normalized absolute path:
-  ```python
-  hashlib.sha1(os.path.abspath(path).encode()).hexdigest()
-  ```
-- Upload history persists across reboots. You can inspect or clear records using `sqlite3`:
-
-```bash
-# Query uploaded count:
-sqlite3 sent_files.db "SELECT count(*) FROM sent_files;"
-
-# Inspect last 10 uploads:
-sqlite3 sent_files.db "SELECT file_path, sent_at FROM sent_files ORDER BY sent_at DESC LIMIT 10;"
-
-# Reset upload database:
-sqlite3 sent_files.db "DELETE FROM sent_files;"
-```
+For Windows, follow the [backup and rollback procedure](README.pt.md#atualização-migração-e-reversão-no-windows).
 
 ---
 

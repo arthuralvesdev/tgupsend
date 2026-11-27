@@ -1,94 +1,67 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""
-PyInstaller specification for tgupsend.
-Packages the cross-platform PySide6 GUI uploader into a standalone Windows executable.
-"""
+"""PyInstaller one-file build for the desktop and headless entrypoint."""
 
 import sys
 from pathlib import Path
+from runpy import run_path
 
-block_cipher = None
+root = Path(SPECPATH)
+assets = root / "assets"
+windows = sys.platform == "win32"
+version_info = None
+if windows:
+    from PyInstaller.utils.win32.versioninfo import (
+        FixedFileInfo,
+        StringFileInfo,
+        StringStruct,
+        StringTable,
+        VarFileInfo,
+        VarStruct,
+        VSVersionInfo,
+    )
 
-assets_dir = Path("assets")
-datas = [
-    ("config.example.json", "."),
-]
+    version = run_path(str(root / "tgupsend" / "__init__.py"))["__version__"]
+    version_tuple = tuple(map(int, version.split("."))) + (0,)
+    version_info = VSVersionInfo(
+        ffi=FixedFileInfo(filevers=version_tuple, prodvers=version_tuple),
+        kids=[
+            StringFileInfo([
+                StringTable("040904B0", [
+                    StringStruct("FileDescription", "Telegram Media Uploader"),
+                    StringStruct("FileVersion", version),
+                    StringStruct("OriginalFilename", "tgupsend.exe"),
+                    StringStruct("ProductName", "tgupsend"),
+                    StringStruct("ProductVersion", version),
+                ]),
+            ]),
+            VarFileInfo([VarStruct("Translation", [0x0409, 1200])]),
+        ],
+    )
 
-if assets_dir.exists():
-    datas.append(("assets", "assets"))
-
-hidden_imports = [
-    "PySide6.QtCore",
-    "PySide6.QtGui",
-    "PySide6.QtWidgets",
-    "telethon",
-    "telethon.sync",
-    "telethon.tl.types",
-    "telethon.errors",
-    "telethon.crypto",
-    "cryptg",
-    "watchdog",
-    "watchdog.observers",
-    "watchdog.events",
-    "sqlite3",
-    "hashlib",
-    "tgupsend",
-    "tgupsend.core",
-    "tgupsend.gui",
-]
-
-excludes = [
-    "tkinter",
-    "matplotlib",
-    "scipy",
-    "numpy",
-    "pandas",
-    "pytest",
-    "unittest",
-    "test",
-]
-
+# Only public, tracked assets. Live configs, sessions, queue files and FFmpeg are external.
 a = Analysis(
-    ["gui_uploader.py"],
-    pathex=["."],
-    binaries=[],
-    datas=datas,
-    hiddenimports=hidden_imports,
-    hookspath=[],
-    hooksconfig={},
-    runtime_hooks=[],
-    excludes=excludes,
-    win_no_prefer_redirects=False,
-    win_private_assemblies=False,
-    cipher=block_cipher,
-    noarchive=False,
+    [str(root / "gui_uploader.py")],
+    pathex=[str(root)],
+    datas=[
+        (str(root / "config.example.json"), "."),
+        (str(assets / "icon.png"), "assets"),
+    ],
+    # Telethon loads the optional native acceleration module at runtime.
+    hiddenimports=["cryptg"],
+    excludes=["tkinter", "matplotlib", "scipy", "numpy", "pandas", "pytest", "unittest", "test"],
 )
 
-pyz = PYZ(
-    a.pure,
-    a.zipped_data,
-    cipher=block_cipher,
-)
+pyz = PYZ(a.pure)
 
 exe = EXE(
     pyz,
     a.scripts,
     a.binaries,
-    a.zipfiles,
     a.datas,
     [],
     name="tgupsend",
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=True,
-    upx_exclude=[],
-    runtime_tmpdir=None,
-    console=False,  # Windowed GUI application (no CMD prompt window)
-    disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
-    icon="assets/icon.ico" if sys.platform.startswith("win") and Path("assets/icon.ico").exists() else None,
+    upx=False,
+    console=not windows,
+    icon=str(assets / "icon.ico") if windows else None,
+    version=version_info,
 )

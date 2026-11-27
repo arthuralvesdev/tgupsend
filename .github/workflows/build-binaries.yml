@@ -13,11 +13,13 @@ on:
 jobs:
   build-windows:
     name: Build tgupsend.exe (Windows x64)
-    runs-on: windows-latest
+    runs-on: windows-2025
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -25,39 +27,22 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
-      - name: Install dependencies and PyInstaller
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pyinstaller
+      - name: Build Windows artifacts
+        run: .\build_windows.ps1 -SkipVenvCreation -RequireInstaller
 
-      - name: Build Standalone Executable
+      - name: Smoke-test packaged entry point without a profile
+        id: windows-output
+        timeout-minutes: 2
         run: |
-          pyinstaller --clean -y tgupsend.spec
-
-      - name: Verify Executable Exists
-        run: |
-          if (Test-Path "dist\tgupsend.exe") {
-            $size = (Get-Item "dist\tgupsend.exe").Length / 1MB
-            Write-Host "Binary built successfully: $size MB"
-          } else {
-            Write-Error "Binary dist\tgupsend.exe not found!"
-            exit 1
+          $exe = Get-Item -LiteralPath "dist\tgupsend.exe"
+          $expected = python -c "from tgupsend import __version__; print(__version__)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($exe.VersionInfo.ProductVersion -ne $expected) {
+            throw "Unexpected tgupsend.exe product version: $($exe.VersionInfo.ProductVersion)"
           }
-      - name: Install Inno Setup
-        run: choco install innosetup -y --no-progress
-
-      - name: Build Windows Setup Installer
-        run: |
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\tgupsend.iss
-          if (Test-Path "dist\tgupsend-setup-*.exe") {
-            $setup = (Get-Item "dist\tgupsend-setup-*.exe")
-            $size = [math]::Round($setup.Length / 1MB, 2)
-            Write-Host "Installer built successfully: $($setup.Name) ($size MB)"
-          } else {
-            Write-Error "Installer dist\tgupsend-setup-*.exe not found!"
-            exit 1
-          }
+          $result = Start-Process -FilePath $exe.FullName -ArgumentList "--version" -Wait -PassThru
+          if ($result.ExitCode -ne 0) { exit $result.ExitCode }
+          "setup=dist/tgupsend-setup-v$expected.exe" >> $env:GITHUB_OUTPUT
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
@@ -65,7 +50,8 @@ jobs:
           name: tgupsend-windows-x64
           path: |
             dist/tgupsend.exe
-            dist/tgupsend-setup-*.exe
+            ${{ steps.windows-output.outputs.setup }}
+          if-no-files-found: error
           retention-days: 14
 
       - name: Create Release Asset
@@ -74,7 +60,7 @@ jobs:
         with:
           files: |
             dist/tgupsend.exe
-            dist/tgupsend-setup-*.exe
+            ${{ steps.windows-output.outputs.setup }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   build-linux:
@@ -84,6 +70,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -95,19 +83,19 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install pyinstaller
+          pip install pyinstaller==6.22.3
 
       - name: Build Standalone Executable
         run: |
           pyinstaller --clean -y tgupsend.spec
 
-      - name: Verify Executable Exists
+      - name: Smoke-test packaged entry point without a profile
+        timeout-minutes: 2
         run: |
-          if [ -f "dist/tgupsend" ]; then
-            chmod +x dist/tgupsend
-            ls -lh dist/tgupsend
-          else
-            echo "Binary dist/tgupsend not found!" >&2
+          expected=$(python -c 'from tgupsend import __version__; print(__version__)')
+          actual=$(dist/tgupsend --version)
+          if [ "$actual" != "$expected" ]; then
+            echo "Unexpected tgupsend version: $actual" >&2
             exit 1
           fi
 
@@ -116,6 +104,7 @@ jobs:
         with:
           name: tgupsend-linux-x64
           path: dist/tgupsend
+          if-no-files-found: error
           retention-days: 14
 
       - name: Create Release Asset
