@@ -4,12 +4,29 @@ Configuration management and logging setup for tgupsend.
 
 from __future__ import annotations
 
-import os
+from copy import deepcopy
+from datetime import datetime, timezone
 import json
 import logging
+from logging.handlers import RotatingFileHandler
+import math
+import os
+import re
+import sys
+import tempfile
+from threading import Lock
 from typing import Dict, List, Any, Optional, Set
+from urllib.parse import quote
 
 from tgupsend.core.events import EventEmitter, EventType
+
+
+_MIB = 1024 ** 2
+_TELEGRAM_MAX_FILE_MB = 2000  # Bot upload part-count limit at 512 KiB per part.
+
+
+class ConfigError(ValueError):
+    """Invalid configuration file or a file that could not be read or saved."""
 
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -19,11 +36,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "telegram_api_hash": "YOUR_API_HASH",
     "telegram_session_name": "telegram_uploader",
     "watch_folder": "./monitorar",
-    "max_file_size_mb": 2000,
+    "max_file_size_mb": _TELEGRAM_MAX_FILE_MB,
     "target_size_mb": 1900,
+    "split_oversize": False,
     "encoder": "auto",
     "db_file": "sent_files.db",
+    "log_file": "uploader.log",
     "folder_idle_seconds": 0,
+    "reconciliation_interval_seconds": 120,
     "file_stable_seconds": 10,
     "file_stable_checks": 3,
     "delay_between_uploads": 1,
@@ -35,25 +55,52 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 
+def resolve_config_path(config_file: str | os.PathLike[str] | None = None) -> str:
+    """Keep source defaults in CWD and frozen defaults beside the executable."""
+    if config_file is not None:
+        return os.path.abspath(os.fsdecode(config_file))
+    directory = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.getcwd()
+    return os.path.abspath(os.path.join(directory, "config.json"))
+
+
+def _watch_paths(cfg: Dict[str, Any]) -> List[str]:
+    for key in ("watch_folders", "watch_folder"):
+        raw = cfg.get(key)
+        if isinstance(raw, str):
+            raw = raw.split(";")
+        if isinstance(raw, (list, tuple, set)):
+            paths = [
+                path for item in raw
+                if isinstance(item, (str, os.PathLike)) and (path := os.fsdecode(item).strip())
+            ]
+            if paths:
+                return paths
+    return []
+
+
+def get_configured_watch_folders(cfg: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Return watch paths as configured, retaining relative paths for editing."""
+    return (_watch_paths(cfg) if cfg else []) or [DEFAULT_CONFIG["watch_folder"]]
+
+
 def get_watch_folders(cfg: Optional[Dict[str, Any]] = None) -> List[str]:
-    """Returns a list of normalized absolute paths for all configured watch folders."""
-    if not cfg:
-        return [os.path.abspath("./monitorar")]
-    folders: List[str] = []
-    raw_multi = cfg.get("watch_folders")
-    if raw_multi:
-        if isinstance(raw_multi, (list, tuple, set)):
-            folders = [os.path.abspath(str(p).strip()) for p in raw_multi if str(p).strip()]
-        elif isinstance(raw_multi, str):
-            folders = [os.path.abspath(p.strip()) for p in raw_multi.split(";") if p.strip()]
-    if not folders:
-        raw_single = cfg.get("watch_folder")
-        if raw_single:
-            if isinstance(raw_single, (list, tuple, set)):
-                folders = [os.path.abspath(str(p).strip()) for p in raw_single if str(p).strip()]
-            elif isinstance(raw_single, str):
-                folders = [os.path.abspath(p.strip()) for p in raw_single.split(";") if p.strip()]
-    return folders if folders else [os.path.abspath("./monitorar")]
+    """Return absolute watch directories, relative to CWD unless already resolved."""
+    return [os.path.abspath(path) for path in get_configured_watch_folders(cfg)]
+
+
+def resolve_profile_paths(config_file: str | os.PathLike[str] | None, cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Copy the settings with runtime data paths relative to the selected config file."""
+    directory = os.path.dirname(resolve_config_path(config_file))
+    runtime = dict(cfg)
+    for key in ("db_file", "log_file", "telegram_session_name"):
+        path = cfg.get(key, DEFAULT_CONFIG[key])
+        if not isinstance(path, (str, os.PathLike)):
+            raise ConfigError(f"Parameter '{key}' must be a filesystem path.")
+        runtime[key] = os.path.abspath(os.path.join(directory, os.fsdecode(path) or DEFAULT_CONFIG[key]))
+    paths = get_configured_watch_folders(cfg)
+    runtime["watch_folders"] = [os.path.abspath(os.path.join(directory, path)) for path in paths]
+    runtime["watch_folder"] = runtime["watch_folders"][0]
+    return runtime
 
 
 def get_ignored_folders(cfg: Optional[Dict[str, Any]] = None) -> Set[str]:
@@ -69,13 +116,117 @@ def get_ignored_folders(cfg: Optional[Dict[str, Any]] = None) -> Set[str]:
         items = ["screens"]
     return {x.lower() for x in items} if items else {"screens"}
 
-REQUIRED_CONFIG_KEYS = (
-    "bot_token",
-    "chat_id",
-    "telegram_api_id",
-    "telegram_api_hash",
-    "watch_folder",
+
+_CREDENTIAL_KEYS = ("bot_token", "chat_id", "telegram_api_id", "telegram_api_hash")
+REQUIRED_CONFIG_KEYS = (*_CREDENTIAL_KEYS, "watch_folder")
+
+_REDACTED = "[REDACTED]"
+_TOKEN_PATTERN = re.compile(r"(?<!\d)(?:bot)?\d{5,}(?::|%3[aA])[A-Za-z0-9_-]{20,}")
+_LABELED_SECRET_PATTERN = re.compile(
+    r"""(?P<label>\b(?:authorization|(?:bot_)?token|(?:telegram_)?api_(?:id|hash)|"""
+    r"""chat_id|(?:telegram_)?(?:password|phone|session_string)|auth_key)\b["']?[ \t]*[:=][ \t]*)"""
+    r"""(?:(?:bearer|basic|bot)[ \t]+)?(?:b?"(?:\\.|[^\r\n"\\])*"|b?'(?:\\.|[^\r\n'\\])*'"""
+    r"""|\[REDACTED\]|[^\s,;\]}&]+)""",
+    re.IGNORECASE,
 )
+_secrets_lock = Lock()
+_registered_secrets: set[str] = set()
+_registered_pattern: Optional[re.Pattern[str]] = None
+
+
+def _configured_text(value: Any) -> str:
+    if not isinstance(value, (str, int)) or isinstance(value, bool):
+        return ""
+    try:
+        text = str(value).strip()
+    except ValueError:
+        return ""
+    return "" if text.startswith(("YOUR_", "SEU_")) else text
+
+
+def register_log_secrets(cfg: Dict[str, Any]) -> None:
+    """Redact configured credentials, retaining old values for in-flight records after reload."""
+    global _registered_pattern
+    secrets = set()
+    for key in _CREDENTIAL_KEYS:
+        value = _configured_text(cfg.get(key))
+        if not value:
+            continue
+        secrets.update((value, quote(value, safe="", errors="surrogatepass"), repr(value)[1:-1]))
+        secrets.add(json.dumps(value)[1:-1])
+        if key in ("chat_id", "telegram_api_id"):
+            try:
+                secrets.add(str(int(value)))
+            except ValueError:
+                pass
+
+    with _secrets_lock:
+        if secrets <= _registered_secrets:
+            return
+        _registered_secrets.update(secrets)
+        alternatives = []
+        for secret in sorted(_registered_secrets, key=lambda item: (-len(item), item)):
+            escaped = re.escape(secret)
+            if secret.lstrip("+-").isdigit():
+                escaped = rf"(?<!\d){escaped}(?!\d)"
+            alternatives.append(escaped)
+        _registered_pattern = re.compile("|".join(alternatives))
+
+
+def redact_log_text(text: str) -> str:
+    """Redact configured values and common credential forms before UI or log output."""
+    text = _TOKEN_PATTERN.sub(_REDACTED, text)
+    text = _LABELED_SECRET_PATTERN.sub(r"\g<label>" + _REDACTED, text)
+    pattern = _registered_pattern
+    return pattern.sub(_REDACTED, text) if pattern is not None else text
+
+
+def _limit_errors(cfg: Dict[str, Any]) -> List[str]:
+    errors: List[str] = []
+    sizes = {}
+    for key, number, allow_zero in (
+        ("max_file_size_mb", float, False),
+        ("target_size_mb", float, False),
+        ("upload_workers", int, False),
+        ("file_stable_checks", int, False),
+        ("file_stable_seconds", float, False),
+        ("reconciliation_interval_seconds", float, False),
+        ("folder_idle_seconds", float, True),
+        ("delay_between_uploads", float, True),
+    ):
+        raw = cfg.get(key, DEFAULT_CONFIG[key])
+        try:
+            value = number(raw)
+            if (
+                isinstance(raw, bool)
+                or not math.isfinite(value)
+                or value < 0
+                or (not allow_zero and value == 0)
+                or (number is int and isinstance(raw, float) and raw != value)
+            ):
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            expectation = (
+                "a finite non-negative number" if allow_zero
+                else "a positive integer" if number is int
+                else "a finite positive number"
+            )
+            errors.append(f"Parameter '{key}' must be {expectation}.")
+        else:
+            if key in ("max_file_size_mb", "target_size_mb"):
+                sizes[key] = value
+
+    if len(sizes) == 2:
+        target = sizes["target_size_mb"]
+        maximum = min(sizes["max_file_size_mb"], _TELEGRAM_MAX_FILE_MB)
+        if target >= maximum or not 0 < int(target * _MIB) < int(maximum * _MIB):
+            errors.append(
+                "Parameter 'target_size_mb' must be at least one byte and below "
+                f"'max_file_size_mb' and the Telegram limit ({_TELEGRAM_MAX_FILE_MB} MiB)."
+            )
+    if not isinstance(cfg.get("split_oversize", DEFAULT_CONFIG["split_oversize"]), bool):
+        errors.append("Parameter 'split_oversize' must be true or false.")
+    return errors
 
 
 def validate_config(cfg: Dict[str, Any]) -> List[str]:
@@ -84,50 +235,185 @@ def validate_config(cfg: Dict[str, Any]) -> List[str]:
     Returns a list of error descriptions (empty list means valid).
     """
     errors: List[str] = []
-    for key in REQUIRED_CONFIG_KEYS:
-        val = str(cfg.get(key, "")).strip()
-        if not val or val.startswith("YOUR_") or val.startswith("SEU_"):
+    for key in _CREDENTIAL_KEYS:
+        value = _configured_text(cfg.get(key))
+        if not value:
             errors.append(f"Required parameter not configured: '{key}'")
+        elif key == "telegram_api_id":
+            try:
+                if int(value) <= 0:
+                    raise ValueError
+            except ValueError:
+                errors.append("Parameter 'telegram_api_id' must be a positive integer.")
 
-    if "telegram_api_id" in cfg:
-        try:
-            int(str(cfg["telegram_api_id"]).strip())
-        except ValueError:
-            errors.append("Parameter 'telegram_api_id' must be an integer.")
+    if not _watch_paths(cfg):
+        errors.append("Required parameter not configured: 'watch_folder' or 'watch_folders'")
 
-    return errors
+    return errors + _limit_errors(cfg)
 
 
-def load_config(path: str = "config.json", create_default_if_missing: bool = True) -> Dict[str, Any]:
-    """Loads JSON configuration from file, or creates default if missing."""
-    if not os.path.exists(path):
+def load_config(path: str | os.PathLike[str] = "config.json", create_default_if_missing: bool = True) -> Dict[str, Any]:
+    """Load a JSON object, applying defaults without requiring credentials on first launch."""
+    display_path = redact_log_text(os.fsdecode(path))
+    merged = deepcopy(DEFAULT_CONFIG)
+    try:
+        with open(path, "r", encoding="utf-8-sig") as stream:
+            cfg = json.load(stream)
+    except FileNotFoundError:
         if create_default_if_missing:
-            save_config(DEFAULT_CONFIG, path)
-        return dict(DEFAULT_CONFIG)
+            save_config(merged, path)
+        return merged
+    except json.JSONDecodeError as exc:
+        raise ConfigError(
+            f"Invalid JSON in configuration '{display_path}' at line {exc.lineno}, column {exc.colno}."
+        ) from None
+    except UnicodeError:
+        raise ConfigError(f"Configuration '{display_path}' must be UTF-8 encoded.") from None
+    except (ValueError, RecursionError):
+        raise ConfigError(f"JSON numbers or nesting in configuration '{display_path}' are too large.") from None
+    except OSError as exc:
+        raise ConfigError(f"Cannot read configuration '{display_path}': {_file_error_reason(exc)}.") from None
 
-    with open(path, "r", encoding="utf-8") as f:
-        cfg = json.load(f)
-
-    # Merge with defaults for any missing optional keys
-    merged = dict(DEFAULT_CONFIG)
+    if not isinstance(cfg, dict):
+        raise ConfigError(f"Configuration '{display_path}' must contain a JSON object.")
     merged.update(cfg)
+    register_log_secrets(merged)
+    errors = _limit_errors(merged)
+    if errors:
+        raise ConfigError(f"Invalid settings in configuration '{redact_log_text(display_path)}': {' '.join(errors)}")
     return merged
 
 
-def save_config(cfg: Dict[str, Any], path: str = "config.json") -> None:
-    """Saves configuration dict to JSON file formatted nicely."""
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=4, ensure_ascii=False)
+def save_config(cfg: Dict[str, Any], path: str | os.PathLike[str] = "config.json") -> None:
+    """Atomically replace the configuration after writing a private sibling file."""
+    if not isinstance(cfg, dict):
+        raise ConfigError("Configuration settings must be a JSON object.")
+    register_log_secrets(cfg)
+    destination = os.path.abspath(os.fsdecode(path))
+    display_path = redact_log_text(os.fsdecode(path))
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", delete=False,
+            dir=os.path.dirname(destination), prefix=".tgupsend-config-", suffix=".tmp",
+        ) as stream:
+            temporary_path = stream.name
+            json.dump(cfg, stream, indent=4, ensure_ascii=False, allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_path, destination)
+        temporary_path = None
+    except (TypeError, ValueError, RecursionError):
+        raise ConfigError(f"Cannot save configuration '{display_path}': settings must be valid JSON.") from None
+    except OSError as exc:
+        raise ConfigError(f"Cannot save configuration '{display_path}': {_file_error_reason(exc)}.") from None
+    finally:
+        if temporary_path is not None:
+            try:
+                os.unlink(temporary_path)
+            except OSError:
+                pass
 
 
-class EventEmitterLogHandler(logging.Handler):
+def _file_error_reason(exc: OSError) -> str:
+    return os.strerror(exc.errno) if exc.errno is not None else type(exc).__name__
+
+
+_LOG_MAX_BYTES = 5 * _MIB
+_LOG_BACKUP_COUNT = 3
+_logging_lock = Lock()
+_LOG_CONTEXT_FIELDS = (
+    "operation_id", "operation", "event", "job_id", "state", "previous_state", "status",
+    "path", "filename", "folder", "attempt", "attempts", "next_attempt", "retry_after",
+    "encoder", "error", "reason", "bytes", "size_bytes", "sent_bytes", "total_bytes",
+    "input_bytes", "output_bytes", "max_bytes", "duration", "duration_ms", "duration_seconds",
+)
+
+
+class _JSONLogFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        entry = {
+            "timestamp": datetime.fromtimestamp(record.created, timezone.utc).isoformat(timespec="milliseconds"),
+            "level": record.levelname,
+            "logger": redact_log_text(record.name),
+            "message": redact_log_text(record.getMessage()),
+        }
+        for key in _LOG_CONTEXT_FIELDS:
+            if key not in record.__dict__:
+                continue
+            value = record.__dict__[key]
+            if isinstance(value, str):
+                entry[key] = redact_log_text(value)
+            elif type(value) in (int, float) and (type(value) is int or math.isfinite(value)):
+                pattern = _registered_pattern
+                entry[key] = _REDACTED if pattern is not None and pattern.fullmatch(str(value)) else value
+            elif value is None or type(value) is bool:
+                entry[key] = value
+        if record.exc_info:
+            entry["exception"] = redact_log_text(self.formatException(record.exc_info))
+        if record.stack_info:
+            entry["stack"] = redact_log_text(self.formatStack(record.stack_info))
+        return json.dumps(entry, separators=(",", ":"), allow_nan=False)
+
+
+class _HumanLogFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_log_text(super().format(record))
+
+
+_HUMAN_LOG_FORMATTER = _HumanLogFormatter(
+    "[%(asctime)s] %(levelname)-8s %(message)s", datefmt="%Y-%m-%d %H:%M:%S",
+)
+
+
+class _PrivateLogErrors:
+    def handleError(self, record: logging.LogRecord) -> None:
+        # logging.Handler.handleError prints the unsanitized message and args.
+        if logging.raiseExceptions and sys.stderr is not None:
+            try:
+                sys.stderr.write("tgupsend: could not write a log record.\n")
+            except (OSError, ValueError):
+                pass
+
+
+class _ConsoleLogHandler(_PrivateLogErrors, logging.StreamHandler):
+    pass
+
+
+class _FileLogHandler(_PrivateLogErrors, RotatingFileHandler):
+    def _open(self):
+        def private_opener(path: str, flags: int) -> int:
+            return os.open(path, flags, 0o600)
+
+        return self._builtin_open(
+            self.baseFilename, self.mode, encoding=self.encoding, errors=self.errors, opener=private_opener,
+        )
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if not self._closed:
+            super().emit(record)
+
+
+def _is_legacy_log(path: str) -> bool:
+    try:
+        with open(path, "rb") as stream:
+            return stream.read(1) == b"["  # The previous formatter starts each line with [local time].
+    except (FileNotFoundError, PermissionError):
+        return False
+
+
+class EventEmitterLogHandler(_PrivateLogErrors, logging.Handler):
     """Bridges standard logging records into the EventEmitter."""
 
     def __init__(self, emitter: EventEmitter):
         super().__init__()
         self.emitter = emitter
+        self.setFormatter(_HUMAN_LOG_FORMATTER)
 
     def emit(self, record: logging.LogRecord) -> None:
+        if self._closed:
+            return
         try:
             msg = self.format(record)
             self.emitter.emit(
@@ -141,44 +427,68 @@ class EventEmitterLogHandler(logging.Handler):
 
 
 def setup_logging(
-    log_file: str = "uploader.log",
+    log_file: str | os.PathLike[str] = "uploader.log",
     emitter: Optional[EventEmitter] = None,
     level: int = logging.DEBUG,
+    *,
+    config: Optional[Dict[str, Any]] = None,
 ) -> logging.Logger:
-    """Configures root logger for tgupsend."""
+    """Configure one rotating JSON file, a human console, and an optional current UI sink."""
+    if config is not None:
+        register_log_secrets(config)
     logger = logging.getLogger("TelegramUploader")
-    logger.setLevel(level)
+    path = os.path.abspath(log_file)
 
-    # Avoid adding duplicate handlers if already configured
-    if not logger.handlers:
-        fmt = logging.Formatter(
-            "[%(asctime)s] %(levelname)-8s %(message)s",
-            datefmt="%Y-%m-%d %H:%M:%S",
-        )
-
-        # Console handler
-        ch = logging.StreamHandler()
-        ch.setLevel(logging.INFO)
-        ch.setFormatter(fmt)
-        logger.addHandler(ch)
-
-        # File handler
-        fh = logging.FileHandler(log_file, encoding="utf-8")
-        fh.setLevel(logging.DEBUG)
-        fh.setFormatter(fmt)
-        logger.addHandler(fh)
-
-    if emitter is not None:
-        # Check if emitter handler already attached
-        has_emitter = any(isinstance(h, EventEmitterLogHandler) for h in logger.handlers)
-        if not has_emitter:
-            eh = EventEmitterLogHandler(emitter)
-            eh.setLevel(logging.INFO)
-            fmt = logging.Formatter(
-                "[%(asctime)s] %(levelname)-8s %(message)s",
-                datefmt="%Y-%m-%d %H:%M:%S",
+    with _logging_lock:
+        logger.setLevel(level)
+        logger.propagate = False
+        current_file = next((h for h in logger.handlers if isinstance(h, _FileLogHandler)), None)
+        if current_file is None or os.path.normcase(current_file.baseFilename) != os.path.normcase(path):
+            legacy = _is_legacy_log(path)
+            file_handler = _FileLogHandler(
+                path, maxBytes=_LOG_MAX_BYTES, backupCount=_LOG_BACKUP_COUNT, encoding="utf-8",
             )
-            eh.setFormatter(fmt)
-            logger.addHandler(eh)
+            try:
+                if legacy:
+                    file_handler.doRollover()
+            except OSError:
+                file_handler.close()
+                raise
+            file_handler.setFormatter(_JSONLogFormatter())
+            file_handler.setLevel(logging.DEBUG)
+            if current_file is not None:
+                logger.removeHandler(current_file)
+                current_file.close()
+            logger.addHandler(file_handler)
+
+        if sys.stderr is not None and not any(isinstance(h, _ConsoleLogHandler) for h in logger.handlers):
+            console = _ConsoleLogHandler()
+            console.setLevel(logging.INFO)
+            console.setFormatter(_HUMAN_LOG_FORMATTER)
+            logger.addHandler(console)
+
+        current_ui = next((h for h in logger.handlers if isinstance(h, EventEmitterLogHandler)), None)
+        if current_ui is not None and current_ui.emitter is not emitter:
+            logger.removeHandler(current_ui)
+            current_ui.close()
+            current_ui = None
+        if emitter is not None and current_ui is None:
+            ui = EventEmitterLogHandler(emitter)
+            ui.setLevel(logging.INFO)
+            logger.addHandler(ui)
 
     return logger
+
+
+def close_logging(*, emitter: Optional[EventEmitter] = None) -> None:
+    """Release the profile file and UI bridge, retaining the redacting console."""
+    logger = logging.getLogger("TelegramUploader")
+    with _logging_lock:
+        if emitter is not None and not any(
+            isinstance(handler, EventEmitterLogHandler) and handler.emitter is emitter for handler in logger.handlers
+        ):
+            return
+        for handler in tuple(logger.handlers):
+            if isinstance(handler, (_FileLogHandler, EventEmitterLogHandler)):
+                logger.removeHandler(handler)
+                handler.close()
