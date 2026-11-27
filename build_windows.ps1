@@ -49,7 +49,7 @@ if (-not $isccPath) {
 }
 
 $requirements = Join-Path $PSScriptRoot "requirements.txt"
-Invoke-BuildCommand $python @("-m", "pip", "install", "-r", $requirements, "pyinstaller==6.22.3")
+Invoke-BuildCommand $python @("-m", "pip", "install", "-r", $requirements, "pyinstaller==6.22.3", "setuptools>=84.1.0")
 
 $stage = Join-Path ([IO.Path]::GetTempPath()) ("tgupsend-build-" + [guid]::NewGuid())
 New-Item -Path $stage -ItemType Directory | Out-Null

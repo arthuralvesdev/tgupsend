@@ -1,4 +1,6 @@
 watchdog>=4.0.0
 telethon>=1.38.0,<2
+# RSA dependency used by Telethon; older ASN.1 decoders have published advisories.
+pyasn1>=0.6.5
 cryptg>=0.5.0
 PySide6>=6.5.0
