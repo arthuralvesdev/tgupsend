@@ -2,6 +2,11 @@ name: Build Standalone Binaries (Windows & Linux)
 
 on:
   workflow_dispatch:
+    inputs:
+      linux_only:
+        description: Build only the Linux artifacts
+        type: boolean
+        default: false
   push:
     branches:
       - main
@@ -12,6 +17,7 @@ on:
       - main
 jobs:
   build-windows:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.linux_only }}
     name: Build tgupsend.exe (Windows x64)
     runs-on: windows-2025
 
@@ -65,7 +71,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   build-linux:
     name: Build tgupsend (Linux x64)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
 
     steps:
       - name: Check out repository
@@ -85,6 +91,14 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller==6.22.3 'setuptools>=84.1.0'
 
+      - name: Run Linux regressions
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y ffmpeg libegl1 libxkbcommon0 desktop-file-utils
+          python -m unittest discover -s tests -v
+
       - name: Build Standalone Executable
         run: |
           pyinstaller --clean -y tgupsend.spec
@@ -99,11 +113,35 @@ jobs:
             exit 1
           fi
 
+      - name: Package and smoke-test the portable AppImage
+        run: |
+          bash package_linux_appimage.sh dist/tgupsend dist/tgupsend-x86_64.AppImage
+          expected=$(dist/tgupsend --version)
+          appdir=$(mktemp -d)
+          portable=$(mktemp -d)
+          trap 'rm -rf "$appdir" "$portable"' EXIT
+          install -m 755 dist/tgupsend-x86_64.AppImage "$portable/"
+          (
+            cd "$appdir"
+            app="$portable/tgupsend-x86_64.AppImage"
+            test "$(APPIMAGE_EXTRACT_AND_RUN=1 "$app" --version)" = "$expected"
+            APPIMAGE_EXTRACT_AND_RUN=1 "$app" --cli
+            test -f "$portable/config.json"
+            test -f "$portable/uploader.log"
+            test ! -e "$portable/telegram_uploader.session"
+            test ! -e "$portable/sent_files.db"
+            test -z "$(ls -A)"
+          )
+          (cd dist && sha256sum tgupsend-x86_64.AppImage > tgupsend-x86_64.AppImage.sha256)
+
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: tgupsend-linux-x64
-          path: dist/tgupsend
+          path: |
+            dist/tgupsend
+            dist/tgupsend-x86_64.AppImage
+            dist/tgupsend-x86_64.AppImage.sha256
           if-no-files-found: error
           retention-days: 14
 
@@ -111,6 +149,9 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/tgupsend
+          files: |
+            dist/tgupsend
+            dist/tgupsend-x86_64.AppImage
+            dist/tgupsend-x86_64.AppImage.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
