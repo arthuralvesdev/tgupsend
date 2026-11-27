@@ -623,8 +623,13 @@ class VideoCompressor:
     def _video_args(cls, gpu: str | None, kbps: int, vf: str, *, split: bool) -> tuple[list[str], str]:
         codec, label, extras = cls.GPU_ENCODERS[gpu] if gpu else ("libx264", "CPU (libx264)", ("-preset", "veryfast"))
         max_rate = kbps if split else kbps * 2
+        sync, mode = _frame_sync_args(cls.FFMPEG)
+        if split:
+            # Legacy segment muxers cannot rescale some irregular input timestamps
+            # without producing duplicate DTS. Use a regular cadence for segments.
+            mode = "cfr" if sync == "-fps_mode" else "1"
         args = [
-            "-c:v", codec, *extras, "-pix_fmt", "yuv420p", *_frame_sync_args(cls.FFMPEG), "-b:v", f"{kbps}k",
+            "-c:v", codec, *extras, "-pix_fmt", "yuv420p", sync, mode, "-b:v", f"{kbps}k",
             "-maxrate", f"{max_rate}k", "-bufsize", f"{max_rate * 2}k",
         ]
         if vf:
