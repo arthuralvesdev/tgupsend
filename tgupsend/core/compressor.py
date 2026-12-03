@@ -795,6 +795,68 @@ class VideoCompressor:
             raise CompressionError(f"Cannot read {source}: {exc}", recoverable=True) from exc
 
     @classmethod
+    def validate_webp_without_exif(
+        cls, source, *, stop_event: Event | None = None, max_bytes: int | None = None,
+    ) -> bool:
+        """Strictly decode a temporary WebP with only a malformed EXIF chunk removed."""
+        source.seek(0)
+        header = source.read(12)
+        size = os.fstat(source.fileno()).st_size
+        if (len(header) != 12 or header[:4] != b"RIFF" or header[8:] != b"WEBP"
+                or int.from_bytes(header[4:8], "little") + 8 != size):
+            return False
+        with tempfile.TemporaryDirectory(prefix="tgupsend-webp-") as directory:
+            path = Path(directory) / "image.webp"
+            with path.open("wb") as copy:
+                copy.write(header)
+                found_exif = False
+                first = True
+                while source.tell() < size:
+                    if stop_event is not None and stop_event.is_set():
+                        raise InterruptedError
+                    chunk = source.read(8)
+                    length = int.from_bytes(chunk[4:], "little")
+                    padded = length + (length & 1)
+                    if len(chunk) != 8 or source.tell() + padded > size:
+                        return False
+                    if first:
+                        if chunk[:4] != b"VP8X" or length != 10:
+                            return False
+                        extension = source.read(length)
+                        if (len(extension) != 10 or not extension[0] & 0x08
+                                or extension[0] & 0xC1 or any(extension[1:4])):
+                            return False
+                        copy.write(chunk + bytes([extension[0] & ~0x08]) + extension[1:])
+                        first = False
+                    elif chunk[:4] == b"EXIF":
+                        if found_exif:
+                            return False
+                        start = source.tell()
+                        tiff = source.read(min(length, 14)).removeprefix(b"Exif\x00\x00")
+                        if len(tiff) >= 8 and tiff[:4] in (b"II*\x00", b"MM\x00*"):
+                            return False
+                        source.seek(start + length)
+                        if length & 1 and source.read(1) != b"\x00":
+                            return False
+                        found_exif = True
+                    else:
+                        copy.write(chunk)
+                        for block_size in range(0, padded, 1024**2):
+                            if stop_event is not None and stop_event.is_set():
+                                raise InterruptedError
+                            count = min(1024**2, padded - block_size)
+                            block = source.read(count)
+                            if len(block) != count:
+                                return False
+                            copy.write(block)
+                if not found_exif:
+                    return False
+                end = copy.tell()
+                copy.seek(4)
+                copy.write((end - 8).to_bytes(4, "little"))
+            return cls.validate_image(str(path), stop_event=stop_event, max_bytes=max_bytes)
+
+    @classmethod
     def _budget_rate(cls, bytes_budget: int, video: _Video, duration: float) -> int:
         # Average video bitrate applies to the video track's duration, not a longer audio tail.
         seconds = min(duration, video.video_duration or video.duration)

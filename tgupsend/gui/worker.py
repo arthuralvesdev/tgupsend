@@ -129,10 +129,26 @@ class EngineWorker(QObject):
                     applied = self._engine.cancel_job(job_id)
                 elif action == "reconcile":
                     applied = self._engine.request_reconciliation(job_id, message_id)
+                elif action == "retry_unconfirmed":
+                    applied = self._engine.retry_unconfirmed(job_id, message_id)
         except Exception:
             logger.exception("Desktop could not %s job %s", action, job_id)
         finally:
             self.job_control_finished.emit(job_id, action, applied)
+
+    def recheck_sources(self, job_ids: list[str], *, as_document: bool = False) -> None:
+        self._submit(self._recheck_sources, job_ids, as_document)
+
+    def _recheck_sources(self, job_ids: list[str], as_document: bool) -> None:
+        applied = False
+        try:
+            if self._engine is not None:
+                applied = self._engine.recheck_sources(job_ids, as_document=as_document)
+        except Exception:
+            logger.exception("Desktop source recheck failed")
+        finally:
+            action = "document" if as_document else "recheck_sources"
+            self.job_control_finished.emit(None, action, applied)
 
     def refresh_history(self) -> None:
         self._submit(self._read_history)

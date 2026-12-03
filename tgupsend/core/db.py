@@ -28,9 +28,15 @@ class Job:
     mtime_ns: int
     digest: str | None
     message_id: int | None
+    document_digest: str | None = None
+    committed_parts: int = 0
+    delivery_revision: int = 0
 
 
-_JOB_COLUMNS = "id, path, folder, state, attempts, next_attempt, error, size, mtime_ns, digest, message_id"
+_JOB_COLUMNS = (
+    "id, path, folder, state, attempts, next_attempt, error, size, mtime_ns, digest, message_id, "
+    "document_digest, committed_parts, delivery_revision"
+)
 _STATES = (
     "waiting", "validating", "compressing", "validating_compression", "ready", "uploading",
     "retry", "paused", "sent", "recoverable_failure", "permanent_failure", "ambiguous", "cancelled",
@@ -189,6 +195,7 @@ class SentFilesDB:
                         state TEXT NOT NULL CHECK (state IN {_STATES!r}), attempts INTEGER NOT NULL DEFAULT 0,
                         next_attempt REAL NOT NULL, error TEXT, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
                         digest TEXT, message_id INTEGER, paused_from TEXT, committed_parts INTEGER NOT NULL DEFAULT 0,
+                        document_digest TEXT, delivery_revision INTEGER NOT NULL DEFAULT 0,
                         UNIQUE (destination, path, size, mtime_ns)
                     )""",
                 f"""CREATE INDEX IF NOT EXISTS jobs_due ON jobs(destination, next_attempt) WHERE {_PENDING}""",
@@ -207,6 +214,11 @@ class SentFilesDB:
                    ) WITHOUT ROWID""",
             ):
                 conn.execute(statement)
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}
+            if "document_digest" not in columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN document_digest TEXT")
+            if "delivery_revision" not in columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN delivery_revision INTEGER NOT NULL DEFAULT 0")
 
     def is_sent(self, path: str | os.PathLike[str], destination: str | None = None) -> bool:
         """Check a generation for a chat, or the exact history path without a chat."""
@@ -294,6 +306,7 @@ class SentFilesDB:
 
     def enqueue_jobs(
         self, paths: Iterable[str | os.PathLike[str]], destination: str, *, delay: float = 0,
+        superseded: list[Job] | None = None,
     ) -> list[Job]:
         """Schedule new generations in bounded write transactions without a history scan."""
         inserted_jobs = []
@@ -339,12 +352,15 @@ class SentFilesDB:
                     )
                     if inserted.rowcount:
                         inserted_jobs.append(Job(job_id, path, folder, "waiting", 0, due, None, size, mtime_ns, None, None))
-                        conn.execute(
+                        replaced = conn.execute(
                             f"""UPDATE jobs SET state = 'cancelled', error = 'Superseded by a newer file generation'
                                 WHERE destination = ? AND path = ? AND rowid < ?
-                                  AND state NOT IN ('sent', 'cancelled') AND NOT {_PROTECTED}""",
+                                  AND state NOT IN ('sent', 'cancelled') AND NOT {_PROTECTED}
+                                RETURNING {_JOB_COLUMNS}""",
                             (destination, path, inserted.lastrowid),
-                        )
+                        ).fetchall()
+                        if superseded is not None:
+                            superseded.extend(Job(*row) for row in replaced)
         return inserted_jobs
 
     def flood_until(self, destination: str) -> float:
@@ -410,8 +426,9 @@ class SentFilesDB:
                 return False
             conn.execute(
                 """UPDATE jobs SET state = ?, error = ?, next_attempt = coalesce(?, next_attempt),
-                   digest = coalesce(?, digest), message_id = coalesce(?, message_id) WHERE id = ?""",
-                (state, error, next_attempt, digest, message_id, job_id),
+                   digest = coalesce(?, digest), message_id = coalesce(?, message_id),
+                   delivery_revision = delivery_revision + (? = 'uploading') WHERE id = ?""",
+                (state, error, next_attempt, digest, message_id, state, job_id),
             )
             self._cancel_if_superseded(conn, job_id)
             return True
@@ -450,9 +467,12 @@ class SentFilesDB:
                 (destination,),
             ).rowcount
 
-    def job(self, job_id: str) -> Job | None:
+    def job(self, job_id: str, *, destination: str | None = None) -> Job | None:
         with self._connect() as conn:
-            row = conn.execute(f"SELECT {_JOB_COLUMNS} FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            row = conn.execute(
+                f"SELECT {_JOB_COLUMNS} FROM jobs WHERE id = ? AND (? IS NULL OR destination = ?)",
+                (job_id, destination, destination),
+            ).fetchone()
             return None if row is None else Job(*row)
 
     def list_jobs(
@@ -494,6 +514,47 @@ class SentFilesDB:
                    )""",
                 (time.time(), job_id),
             ).rowcount)
+
+    def recheck_source(self, job: Job, *, error: str | None, document_digest: str | None = None) -> bool:
+        """Apply only to the local failure revision that was inspected."""
+        with self._connect() as conn:
+            return bool(conn.execute(
+                """UPDATE jobs SET state = ?, error = ?, next_attempt = ?, document_digest = ?
+                   WHERE id = ? AND state = ? AND attempts = ? AND error IS ?
+                   AND state IN ('retry', 'recoverable_failure', 'permanent_failure')
+                   AND NOT EXISTS (SELECT 1 FROM job_parts WHERE job_id = jobs.id)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM jobs AS newer WHERE newer.destination = jobs.destination
+                       AND newer.path = jobs.path AND newer.rowid > jobs.rowid
+                   )""",
+                ("permanent_failure" if error else "retry", error, time.time(), document_digest,
+                 job.id, job.state, job.attempts, job.error),
+            ).rowcount)
+
+    def retry_unconfirmed(self, job_id: str, destination: str, delivery_revision: int) -> bool:
+        """Retry just the unconfirmed operation after the operator checked Telegram."""
+        with self._connect(write=True) as conn:
+            job = conn.execute(
+                """SELECT committed_parts FROM jobs WHERE id = ? AND destination = ?
+                   AND state = 'ambiguous' AND delivery_revision = ?""",
+                (job_id, destination, delivery_revision),
+            ).fetchone()
+            if job is None:
+                return False
+            if conn.execute("SELECT 1 FROM job_parts WHERE job_id = ?", (job_id,)).fetchone():
+                if not conn.execute(
+                    """UPDATE job_parts SET state = 'pending'
+                       WHERE job_id = ? AND part_index = ? AND state = 'uploading'""",
+                    (job_id, job["committed_parts"]),
+                ).rowcount:
+                    return False
+            conn.execute(
+                """UPDATE jobs SET state = 'retry', error = NULL, next_attempt = ?,
+                   delivery_revision = delivery_revision + 1 WHERE id = ?""",
+                (time.time(), job_id),
+            )
+            self._cancel_if_superseded(conn, job_id)
+            return True
 
     def set_job_paused(self, job_id: str, paused: bool) -> bool:
         with self._connect() as conn:
@@ -580,7 +641,10 @@ class SentFilesDB:
                 (job_id, index),
             ).rowcount:
                 return False
-            conn.execute("UPDATE jobs SET state = 'uploading' WHERE id = ?", (job_id,))
+            conn.execute(
+                "UPDATE jobs SET state = 'uploading', delivery_revision = delivery_revision + 1 WHERE id = ?",
+                (job_id,),
+            )
             return True
 
     def confirm_part(self, job_id: str, index: int, message_id: int) -> bool:

@@ -6,6 +6,7 @@ Provides real-time upload telemetry, video compression progress, history, and li
 from __future__ import annotations
 
 import os
+from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
@@ -24,6 +25,8 @@ from PySide6.QtWidgets import (
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTreeWidget,
+    QTreeWidgetItem,
     QHeaderView,
     QPlainTextEdit,
     QGroupBox,
@@ -33,6 +36,7 @@ from PySide6.QtWidgets import (
     QSystemTrayIcon,
 )
 
+from tgupsend.core.attention import issue_reason
 from tgupsend.core.config import (
     get_watch_folders,
     load_config,
@@ -53,7 +57,8 @@ _ACTIVE = {"validating", "compressing", "validating_compression", "ready", "tran
 
 
 def _status_text(state: str) -> str:
-    return state.replace("_", " ").capitalize()
+    stages = {"transferring": "Uploading", "uploading": "Waiting for Telegram", "sent": "Delivered"}
+    return stages.get(state, state.replace("_", " ").capitalize())
 
 
 def _counts_text(counts: dict) -> str:
@@ -92,6 +97,7 @@ class MainWindow(QMainWindow):
         self._job_by_path: dict[str, str] = {}
         self._job_activity: dict[str, str] = {}
         self._pending_job_controls: set[str] = set()
+        self._attention_busy = False
         self._folder_rows: dict[str, QTableWidgetItem] = {}
         self._upload_path = ""
         self._compression_path = ""
@@ -108,6 +114,10 @@ class MainWindow(QMainWindow):
         self.setWindowIcon(create_default_app_icon())
         self._init_ui()
         self._connect_signals()
+        self._attention_timer = QTimer(self)
+        self._attention_timer.setSingleShot(True)
+        self._attention_timer.setInterval(80)
+        self._attention_timer.timeout.connect(self._refresh_attention)
         self._history_timer = QTimer(self)
         self._history_timer.setSingleShot(True)
         self._history_timer.setInterval(300)
@@ -299,6 +309,36 @@ class MainWindow(QMainWindow):
         self.lbl_queue_counts.setTextFormat(Qt.PlainText)
         self.lbl_queue_counts.setWordWrap(True)
         layout.addWidget(self.lbl_queue_counts)
+
+        attention = QGroupBox("Needs attention")
+        attention_layout = QVBoxLayout(attention)
+        self.attention_summary = QLabel("Start monitoring to check for issues.")
+        attention_layout.addWidget(self.attention_summary)
+        self.attention_tree = QTreeWidget()
+        self.attention_tree.setHeaderLabels(["Issue", "Jobs", "Source folder"])
+        self.attention_tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.attention_tree.setColumnWidth(1, 60)
+        self.attention_tree.setMinimumHeight(52)
+        self.attention_tree.setMaximumHeight(125)
+        self.attention_tree.itemSelectionChanged.connect(self._refresh_attention_controls)
+        self.attention_tree.itemActivated.connect(self._open_attention_job)
+        attention_layout.addWidget(self.attention_tree)
+        attention_actions = QHBoxLayout()
+        self.btn_attention_recheck = QPushButton("Recheck Sources")
+        self.btn_attention_recheck.clicked.connect(lambda: self._recheck_attention(False))
+        attention_actions.addWidget(self.btn_attention_recheck)
+        self.btn_attention_document = QPushButton("Upload WebP as Document…")
+        self.btn_attention_document.clicked.connect(lambda: self._recheck_attention(True))
+        attention_actions.addWidget(self.btn_attention_document)
+        self.btn_attention_open = QPushButton("Open Job")
+        self.btn_attention_open.clicked.connect(
+            lambda: self._open_attention_job(self.attention_tree.currentItem())
+        )
+        attention_actions.addWidget(self.btn_attention_open)
+        attention_actions.addStretch()
+        attention_layout.addLayout(attention_actions)
+        layout.addWidget(attention)
+
         self.table_jobs = self._table(["File", "State", "Attempts", "Size", "Next Retry"])
         header = self.table_jobs.horizontalHeader()
         header.setStretchLastSection(False)
@@ -324,10 +364,13 @@ class MainWindow(QMainWindow):
         self.btn_job_retry = QPushButton("Retry Job")
         self.btn_job_retry.clicked.connect(lambda: self._submit_job_control("retry"))
         actions.addWidget(self.btn_job_retry)
-        self.btn_job_reconcile = QPushButton("Diagnose Delivery…")
+        self.btn_job_reconcile = QPushButton("Check Delivery…")
         self.btn_job_reconcile.setToolTip("Check Telegram for an unconfirmed delivery without resending.")
         self.btn_job_reconcile.clicked.connect(self._diagnose_delivery)
         actions.addWidget(self.btn_job_reconcile)
+        self.btn_retry_unconfirmed = QPushButton("Retry Unconfirmed…")
+        self.btn_retry_unconfirmed.clicked.connect(self._retry_unconfirmed)
+        actions.addWidget(self.btn_retry_unconfirmed)
         actions.addStretch()
         layout.addLayout(actions)
         self.tabs.addTab(tab, "Queue")
@@ -482,6 +525,9 @@ class MainWindow(QMainWindow):
         self._job_by_path.clear()
         self._job_activity.clear()
         self._pending_job_controls.clear()
+        self._attention_busy = False
+        self.attention_tree.clear()
+        self.attention_summary.setText("Waiting for the queue snapshot.")
         self.table_jobs.setRowCount(0)
         self.lbl_queue_counts.setText("Waiting for the queue snapshot.")
         self._reset_folders()
@@ -527,6 +573,85 @@ class MainWindow(QMainWindow):
     def _on_queue_status(self, payload: dict) -> None:
         self.lbl_queue_counts.setText(_counts_text(payload.get("counts", payload)) or "Queue is empty.")
 
+    @Slot()
+    def _refresh_attention(self) -> None:
+        previous = self.attention_tree.currentItem()
+        selected = previous.data(0, Qt.UserRole) if previous is not None else None
+        expanded = {
+            item.data(0, Qt.UserRole)
+            for index in range(self.attention_tree.topLevelItemCount())
+            if (item := self.attention_tree.topLevelItem(index)).isExpanded()
+        }
+        groups = defaultdict(list)
+        for job in self._jobs.values():
+            issue = job.get("issue")
+            if issue:
+                folder = job["folder"]
+                groups[(issue, folder)].append(job)
+
+        self.attention_tree.clear()
+        for (issue, folder), jobs in sorted(groups.items()):
+            key = (issue, folder)
+            available = any(job["folder_available"] for job in jobs)
+            status = "Available" if available else "Folder missing or unavailable"
+            item = QTreeWidgetItem([issue_reason(issue), str(len(jobs)), f"{status} · {folder}"])
+            item.setData(0, Qt.UserRole, key)
+            item.setData(2, Qt.UserRole, available)
+            item.setToolTip(2, folder)
+            self.attention_tree.addTopLevelItem(item)
+            for job in jobs:
+                child = QTreeWidgetItem([job["filename"]])
+                child.setData(0, Qt.UserRole, job["id"])
+                child.setToolTip(0, job["path"])
+                item.addChild(child)
+                if selected == job["id"]:
+                    self.attention_tree.setCurrentItem(child)
+            item.setExpanded(key in expanded)
+            if selected == key:
+                self.attention_tree.setCurrentItem(item)
+        self.attention_summary.setText(
+            f"{sum(map(len, groups.values()))} job(s) in {len(groups)} issue(s). Expand an issue to see its jobs."
+            if groups else "No issues need attention."
+        )
+        self._refresh_attention_controls()
+
+    def _refresh_attention_controls(self) -> None:
+        current = self.attention_tree.currentItem()
+        group = None if current is None else (current.parent() or current)
+        cause = group.data(0, Qt.UserRole)[0] if group is not None else None
+        source_available = group is not None and group.data(2, Qt.UserRole)
+        enabled = bool(group is not None and self._running and not self._closing and not self._engine_command
+                       and not self._attention_busy)
+        self.btn_attention_open.setEnabled(bool(current is not None and current.parent() is not None))
+        self.btn_attention_recheck.setEnabled(
+            enabled and cause != "ambiguous" and (not source_available or cause in {"source", "exif", "media"})
+        )
+        self.btn_attention_document.setEnabled(enabled and source_available and cause == "exif")
+
+    def _open_attention_job(self, item: QTreeWidgetItem | None) -> None:
+        if item is not None and item.parent() is not None:
+            job = self._job_rows.get(item.data(0, Qt.UserRole))
+            if job is not None:
+                self.table_jobs.selectRow(job.row())
+                self.table_jobs.setFocus()
+
+    def _recheck_attention(self, as_document: bool) -> None:
+        button = self.btn_attention_document if as_document else self.btn_attention_recheck
+        if not button.isEnabled():
+            return
+        current = self.attention_tree.currentItem()
+        items = [current] if current.parent() else [current.child(i) for i in range(current.childCount())]
+        ids = [item.data(0, Qt.UserRole) for item in items]
+        if as_document and QMessageBox.question(
+            self, "Upload WebP as Document",
+            f"Check {len(ids)} file(s) and upload verified images as documents? The original files will be preserved.",
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel,
+        ) != QMessageBox.Yes:
+            return
+        self._attention_busy = True
+        self._refresh_attention_controls()
+        self.worker.recheck_sources(ids, as_document=as_document)
+
     @Slot(dict)
     def _on_job_changed(self, job: dict) -> None:
         job_id = job.get("id")
@@ -534,6 +659,11 @@ class MainWindow(QMainWindow):
             return
         state = job.get("state") or ""
         path = job.get("path") or ""
+        if job.get("issue") or self._jobs.get(job_id, {}).get("issue"):
+            if not self._attention_timer.isActive():
+                self._attention_timer.start()
+        if state == "uploading" and path == self._upload_path:
+            self.lbl_upload_stats.setText("Waiting for Telegram")
         if state in _ACTIVE:
             self._job_by_path[path] = job_id
         else:
@@ -554,6 +684,8 @@ class MainWindow(QMainWindow):
             return
 
         self._jobs[job_id] = job
+        if job.get("delivery_check"):
+            self.status_bar.showMessage("Telegram could not verify a match. See the job details.", 6500)
         item = self._job_rows.get(job_id)
         if item is None:
             row = self.table_jobs.rowCount()
@@ -596,6 +728,8 @@ class MainWindow(QMainWindow):
         self.btn_job_cancel.setEnabled(available and state in _CANCELLABLE)
         self.btn_job_retry.setEnabled(available and state in _RETRYABLE)
         self.btn_job_reconcile.setEnabled(available and state == "ambiguous")
+        self.btn_retry_unconfirmed.setEnabled(available and state == "ambiguous")
+        self._refresh_attention_controls()
         if job:
             details = [job["path"]]
             if error := job.get("error"):
@@ -603,7 +737,11 @@ class MainWindow(QMainWindow):
             if activity := self._job_activity.get(job["id"]):
                 details.append(activity)
             if state == "ambiguous":
-                details.append("Telegram may have accepted this upload. Check delivery without resending.")
+                parts = job.get("committed_parts", 0)
+                if parts:
+                    details.append(f"Telegram confirmed {parts} earlier part(s). Check part {parts + 1}.")
+                details.append(job.get("delivery_check") or
+                               "Telegram may have accepted this upload. Check delivery before deciding whether to retry.")
             text = "\n".join(details)
         else:
             text = "Select a job to see details."
@@ -629,8 +767,8 @@ class MainWindow(QMainWindow):
             return
         value, accepted = QInputDialog.getText(
             self,
-            "Diagnose Delivery",
-            "Telegram message ID (optional; leave empty for an automatic check):",
+            "Check Delivery",
+            "Enter the Telegram message ID to verify a match, or leave it blank to check recent messages.",
         )
         if not accepted:
             return
@@ -644,10 +782,30 @@ class MainWindow(QMainWindow):
         if (selected := self._selected_job()) and selected["id"] == job["id"]:
             self._submit_job_control("reconcile", message_id)
 
+    def _retry_unconfirmed(self) -> None:
+        job = self._selected_job()
+        if not job or not self.btn_retry_unconfirmed.isEnabled():
+            return
+        label = job["filename"]
+        if parts := job.get("committed_parts"):
+            label += f" · part {parts + 1}"
+        if QMessageBox.question(
+            self, "Retry Unconfirmed Delivery",
+            f"Have you verified that this attachment is missing from the Telegram destination?\n\n"
+            f"{label}\n\nIf Telegram already accepted it, retrying could create a duplicate.",
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel,
+        ) != QMessageBox.Yes:
+            return
+        selected = self._selected_job()
+        revision = job.get("delivery_revision", 0)
+        if selected and selected["id"] == job["id"] and selected.get("delivery_revision", 0) == revision:
+            self._submit_job_control("retry_unconfirmed", revision)
+
     def _submit_job_control(self, action: str, message_id: Optional[int] = None) -> None:
         button = {
             "pause": self.btn_job_pause, "resume": self.btn_job_pause,
             "cancel": self.btn_job_cancel, "retry": self.btn_job_retry, "reconcile": self.btn_job_reconcile,
+            "retry_unconfirmed": self.btn_retry_unconfirmed,
         }[action]
         if not button.isEnabled() or (job := self._selected_job()) is None:
             return
@@ -659,6 +817,12 @@ class MainWindow(QMainWindow):
     @Slot(object, str, bool)
     def _on_job_control_finished(self, job_id: str, action: str, applied: bool) -> None:
         self._pending_job_controls.discard(job_id)
+        if action in {"recheck_sources", "document"}:
+            self._attention_busy = False
+            self._refresh_attention_controls()
+            message = "Source recheck queued eligible files." if applied else "No files were ready to requeue. Check the source and job details."
+            self.status_bar.showMessage(message, 6500)
+            return
         self._refresh_job_selection()
         if not applied:
             self.status_bar.showMessage("Job action could not be applied. Check its current state or Live Logs.", 6500)
@@ -689,7 +853,7 @@ class MainWindow(QMainWindow):
         self._upload_path = path
         self.lbl_upload_file.setText(f"{filename} ({_size_text(size)})")
         self.bar_upload.setValue(0)
-        text = f"Starting {ftype} upload"
+        text = "Uploading"
         self.lbl_upload_stats.setText(text)
         self._set_job_activity(path, text)
 
@@ -703,14 +867,14 @@ class MainWindow(QMainWindow):
             text += f" · ETA {eta}"
         if path == self._upload_path:
             self.bar_upload.setValue(pct)
-            self.lbl_upload_stats.setText(text)
+            self.lbl_upload_stats.setText(f"Uploading · {text}")
         self._set_job_activity(path, f"Transfer: {pct}% · {text}")
 
     @Slot(str, str, object)
     def _on_upload_finished(self, path: str, filename: str, size: int) -> None:
         if path == self._upload_path:
             self.bar_upload.setValue(100)
-            self.lbl_upload_stats.setText("Completed")
+            self.lbl_upload_stats.setText("Delivered")
         if not self._history_timer.isActive():
             self._history_timer.start()
         if self.tray is not None and self.tray.isVisible():
