@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.5.0
+
+- Add a searchable offline queue with state and folder filters, paging, and guarded batch retries. Unconfirmed deliveries remain protected.
+- Add paged history with filename, folder and date filters, plus links for Telegram receipts that belong to the configured destination.
+- Add a health panel for connection, rate limits, retries, monitored folders, disk space, FFmpeg and NVENC, with a privacy-safe JSON export.
+- Validate static and animated WebP using the appropriate FFmpeg demuxer, distinguish malformed or unsupported input, and send WebP as a document to preserve the original animation.
+- Adopt the Studio desktop design and bundle its fonts. Show effective MiB limits and remove the upload-workers setting from the GUI because MTProto file transfer is serial.
+
 ## 3.4.0
 
 - Persist discovery, delivery state, retry timing and Telegram receipts in SQLite while retaining legacy sent history. Startup and periodic reconciliation cover missed filesystem events. Unconfirmed final sends remain ambiguous rather than being blindly retried.

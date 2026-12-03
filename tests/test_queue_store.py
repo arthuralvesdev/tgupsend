@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 from threading import Barrier
 
-from tgupsend.core.db import InstallationBusyError, InstallationLock, SentFilesDB
+from tgupsend.core.db import QUEUE_PAGE_SIZE, InstallationBusyError, InstallationLock, SentFilesDB, read_queue_page
 
 
 class TestQueueStore(unittest.TestCase):
@@ -232,6 +232,47 @@ class TestQueueStore(unittest.TestCase):
         self.assertEqual(db.parts(job.id), [(0, *manifest[0], "sent", 51), (1, *manifest[1], "sent", 52)])
         self.assertEqual(db.job(job.id).message_id, 52)
         self.assertTrue(db.is_sent(source, "chat-a"))
+
+    def test_read_only_queue_pages_can_find_old_failures_and_filter_literal_names(self):
+        older = self.claim_file(self.media("Álbum/Clip_100%.webp"))
+        self.db.update(older.id, "permanent_failure", error="Invalid image")
+        paths = [self.media(f"other/{i}.png") for i in range(QUEUE_PAGE_SIZE + 2)]
+        self.db.enqueue_many(paths, "chat-a")
+        self.db.enqueue(self.media("unrelated.png"), "chat-b")
+        page, total, counts = read_queue_page(str(self.db_path), "chat-a", 0, "", "", "")
+        self.assertEqual(len(page), QUEUE_PAGE_SIZE)
+        self.assertEqual(total, QUEUE_PAGE_SIZE + 3)
+        self.assertEqual(counts["permanent_failure"], 1)
+        page, total, _ = read_queue_page(str(self.db_path), "chat-a", QUEUE_PAGE_SIZE, "", "", "")
+        self.assertEqual((len(page), page[-1].id, total), (3, older.id, QUEUE_PAGE_SIZE + 3))
+        page, total, _ = read_queue_page(str(self.db_path), "chat-a", 0, "CLIP_100%", "ÁLBUM", "permanent_failure")
+        self.assertEqual(([job.id for job in page], total), ([older.id], 1))
+
+    def test_batch_retry_only_requeues_present_uncommitted_current_failure(self):
+        missing = self.media("missing.webp")
+        changed = self.media("changed.webp")
+        eligible = self.claim_file(self.media("eligible.webp"))
+        self.db.update(eligible.id, "permanent_failure", error="Invalid image")
+        missing_job = self.claim_file(missing)
+        self.db.update(missing_job.id, "permanent_failure", error="Invalid image")
+        missing.unlink()
+        changed_job = self.claim_file(changed)
+        self.db.update(changed_job.id, "permanent_failure", error="Invalid image")
+        changed.write_bytes(b"new generation")
+        uncertain = self.claim_file(self.media("ambiguous.webp"))
+        self.begin_send(uncertain)
+        self.db.update(uncertain.id, "ambiguous")
+        foreign = self.claim_file(self.media("foreign.webp"), "chat-b")
+        self.db.update(foreign.id, "permanent_failure")
+        applied = self.db.retry_failed_batch(
+            "chat-a", (missing_job.id, changed_job.id, eligible.id, uncertain.id, foreign.id, eligible.id),
+        )
+        self.assertEqual(applied, (eligible.id,))
+        self.assertEqual(self.db.claim("chat-a").id, eligible.id)
+        self.assertEqual(self.db.job(uncertain.id).state, "ambiguous")
+        self.assertEqual(self.db.job(foreign.id).state, "permanent_failure")
+        self.assertEqual(self.db.job(missing_job.id).state, "permanent_failure")
+        self.assertEqual(self.db.job(changed_job.id).state, "permanent_failure")
 
     def test_lock_excludes_shared_database_or_session_across_processes(self):
         session = self.root / "sender"

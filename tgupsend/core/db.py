@@ -12,6 +12,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from itertools import batched
+from pathlib import Path
 from uuid import uuid4
 
 
@@ -30,11 +31,80 @@ class Job:
     message_id: int | None
 
 
-_JOB_COLUMNS = "id, path, folder, state, attempts, next_attempt, error, size, mtime_ns, digest, message_id"
-_STATES = (
+QUEUE_PAGE_SIZE = 100
+QUEUE_STATES = (
     "waiting", "validating", "compressing", "validating_compression", "ready", "uploading",
     "retry", "paused", "sent", "recoverable_failure", "permanent_failure", "ambiguous", "cancelled",
 )
+BULK_RETRY_STATES = frozenset(("retry", "recoverable_failure", "permanent_failure"))
+
+
+def destination_key(cfg: dict) -> str:
+    token_id = str(cfg.get("bot_token", "")).partition(":")[0]
+    chat = str(cfg.get("chat_id", "")).strip().casefold()
+    return hashlib.sha256(f"{token_id}/{chat}".encode()).hexdigest()
+
+
+@contextmanager
+def _read_existing(path: str) -> Iterator[sqlite3.Connection | None]:
+    database = Path(path).absolute()
+    if not database.is_file():
+        yield None
+        return
+    conn = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=2)
+    try:
+        conn.execute("BEGIN")
+        yield conn
+    finally:
+        conn.close()
+
+
+def read_queue_page(path: str, destination: str, offset: int, text: str, folder: str, state: str):
+    """Return one page, filter total, and unfiltered counts in one read snapshot."""
+    with _read_existing(path) as conn:
+        if conn is None or not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'jobs'").fetchone():
+            return [], 0, {}
+        where = ["destination = ?"]
+        args: list[str] = [destination]
+        if state:
+            where.append("state = ?")
+            args.append(state)
+        else:
+            where.append("state NOT IN ('sent', 'cancelled')")
+        if text:
+            conn.create_function("filename_fold", 1, lambda value: os.path.basename(value).casefold(), deterministic=True)
+            where.append("instr(filename_fold(path), ?) > 0")
+            args.append(text.casefold())
+        if folder:
+            conn.create_function("fold", 1, str.casefold, deterministic=True)
+            where.append("instr(fold(folder), ?) > 0")
+            args.append(folder.casefold())
+        clause = " AND ".join(where)
+        total = conn.execute(f"SELECT count(*) FROM jobs WHERE {clause}", args).fetchone()[0]
+        jobs = conn.execute(
+            f"SELECT {_JOB_COLUMNS} FROM jobs WHERE {clause} ORDER BY rowid DESC LIMIT ? OFFSET ?",
+            (*args, QUEUE_PAGE_SIZE, max(0, offset)),
+        )
+        counts = dict(conn.execute("SELECT state, count(*) FROM jobs WHERE destination = ? GROUP BY state", (destination,)))
+        return [Job(*row) for row in jobs], total, counts
+
+
+def read_queue_timing(path: str, destination: str) -> tuple[float, float | None]:
+    """Read the persisted flood deadline and next claimable retry without opening Telegram."""
+    with _read_existing(path) as conn:
+        if conn is None or not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'queue_meta'").fetchone():
+            return 0.0, None
+        flood = conn.execute("SELECT flood_until FROM queue_meta WHERE destination = ?", (destination,)).fetchone()
+        retry = conn.execute(
+            f"""SELECT min(next_attempt) FROM jobs WHERE destination = ? AND {_CLAIMABLE}
+                AND state = 'retry'""",
+            (destination,),
+        ).fetchone()
+        return (flood[0] if flood else 0.0), retry[0]
+
+
+_JOB_COLUMNS = "id, path, folder, state, attempts, next_attempt, error, size, mtime_ns, digest, message_id"
+_STATES = QUEUE_STATES
 _ACTIVE = ("validating", "compressing", "validating_compression", "ready")
 _PRECOMMIT_FAILURE = {"waiting", "retry", "recoverable_failure", "permanent_failure"}
 _TRANSITIONS = {
@@ -494,6 +564,50 @@ class SentFilesDB:
                    )""",
                 (time.time(), job_id),
             ).rowcount)
+
+    def retry_failed_batch(self, destination: str, job_ids: Iterable[str]) -> tuple[str, ...]:
+        """Requeue selected current, present, uncommitted failures without changing any other job."""
+        ids = tuple(dict.fromkeys(job_ids))
+        if not ids:
+            return ()
+        eligible = []
+        with self._connect() as conn:
+            for portion in batched(ids, QUEUE_PAGE_SIZE):
+                rows = conn.execute(
+                    f"""SELECT id, path, size, mtime_ns FROM jobs WHERE destination = ?
+                        AND id IN ({','.join('?' for _ in portion)})
+                        AND state IN ('retry', 'recoverable_failure', 'permanent_failure')
+                        AND committed_parts = 0""",
+                    (destination, *portion),
+                )
+                for job_id, path, size, mtime_ns in rows:
+                    try:
+                        info = os.stat(path, follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(info.st_mode) and (info.st_size, info.st_mtime_ns) == (size, mtime_ns):
+                        eligible.append(job_id)
+        if not eligible:
+            return ()
+        applied = []
+        with self._connect(write=True) as conn:
+            for portion in batched(eligible, QUEUE_PAGE_SIZE):
+                applied.extend(row[0] for row in conn.execute(
+                    f"""UPDATE jobs SET state = 'retry', next_attempt = ?, error = NULL
+                        WHERE destination = ? AND id IN ({','.join('?' for _ in portion)})
+                        AND state IN ('retry', 'recoverable_failure', 'permanent_failure')
+                        AND committed_parts = 0
+                        AND NOT EXISTS (
+                            SELECT 1 FROM jobs AS other WHERE other.destination = jobs.destination
+                            AND other.path = jobs.path AND (other.rowid > jobs.rowid OR
+                                (other.rowid < jobs.rowid AND (
+                                    other.state IN ('uploading', 'ambiguous') OR
+                                    (other.committed_parts > 0 AND other.state <> 'sent')
+                                )))
+                        ) RETURNING id""",
+                    (time.time(), destination, *portion),
+                ))
+        return tuple(applied)
 
     def set_job_paused(self, job_id: str, paused: bool) -> bool:
         with self._connect() as conn:

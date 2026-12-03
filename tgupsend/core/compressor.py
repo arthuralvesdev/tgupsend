@@ -12,11 +12,41 @@ import math
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 from threading import Event, Lock, Thread
 import time
 from typing import BinaryIO, Callable
+
+
+
+def _webp_status(path: Path) -> str | None:
+    """Return WebP structure status, or None for a different file format."""
+    with path.open("rb") as stream:
+        header = stream.read(12)
+        if len(header) < 12 or header[:4] != b"RIFF" or header[8:] != b"WEBP":
+            return None
+        declared = struct.unpack_from("<I", header, 4)[0] + 8
+        if declared > os.fstat(stream.fileno()).st_size:
+            return "truncated"
+        offset = 12
+        static = animated = False
+        while offset + 8 <= declared:
+            chunk = stream.read(8)
+            if len(chunk) != 8:
+                return "truncated"
+            kind, size = struct.unpack("<4sI", chunk)
+            skip = size + (size & 1)
+            offset += 8 + skip
+            if offset > declared:
+                return "truncated"
+            static |= kind in (b"VP8 ", b"VP8L")
+            animated |= kind == b"ANMF"
+            stream.seek(skip, os.SEEK_CUR)
+        if offset != declared or static == animated:
+            return "invalid"
+        return "animated" if animated else "valid"
 
 
 logger = logging.getLogger("TelegramUploader")
@@ -762,8 +792,8 @@ class VideoCompressor:
     def validate_image(cls, path: str, *, stop_event: Event | None = None, max_bytes: int | None = None) -> bool:
         """Check that a supported image or animation decodes without errors."""
         source = Path(path).absolute()
-        formats = {"jpeg_pipe", "png_pipe", "bmp_pipe", "webp_pipe", "gif", "apng", "image2", "mjpeg"}
-        codecs = {"mjpeg", "png", "bmp", "webp", "gif", "apng"}
+        formats = {"jpeg_pipe", "png_pipe", "bmp_pipe", "webp_pipe", "webp_anim", "gif", "apng", "image2", "mjpeg"}
+        codecs = {"mjpeg", "png", "bmp", "webp", "webp_anim", "gif", "apng"}
         command = [
             cls.FFPROBE, "-v", "error", "-show_entries",
             "format=format_name:stream=codec_type,codec_name,width,height", "-of", "json", str(source),
@@ -771,7 +801,20 @@ class VideoCompressor:
         try:
             _stop_if_requested(stop_event)
             cls._check_upload_size(source, max_bytes)
-            data = json.loads(_run_process(command, timeout=60, capture=True, stop_event=stop_event))
+            webp = _webp_status(source)
+            if webp in {"invalid", "truncated"}:
+                raise _InvalidMedia(f"{'Truncated' if webp == 'truncated' else 'Invalid'} WebP image {source.name}.")
+            if webp is None and source.suffix.casefold() == ".webp":
+                raise _InvalidMedia(f"File {source.name} has a .webp extension but no RIFF/WebP header.")
+            animated = webp == "animated"
+            if webp in {"valid", "animated"}:
+                command[1:1] = ["-f", "webp_anim" if animated else "webp_pipe"]
+            try:
+                data = json.loads(_run_process(command, timeout=60, capture=True, stop_event=stop_event))
+            except _ProcessFailed as exc:
+                if animated and "unknown input format" in str(exc).casefold():
+                    raise CompressionError("Animated WebP requires an FFmpeg build with the webp_anim demuxer.") from exc
+                raise
             stream, = data["streams"]
             if (
                 data["format"]["format_name"] not in formats
