@@ -1,40 +1,86 @@
-"""
-Telegram MTProto client wrapper using Telethon.
-Features multi-worker chunk uploads, native C cryptg acceleration, and progress streaming.
-"""
+"""Bounded MTProto delivery with a durable checkpoint before SendMedia."""
 
 from __future__ import annotations
 
-import os
-import time
 import asyncio
-import logging
-import threading
+import hashlib
 import importlib.util
+import logging
+import mimetypes
+import os
+import stat
+import threading
+import time
+from concurrent.futures import CancelledError
 from pathlib import Path
-from typing import Optional, Set, Callable, Any, Dict
-from threading import Event
+from typing import Any, Callable, Coroutine, Literal, TypeVar
 
-from telethon import TelegramClient
-from telethon.errors import RPCError, FloodWaitError
-from telethon.tl.types import DocumentAttributeVideo
+from telethon import TelegramClient, errors, utils
+from telethon.sessions import Session
+from telethon.tl import functions, types
 
 from tgupsend.core.compressor import format_bar
 
 
 logger = logging.getLogger("TelegramUploader")
+DeliveryKind = Literal["retry", "permanent", "auth", "ambiguous", "cancelled"]
+_Progress = Callable[[int, int, float, int, str], None]
+_MediaKind = Literal["photo", "video", "document"]
+_T = TypeVar("_T")
+
+
+class DeliveryError(Exception):
+    def __init__(self, kind: DeliveryKind, message: str, *, retry_after: float = 0):
+        super().__init__(message)
+        self.kind = kind
+        self.retry_after = retry_after
 
 
 def has_cryptg() -> bool:
-    """Returns True if the native C acceleration module 'cryptg' is installed."""
+    """Return whether the optional native C acceleration module is installed."""
     return importlib.util.find_spec("cryptg") is not None
 
 
+def _open_nonblocking(path: str, flags: int) -> int:
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+
+
+def _operation_key(operation_id: str) -> tuple[str, int]:
+    key = hashlib.blake2b(
+        operation_id.encode("utf-8", errors="surrogatepass"), digest_size=16, person=b"tgupsend-op-v1",
+    ).digest()
+    return f"[tgupsend:{key.hex()}]", int.from_bytes(key[:8], "little", signed=True) or 1
+
+
+def _marked_id(message: Any, peer_id: int, marker: str) -> int | None:
+    if (
+        isinstance(message, types.Message)
+        and isinstance(message.media, (types.MessageMediaPhoto, types.MessageMediaDocument))
+        and not getattr(message, "video_processing_pending", False)
+        and message.message.rpartition("\n")[2] == marker
+        and utils.get_peer_id(message.peer_id) == peer_id
+    ):
+        return _positive_id(message.id)
+    return None
+
+
+def _positive_id(value: Any) -> int | None:
+    return value if type(value) is int and value > 0 else None
+
+
 class TelegramMTProtoBot:
-    SUPPORTED_IMAGES: Set[str] = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
-    SUPPORTED_VIDEOS: Set[str] = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".wmv", ".m4v"}
-    MAX_VIDEO_BYTES: int = 2_000 * 1024 * 1024
-    MAX_PHOTO_BYTES: int = 10 * 1024 * 1024
+    SUPPORTED_IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+    SUPPORTED_VIDEOS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".wmv", ".m4v"}
+    MAX_FILE_BYTES = MAX_VIDEO_BYTES = 2_000 * 1024 * 1024
+    MAX_PHOTO_BYTES = 10 * 1024 * 1024
+    _RPC_TIMEOUT = 45
+    _UPLOAD_TIMEOUT = 6 * 60 * 60
+    _UPLOAD_IDLE_TIMEOUT = 90
+    _STOP_POLL_INTERVAL = 0.2
+    _DISCONNECT_TIMEOUT = 2
+    _CLEANUP_TIMEOUT = 0.5
+    _RECONCILE_LIMIT = 100
+    _PHOTO_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 
     def __init__(
         self,
@@ -42,7 +88,7 @@ class TelegramMTProtoBot:
         chat_id: Any,
         api_id: Any,
         api_hash: str,
-        session_name: str = "telegram_uploader",
+        session_name: str | Session = "telegram_uploader",
         upload_workers: int = 4,
     ):
         self.token = str(token).strip()
@@ -51,25 +97,85 @@ class TelegramMTProtoBot:
             self.api_id = int(str(api_id).strip())
         except (ValueError, TypeError):
             self.api_id = 0
-        self.api_hash = str(api_hash).strip()
-        self.upload_workers = int(upload_workers)
+        self.api_hash = str(api_hash or "").strip()
         self._connected = False
+        self.connection_error: DeliveryError | None = None
+        self._auth_lock = asyncio.Lock()
+        self._lifecycle_lock = threading.Lock()
+        self._closing = threading.Event()
 
+        # Keep accepting upload_workers from legacy settings; Telethon's upload_file is serial.
+        try:
+            self.client = TelegramClient(
+                session_name,
+                max(self.api_id, 1),
+                self.api_hash or "dummy",
+                request_retries=0,
+                connection_retries=0,
+                auto_reconnect=False,
+                flood_sleep_threshold=0,
+                raise_last_call_error=True,
+            )
+        except Exception:
+            raise DeliveryError("auth", "telegram.auth: Could not open the MTProto session.") from None
         self._loop = asyncio.new_event_loop()
-        self._loop_thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._loop_thread = threading.Thread(target=self._run_loop, name="tgupsend-mtproto", daemon=True)
         self._loop_thread.start()
-
-        client_api_id = self.api_id if self.api_id > 0 else 1
-        client_api_hash = self.api_hash or "dummy"
-        self.client = TelegramClient(session_name, client_api_id, client_api_hash, loop=self._loop)
 
     def _run_loop(self) -> None:
         asyncio.set_event_loop(self._loop)
-        self._loop.run_forever()
+        try:
+            self._loop.run_forever()
+        finally:
+            tasks = asyncio.all_tasks(self._loop)
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                done, _ = self._loop.run_until_complete(asyncio.wait(tasks, timeout=self._CLEANUP_TIMEOUT))
+                for task in done:
+                    if not task.cancelled():
+                        task.exception()
+            self._loop.close()
+            asyncio.set_event_loop(None)
 
-    def _run(self, coro: Any) -> Any:
-        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
-        return future.result()
+    def _run(
+        self,
+        coro: Coroutine[Any, Any, _T],
+        *,
+        timeout: float,
+        stop_event: threading.Event | None = None,
+        last_progress: Callable[[], float] | None = None,
+    ) -> _T:
+        with self._lifecycle_lock:
+            if self._closing.is_set() or self._loop.is_closed() or threading.current_thread() is self._loop_thread:
+                coro.close()
+                raise DeliveryError("cancelled", "telegram.prepare: Delivery stopped before dispatch.")
+            future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        deadline = time.monotonic() + timeout
+        try:
+            while not future.done():
+                if stop_event is not None and stop_event.is_set():
+                    self._check_stop(stop_event)
+                now = time.monotonic()
+                remaining = deadline - now
+                if remaining <= 0:
+                    raise TimeoutError("deadline")
+                if last_progress is not None:
+                    idle_remaining = last_progress() + self._UPLOAD_IDLE_TIMEOUT - now
+                    if idle_remaining <= 0:
+                        raise DeliveryError("retry", "telegram.prepare: Upload stopped making progress.")
+                    remaining = min(remaining, idle_remaining, self._STOP_POLL_INTERVAL)
+                elif stop_event is not None:
+                    remaining = min(remaining, self._STOP_POLL_INTERVAL)
+                try:
+                    return future.result(timeout=remaining)
+                except TimeoutError:
+                    if future.done():
+                        break
+            return future.result()
+        finally:
+            if not future.done():
+                future.cancel()
 
     @staticmethod
     def _norm(chat_id: Any) -> Any:
@@ -78,175 +184,307 @@ class TelegramMTProtoBot:
         except ValueError:
             return str(chat_id).strip()
 
-    def check_connection(self) -> bool:
-        if self.api_id <= 0 or not self.token or self.token.startswith("YOUR_") or self.token.startswith("SEU_"):
-            logger.error("Invalid or unconfigured Telegram credentials.")
-            return False
-        try:
-            async def _connect():
-                await self.client.start(bot_token=self.token)
-                return await self.client.get_me()
+    def _check_stop(self, stop_event: threading.Event | None) -> None:
+        if self._closing.is_set() or (stop_event is not None and stop_event.is_set()):
+            raise DeliveryError("cancelled", "telegram.prepare: Delivery cancelled before sending.")
 
-            me = self._run(_connect())
-            username = getattr(me, "username", "?")
-            logger.info(f"Bot connected: @{username}")
-            if has_cryptg():
-                logger.info("cryptg active — accelerated upload enabled (native C)")
-            else:
-                logger.warning("cryptg NOT installed. Run: pip install cryptg")
-            logger.info(f"Upload workers: {self.upload_workers} parallel connections")
+    @staticmethod
+    def _failure(exc: Exception, stage: str) -> DeliveryError:
+        if isinstance(exc, DeliveryError):
+            return exc
+        prefix = f"telegram.{stage}: "
+        if isinstance(exc, errors.FloodError):
+            return DeliveryError("retry", prefix + "Telegram rate limit.", retry_after=getattr(exc, "seconds", 0))
+        if stage == "send" and isinstance(exc, errors.RandomIdDuplicateError):
+            return DeliveryError("ambiguous", prefix + "Telegram has already seen this delivery ID; verify the message.")
+        if isinstance(exc, (
+            errors.UnauthorizedError, errors.AuthKeyError, errors.AccessTokenInvalidError,
+            errors.AccessTokenExpiredError, errors.ApiIdInvalidError, errors.ApiIdPublishedFloodError,
+        )) or (stage != "send" and isinstance(exc, errors.AuthKeyNotFound)):
+            return DeliveryError("auth", prefix + "Telegram rejected or revoked the bot authorization.")
+        if isinstance(exc, (errors.InvalidDCError, errors.FilePartMissingError, errors.FileReferenceExpiredError)):
+            return DeliveryError("retry", prefix + f"Telegram rejected the request ({type(exc).__name__}).")
+        if isinstance(exc, errors.RPCError) and (
+            isinstance(exc, (errors.BadRequestError, errors.ForbiddenError, errors.NotFoundError))
+            or exc.code in (400, 403, 404, 406)
+        ):
+            return DeliveryError("permanent", prefix + f"Telegram rejected the request ({type(exc).__name__}).")
+        if stage == "send":
+            return DeliveryError("ambiguous", prefix + "No confirmed result for the media message.")
+        if isinstance(exc, CancelledError):
+            return DeliveryError("cancelled", prefix + "Delivery cancelled before sending.")
+        if isinstance(exc, PermissionError):
+            return DeliveryError("retry", prefix + "Local file is locked or access is denied.")
+        if isinstance(exc, (FileNotFoundError, IsADirectoryError)):
+            return DeliveryError("permanent", prefix + "Cannot open the local file.")
+        if isinstance(exc, TimeoutError):
+            return DeliveryError("retry", prefix + "Telegram operation timed out.")
+        return DeliveryError("retry", prefix + "Telegram operation failed before sending.")
+
+    async def _authenticate(self, *, verify: bool = False) -> None:
+        bot_id, separator, secret = self.token.partition(":")
+        if not (self.api_id > 0 and self.api_hash and separator and bot_id.isascii() and bot_id.isdecimal() and secret):
+            raise DeliveryError("auth", "telegram.auth: Invalid or unconfigured bot credentials.")
+        async with self._auth_lock:
+            if self._connected and self.client.is_connected() and not verify:
+                return
+            self._connected = False
+            try:
+                if not self.client.is_connected():
+                    await self.client.connect()
+                me = await self.client.get_me()
+                if me is None:
+                    try:
+                        me = await self.client.sign_in(bot_token=self.token)
+                    except (errors.PhoneMigrateError, errors.NetworkMigrateError, errors.UserMigrateError):
+                        # Telethon switched DCs, but request_retries=0 leaves the login to us.
+                        me = await self.client.sign_in(bot_token=self.token)
+            except Exception as exc:
+                raise self._failure(exc, "auth") from None
+            if not getattr(me, "bot", False) or str(getattr(me, "id", None)) != bot_id:
+                raise DeliveryError("auth", "telegram.auth: Existing MTProto session does not match the configured bot.")
             self._connected = True
-            return True
-        except Exception as e:
-            logger.error(f"No MTProto connection: {e}")
+
+    async def _destination(self) -> Any:
+        await self._authenticate()
+        try:
+            return await self.client.get_input_entity(self.chat_id)
+        except ValueError:
+            raise DeliveryError("permanent", "telegram.prepare: Cannot resolve the Telegram destination.") from None
+
+    def check_connection(self, stop_event: threading.Event | None = None) -> bool:
+        async def verify():
+            await self._authenticate(verify=True)
+            await self._destination()
+
+        try:
+            self._run(verify(), timeout=self._RPC_TIMEOUT, stop_event=stop_event)
+        except Exception as exc:
+            failure = self._failure(exc, "auth")
+            logger.warning("%s", failure)
+            self.connection_error = failure
             return False
+        self.connection_error = None
+        return True
 
     def send_message(self, text: str) -> bool:
+        async def send() -> None:
+            peer = await self._destination()
+            await self.client.send_message(peer, text)
+
         try:
-            self._run(self.client.send_message(self.chat_id, text))
+            self._run(send(), timeout=self._RPC_TIMEOUT)
             return True
-        except Exception as e:
-            logger.error(f"Message sending error: {e}")
+        except Exception as exc:
+            logger.warning("%s", self._failure(exc, "message"))
             return False
 
-    def send_photo(self, path: str, caption: str = "") -> bool:
-        return self._send(path, caption=caption, force_document=False)
+    def send_photo(
+        self, path: str, caption: str = "", *, operation_id: str,
+        before_commit: Callable[[], None], on_progress: _Progress | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> int:
+        return self._send(path, caption, "photo", operation_id, before_commit, on_progress, stop_event)
 
     def send_video(
-        self,
-        path: str,
-        caption: str = "",
-        thumb_path: Optional[str] = None,
-        video_meta: Optional[Dict[str, Any]] = None,
-        on_progress: Optional[Callable[[int, int, float, int, str], None]] = None,
-        stop_event: Optional[Event] = None,
-    ) -> bool:
-        size_mb = os.path.getsize(path) / (1024 ** 2)
-        logger.info(f"Uploading video: {os.path.basename(path)} ({size_mb:.0f} MB)")
+        self, path: str, caption: str = "", thumb_path: str | None = None,
+        video_meta: dict[str, Any] | None = None, on_progress: _Progress | None = None,
+        stop_event: threading.Event | None = None, *, operation_id: str,
+        before_commit: Callable[[], None],
+    ) -> int:
         return self._send(
-            path,
-            caption=caption,
-            force_document=False,
-            supports_streaming=True,
-            thumb_path=thumb_path,
-            video_meta=video_meta,
-            on_progress=on_progress,
-            stop_event=stop_event,
+            path, caption, "video", operation_id, before_commit, on_progress, stop_event,
+            thumb_path=thumb_path, video_meta=video_meta,
         )
 
     def send_document(
-        self,
-        path: str,
-        caption: str = "",
-        on_progress: Optional[Callable[[int, int, float, int, str], None]] = None,
-        stop_event: Optional[Event] = None,
-    ) -> bool:
-        size_mb = os.path.getsize(path) / (1024 ** 2)
-        logger.info(f"Uploading document: {os.path.basename(path)} ({size_mb:.0f} MB)")
-        return self._send(
-            path,
-            caption=caption,
-            force_document=True,
-            on_progress=on_progress,
-            stop_event=stop_event,
-        )
+        self, path: str, caption: str = "", on_progress: _Progress | None = None,
+        stop_event: threading.Event | None = None, *, operation_id: str,
+        before_commit: Callable[[], None],
+    ) -> int:
+        return self._send(path, caption, "document", operation_id, before_commit, on_progress, stop_event)
 
     def _send(
-        self,
-        path: str,
-        caption: str,
-        force_document: bool,
-        supports_streaming: bool = False,
-        thumb_path: Optional[str] = None,
-        video_meta: Optional[Dict[str, Any]] = None,
-        on_progress: Optional[Callable[[int, int, float, int, str], None]] = None,
-        stop_event: Optional[Event] = None,
-    ) -> bool:
-        attributes = None
-        if video_meta and not force_document:
-            attributes = [
-                DocumentAttributeVideo(
-                    duration=max(1, int(round(video_meta["duration"]))),
-                    w=int(video_meta["width"]),
-                    h=int(video_meta["height"]),
-                    supports_streaming=supports_streaming,
-                )
-            ]
+        self, path: str, caption: str, kind: _MediaKind, operation_id: str,
+        before_commit: Callable[[], None], on_progress: _Progress | None,
+        stop_event: threading.Event | None, *, thumb_path: str | None = None,
+        video_meta: dict[str, Any] | None = None,
+    ) -> int:
+        self._check_stop(stop_event)
+        if not operation_id:
+            raise DeliveryError("permanent", "telegram.prepare: Missing delivery operation ID.")
+        marker, random_id = _operation_key(operation_id)
+        # Leave room for the unformatted marker, including when the caption contains astral characters.
+        budget = 1024 - len(marker) - 1
+        prefix = caption[:budget].encode("utf-16-le", errors="replace")[:2 * budget].decode("utf-16-le", errors="ignore")
+        marked_caption = f"{prefix}\n{marker}" if prefix else marker
+        start = last_progress = last_log = time.monotonic()
+        last_sent = 0
+        last_pct = -10
+        source_path = Path(path)
+        name = source_path.name
 
-        total_bytes = max(os.path.getsize(path), 1)
-        basename = os.path.basename(path)
-        prog = {"last_pct": -1, "last_time": time.time(), "start_time": time.time()}
-
-        def progress_callback(sent: int, total: int):
-            if stop_event is not None and stop_event.is_set():
-                raise InterruptedError("Upload interrupted by user stop request.")
-
-            now = time.time()
-            total = total or total_bytes
-            pct = int((max(sent, 0) / max(total, 1)) * 100)
-            elapsed = max(now - prog["start_time"], 0.001)
-            speed = sent / elapsed / (1024 * 1024)
+        def progress(sent: int, total: int) -> None:
+            nonlocal last_progress, last_sent, last_log, last_pct
+            now = time.monotonic()
+            if sent > last_sent:
+                last_sent = sent
+                last_progress = now
+            self._check_stop(stop_event)
+            pct = sent * 100 // total
+            if on_progress is None and pct < last_pct + 10 and now - last_log < 60:
+                return
+            speed = sent / max(now - start, 0.001) / (1024 * 1024)
             bar = format_bar(sent, total)
-
             if on_progress is not None:
                 try:
                     on_progress(sent, total, speed, pct, bar)
                 except Exception:
                     pass
+            if pct >= last_pct + 10 or now - last_log >= 60:
+                logger.info("Upload %s: %s | %.1f MiB/s", name, bar, speed)
+                last_pct, last_log = pct, now
 
-            if pct >= prog["last_pct"] + 10 or (now - prog["last_time"]) >= 60:
-                logger.info(
-                    f"Upload {basename}: {bar} "
-                    f"({sent / (1024 ** 2):.0f}/{total / (1024 ** 2):.0f} MB | {speed:.1f} MB/s)"
-                )
-                prog["last_pct"] = pct
-                prog["last_time"] = now
+        try:
+            peer, media = self._run(
+                self._prepare_media(source_path, kind, progress, stop_event, thumb_path, video_meta),
+                timeout=self._UPLOAD_TIMEOUT, stop_event=stop_event, last_progress=lambda: last_progress,
+            )
+        except DeliveryError:
+            raise
+        except Exception as exc:
+            failure = self._failure(exc, "prepare")
+            if failure.kind == "auth" or isinstance(exc, errors.InvalidDCError):
+                self._connected = False
+            raise failure from None
 
-        for attempt in range(1, 4):
-            if stop_event is not None and stop_event.is_set():
-                return False
+        request = functions.messages.SendMediaRequest(peer, media, marked_caption, random_id=random_id)
+        self._check_stop(stop_event)
+        try:
+            before_commit()
+        except Exception:
+            raise DeliveryError("retry", "telegram.checkpoint: Could not persist the delivery checkpoint.") from None
 
+        async def send() -> int:
+            self._check_stop(stop_event)
+            result = await self.client(request)
+            message_id = self._receipt_id(request, result, marker)
+            if message_id is None:
+                raise DeliveryError("ambiguous", "telegram.send: Telegram did not return a confirmed message ID.")
+            return message_id
+
+        try:
+            return self._run(send(), timeout=self._RPC_TIMEOUT)
+        except DeliveryError:
+            raise
+        except Exception as exc:
+            failure = self._failure(exc, "send")
+            if failure.kind == "auth" or isinstance(exc, errors.InvalidDCError):
+                self._connected = False
+            raise failure from None
+
+    async def _prepare_media(
+        self, path: Path, kind: _MediaKind, progress: Callable[[int, int], None],
+        stop_event: threading.Event | None, thumb_path: str | None, video_meta: dict[str, Any] | None,
+    ) -> tuple[Any, Any]:
+        self._check_stop(stop_event)
+        name = path.name.encode("utf-8", errors="replace").decode("utf-8")
+        with open(path, "rb", opener=_open_nonblocking) as source:
+            initial = os.fstat(source.fileno())
+            size = initial.st_size
+            if not stat.S_ISREG(initial.st_mode) or not 0 < size <= self.MAX_FILE_BYTES:
+                raise DeliveryError("permanent", "telegram.prepare: File is empty, not regular, or exceeds the MTProto bot limit.")
+            if kind == "photo" and (size > self.MAX_PHOTO_BYTES or path.suffix.lower() not in self._PHOTO_EXTENSIONS):
+                kind = "document"
+            peer = await self._destination()
+            self._check_stop(stop_event)
+            file = await self.client.upload_file(
+                source, file_size=size, file_name=name, part_size_kb=512, progress_callback=progress,
+            )
+            current = os.fstat(source.fileno())
+            if source.tell() != size or current.st_size != size or current.st_mtime_ns != initial.st_mtime_ns:
+                raise DeliveryError("retry", "telegram.prepare: File changed during the upload.")
+
+        self._check_stop(stop_event)
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        filename = types.DocumentAttributeFilename(name)
+        if kind == "photo":
+            media = types.InputMediaUploadedPhoto(file)
+            fallback_errors = (
+                errors.ImageProcessFailedError, errors.PhotoContentTypeInvalidError,
+                errors.PhotoExtInvalidError, errors.PhotoInvalidDimensionsError, errors.MediaInvalidError,
+            )
+        elif kind == "video":
+            duration, width, height = 0.0, 1, 1
+            if video_meta:
+                duration, width, height = video_meta["duration"], video_meta["width"], video_meta["height"]
+            thumb = await self.client.upload_file(thumb_path, part_size_kb=512) if thumb_path else None
+            media = types.InputMediaUploadedDocument(
+                file, mime, [filename, types.DocumentAttributeVideo(duration, width, height, supports_streaming=True)],
+                thumb=thumb,
+            )
+            fallback_errors = (errors.VideoContentTypeInvalidError, errors.MediaInvalidError)
+
+        if kind != "document":
+            self._check_stop(stop_event)
             try:
-                prog["start_time"] = time.time()
-                prog["last_pct"] = -1
-                self._run(
-                    self.client.send_file(
-                        self.chat_id,
-                        file=path,
-                        caption=caption[:1024],
-                        force_document=force_document,
-                        supports_streaming=supports_streaming,
-                        thumb=thumb_path,
-                        attributes=attributes,
-                        progress_callback=progress_callback,
-                        workers=self.upload_workers,
-                    )
-                )
-                elapsed = time.time() - prog["start_time"]
-                speed = total_bytes / max(elapsed, 0.001) / (1024 * 1024)
-                logger.info(
-                    f"Upload finished: {basename} "
-                    f"{format_bar(total_bytes, total_bytes)} "
-                    f"| avg {speed:.1f} MB/s"
-                )
-                return True
+                # UploadMedia validates the chosen presentation without creating a message.
+                staged = await self.client(functions.messages.UploadMediaRequest(peer, media))
+            except fallback_errors:
+                logger.info("Telegram rejected the %s presentation; using a document.", kind)
+            else:
+                prepared = utils.get_input_media(staged)
+                if isinstance(prepared, (types.InputMediaPhoto, types.InputMediaDocument)):
+                    return peer, prepared
+                raise DeliveryError("retry", "telegram.prepare: Telegram did not return usable staged media.")
+        return peer, types.InputMediaUploadedDocument(file, mime, [filename], force_file=True)
 
-            except InterruptedError:
-                logger.info(f"Upload aborted by user: {basename}")
-                return False
-            except FloodWaitError as e:
-                logger.warning(f"FloodWait: waiting {e.seconds}s...")
-                time.sleep(e.seconds + 5)
-            except RPCError as e:
-                logger.error(f"RPC error '{basename}': {e}")
-                if attempt < 3:
-                    time.sleep(15 * attempt)
-            except Exception as e:
-                logger.error(f"Failure '{basename}': {e}")
-                if attempt < 3:
-                    time.sleep(15 * attempt)
+    @staticmethod
+    def _receipt_id(request: functions.messages.SendMediaRequest, result: Any, marker: str) -> int | None:
+        if isinstance(result, types.UpdateShortSentMessage):
+            return _positive_id(result.id)
+        if isinstance(result, types.UpdateShort):
+            updates = (result.update,)
+        elif isinstance(result, (types.Updates, types.UpdatesCombined)):
+            updates = result.updates
+        else:
+            return None
+        matched = None
+        if any(isinstance(update, types.UpdateNewScheduledMessage) for update in updates):
+            return None  # scheduled IDs are not published message IDs
+        for update in updates:
+            if isinstance(update, types.UpdateMessageID) and update.random_id == request.random_id:
+                return _positive_id(update.id)
+            if isinstance(update, (types.UpdateNewMessage, types.UpdateNewChannelMessage)):
+                media_id = _marked_id(update.message, utils.get_peer_id(request.peer), marker)
+                if media_id is not None:
+                    matched = media_id
+        return matched
 
-        return False
+    def reconcile(self, operation_id: str, message_id: int | None = None) -> int | None:
+        """Verify the supplied receipt or look in recent history. None never proves absence."""
+        if not operation_id or (message_id is not None and _positive_id(message_id) is None):
+            return None
+        marker, _ = _operation_key(operation_id)
+
+        async def find() -> int | None:
+            peer = await self._destination()
+            peer_id = utils.get_peer_id(peer)
+            if message_id is not None:
+                message = await self.client.get_messages(peer, ids=message_id)
+                return message_id if _marked_id(message, peer_id, marker) == message_id else None
+            async for message in self.client.iter_messages(peer, limit=self._RECONCILE_LIMIT):
+                if (matched := _marked_id(message, peer_id, marker)) is not None:
+                    return matched
+            return None
+
+        try:
+            return self._run(find(), timeout=self._RPC_TIMEOUT)
+        except errors.FloodError as exc:
+            raise self._failure(exc, "reconcile") from None
+        except Exception:
+            # Telegram normally disallows getHistory for bots. Missing/unsupported is unknown.
+            return None
 
     def file_type(self, path: str) -> str:
         ext = Path(path).suffix.lower()
@@ -256,17 +494,25 @@ class TelegramMTProtoBot:
             return "video"
         return "unknown"
 
+    async def _shutdown(self) -> None:
+        try:
+            task = asyncio.ensure_future(self.client.disconnect())
+            await asyncio.wait((task,), timeout=self._DISCONNECT_TIMEOUT)
+            if task.done():
+                task.result()
+            else:
+                task.cancel()
+        except Exception:
+            pass
+        finally:
+            self._loop.stop()
+
     def close(self) -> None:
-        if hasattr(self, "client") and self.client is not None:
-            try:
-                self._run(self.client.disconnect())
-            except Exception:
-                pass
-        if hasattr(self, "_loop") and self._loop.is_running():
-            try:
-                self._loop.call_soon_threadsafe(self._loop.stop)
-                if hasattr(self, "_loop_thread") and self._loop_thread.is_alive():
-                    self._loop_thread.join(timeout=3)
-            except Exception:
-                pass
+        with self._lifecycle_lock:
+            if self._closing.is_set():
+                return
+            self._closing.set()
             self._connected = False
+            self._loop.call_soon_threadsafe(lambda: self._loop.create_task(self._shutdown()))
+        if threading.current_thread() is not self._loop_thread:
+            self._loop_thread.join(timeout=self._DISCONNECT_TIMEOUT + self._CLEANUP_TIMEOUT + 0.5)

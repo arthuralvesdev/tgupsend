@@ -17,8 +17,6 @@ from tgupsend.core.readiness import FileReadinessChecker
 from tgupsend.core.compressor import VideoCompressor, format_bar
 from tgupsend.core.client import TelegramMTProtoBot, has_cryptg
 from tgupsend.core.engine import (
-    MediaUploader,
-    FolderTracker,
     FolderEventHandler,
     UploaderEngine,
     is_ignored_path,
@@ -41,8 +39,6 @@ __all__ = [
     "format_bar",
     "TelegramMTProtoBot",
     "has_cryptg",
-    "MediaUploader",
-    "FolderTracker",
     "FolderEventHandler",
     "UploaderEngine",
     "is_ignored_path",
