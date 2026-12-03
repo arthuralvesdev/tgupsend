@@ -25,6 +25,7 @@ class TestSettingsDialog(unittest.TestCase):
             "watch_folder": "/tmp/monitor",
             "encoder": "nvenc",
             "upload_workers": 8,
+            "max_file_size_mb": 2500,
         }
         self.dialog = SettingsDialog(self.sample_cfg)
 
@@ -41,13 +42,15 @@ class TestSettingsDialog(unittest.TestCase):
         self.assertEqual(data["watch_folders"], ["/tmp/monitor"])
         self.assertEqual(data["encoder"], "nvenc")
         self.assertEqual(data["upload_workers"], 8)
+        self.assertEqual(data["max_file_size_mb"], 2500)
+        self.assertEqual(self.dialog.spin_max_mb.value(), 2500)
+        self.assertFalse(hasattr(self.dialog, "spin_workers"))
         self.assertTrue(data["enable_notifications"])
         self.assertEqual(data["ignored_folders"], ["Screens"])
         self.assertFalse(data["autostart_on_boot"])
         self.assertFalse(data["start_minimized"])
     def test_dialog_field_mutation(self):
         self.dialog.input_watch_folder.setText("/tmp/new_folder")
-        self.dialog.spin_workers.setValue(12)
         self.dialog.combo_encoder.setCurrentText("cpu")
 
         data = self.dialog.get_config_dict()
@@ -56,7 +59,7 @@ class TestSettingsDialog(unittest.TestCase):
         self.dialog.input_watch_folder.setText("/tmp/folder_a; /tmp/folder_b")
         self.assertEqual(self.dialog.get_config_dict()["watch_folders"], ["/tmp/folder_a", "/tmp/folder_b"])
         self.assertEqual(self.dialog.get_config_dict()["watch_folder"], "/tmp/folder_a")
-        self.assertEqual(data["upload_workers"], 12)
+        self.assertEqual(data["upload_workers"], 8)
         self.assertEqual(data["encoder"], "cpu")
         self.dialog.chk_notifications.setChecked(False)
         self.assertFalse(self.dialog.get_config_dict()["enable_notifications"])

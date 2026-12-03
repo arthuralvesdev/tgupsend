@@ -9,13 +9,22 @@ import os
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
-from PySide6.QtCore import Qt, QTimer, Slot
-from PySide6.QtGui import QTextCursor, QCloseEvent
+from PySide6.QtCore import Qt, QRect, QTimer, Slot
+from PySide6.QtGui import QColor, QPainter, QTextCursor, QCloseEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QMainWindow,
     QWidget,
+    QBoxLayout,
+    QFrame,
+    QGridLayout,
+    QComboBox,
+    QLineEdit,
+    QScrollArea,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
+    QStyle,
     QVBoxLayout,
     QHBoxLayout,
     QLabel,
@@ -26,7 +35,6 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
     QHeaderView,
     QPlainTextEdit,
-    QGroupBox,
     QStatusBar,
     QInputDialog,
     QMessageBox,
@@ -41,15 +49,69 @@ from tgupsend.core.config import (
     resolve_profile_paths,
     save_config,
 )
+from tgupsend.core.db import BULK_RETRY_STATES, QUEUE_PAGE_SIZE, QUEUE_STATES
+from tgupsend.gui.health import HealthPanel
+from tgupsend.gui.history import HistoryPanel
 from tgupsend.gui.worker import EngineWorker
 from tgupsend.gui.settings_dialog import SettingsDialog
 from tgupsend.gui.tray import AppTrayIcon, create_default_app_icon
+from tgupsend.gui.studio import AMBER, CORAL, GREEN, MUTED, OUTLINE, PRIMARY, ElidedLabel, icon, mono
 
 
 _PAUSABLE = {"waiting", "retry"}
 _CANCELLABLE = _PAUSABLE | {"paused"}
 _RETRYABLE = {"retry", "recoverable_failure", "permanent_failure", "cancelled"}
 _ACTIVE = {"validating", "compressing", "validating_compression", "ready", "transferring", "uploading"}
+
+def _tone(state: str) -> str:
+    if state in {"compressing", "validating_compression", "sent", "completed", "connected", "running"}:
+        return GREEN
+    if state in {"uploading", "transferring", "ready", "validating"}:
+        return PRIMARY
+    if state in {"retry", "paused", "ambiguous", "partial", "recoverable_failure"}:
+        return AMBER
+    if state in {"permanent_failure", "failed", "disconnected"}:
+        return CORAL
+    return OUTLINE
+
+
+class _StateBadge(QStyledItemDelegate):
+    def paint(self, painter, option, index) -> None:
+        cell = QStyleOptionViewItem(option)
+        self.initStyleOption(cell, index)
+        text, cell.text = cell.text, ""
+        cell.widget.style().drawControl(QStyle.CE_ItemViewItem, cell, painter, cell.widget)
+        if not text:
+            return
+        color = cell.palette.text().color()
+        rect = QRect(cell.rect.x() + 14, cell.rect.center().y() - 10, cell.fontMetrics.horizontalAdvance(text) + 27, 21)
+        painter.save()
+        painter.setClipRect(cell.rect, Qt.IntersectClip)
+        painter.setRenderHint(QPainter.Antialiasing)
+        tint = QColor(color)
+        tint.setAlpha(42)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(tint)
+        painter.drawRoundedRect(rect, 4, 4)
+        painter.setBrush(color)
+        painter.drawEllipse(rect.x() + 7, rect.center().y() - 2, 5, 5)
+        painter.setPen(color)
+        painter.setFont(cell.font)
+        painter.drawText(rect.adjusted(17, 0, -4, 0), Qt.AlignVCenter, text)
+        painter.restore()
+
+
+def _label(text: str, role: str = "") -> QLabel:
+    label = QLabel(text)
+    label.setTextFormat(Qt.PlainText)
+    label.setObjectName(role)
+    return label
+
+
+def _symbol(kind: str, color: str = PRIMARY, size: int = 18) -> QLabel:
+    label = QLabel()
+    label.setPixmap(icon(kind, color).pixmap(size))
+    return label
 
 
 def _status_text(state: str) -> str:
@@ -87,12 +149,22 @@ class MainWindow(QMainWindow):
         self._engine_status = "idle"
         self._history_pending = False
         self._history_dirty = False
+        self._history_token = 0
+        self._history_query = (0, "", "", "", "")
+        self._queue_token = 0
+        self._queue_offset = 0
+        self._queue_pending = False
+        self._queue_dirty = False
+        self._batch_pending = False
+        self._health_pending = False
+        self._connection = "not connected"
         self._jobs: dict[str, dict] = {}
         self._job_rows: dict[str, QTableWidgetItem] = {}
         self._job_by_path: dict[str, str] = {}
         self._job_activity: dict[str, str] = {}
         self._pending_job_controls: set[str] = set()
-        self._folder_rows: dict[str, QTableWidgetItem] = {}
+        self._folder_cards: dict[str, tuple[QFrame, QLabel, QLabel]] = {}
+        self._folder_columns = 2
         self._upload_path = ""
         self._compression_path = ""
         self._compression_encoder_text = ""
@@ -100,8 +172,8 @@ class MainWindow(QMainWindow):
         self._readiness_path = ""
 
         self.setWindowTitle("tgupsend — Telegram Media Uploader")
-        self.resize(920, 680)
-        self.setMinimumSize(780, 540)
+        self.resize(1220, 840)
+        self.setMinimumSize(640, 500)
 
         self.worker = EngineWorker(self._runtime_cfg, parent=self)
 
@@ -112,9 +184,15 @@ class MainWindow(QMainWindow):
         self._history_timer.setSingleShot(True)
         self._history_timer.setInterval(300)
         self._history_timer.timeout.connect(self._refresh_history_table)
+        self._queue_timer = QTimer(self, singleShot=True, interval=200)
+        self._queue_timer.timeout.connect(self._refresh_queue_table)
+        self._health_timer = QTimer(self, interval=30000)
+        self._health_timer.timeout.connect(self._refresh_health)
+        self.tabs.currentChanged.connect(self._workspace_changed)
         self._reset_folders()
         self._refresh_controls()
         self._refresh_history_table()
+        self._refresh_queue_table()
 
     def _get_folder_info_text(self) -> str:
         folders = get_watch_folders(self._runtime_cfg)
@@ -124,162 +202,187 @@ class MainWindow(QMainWindow):
 
     def _init_ui(self) -> None:
         central = QWidget(self)
+        central.setObjectName("studioCanvas")
         self.setCentralWidget(central)
-        root_layout = QVBoxLayout(central)
-        root_layout.setSpacing(12)
-        root_layout.setContentsMargins(14, 14, 14, 14)
+        shell = QVBoxLayout(central)
+        shell.setContentsMargins(0, 0, 0, 0)
+        shell.setSpacing(0)
+        self._header = QFrame()
+        self._header.setObjectName("studioHeader")
+        self._header_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, self._header)
+        self._header_layout.setContentsMargins(20, 12, 20, 12)
+        self._header_layout.setSpacing(8)
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(12)
+        mark = _symbol("send", size=20)
+        mark.setFixedSize(32, 32)
+        mark.setAlignment(Qt.AlignCenter)
+        mark.setStyleSheet("background: #183142; border: 1px solid #46677e; border-radius: 5px;")
+        brand_row.addWidget(mark)
+        brand = QVBoxLayout()
+        brand.setSpacing(1)
+        brand.addWidget(_label("tgupsend", "studioBrand"))
+        brand.addWidget(_label("Telegram Media Uploader", "studioMuted"))
+        brand_row.addLayout(brand)
+        line = QFrame()
+        line.setObjectName("studioDivider")
+        line.setFixedSize(1, 24)
+        brand_row.addWidget(line)
+        self.lbl_status_badge = _label("● IDLE")
+        brand_row.addWidget(self.lbl_status_badge)
+        brand_row.addWidget(_symbol("folder", OUTLINE, 16))
+        self.lbl_folder_info = ElidedLabel(self._get_folder_info_text())
+        self.lbl_folder_info.setFont(mono(11))
+        self.lbl_folder_info.setMinimumWidth(105)
+        brand_row.addWidget(self.lbl_folder_info, 1)
+        self._header_layout.addLayout(brand_row)
 
-        # 1. Top Control & Status Bar
-        top_bar = QHBoxLayout()
+        controls = QHBoxLayout()
+        self.btn_start = self._button("Start", self._on_start_clicked, QStyle.SP_MediaPlay, primary=True)
+        self.btn_pause = self._button("Pause", self._on_pause_clicked, QStyle.SP_MediaPause)
+        self.btn_stop = self._button("Stop", self._on_stop_clicked, QStyle.SP_MediaStop, danger=True)
+        self.btn_settings = self._button("Settings", self._on_settings_clicked)
+        self.btn_settings.setIcon(icon("settings", MUTED))
+        for button in (self.btn_start, self.btn_pause, self.btn_stop, self.btn_settings):
+            controls.addWidget(button)
+        self._header_layout.addLayout(controls)
+        shell.addWidget(self._header)
 
-        self.lbl_status_badge = QLabel("● IDLE")
-        self.lbl_status_badge.setStyleSheet(
-            "font-weight: bold; font-size: 14px; color: #888888; padding: 4px 8px;"
-        )
-        top_bar.addWidget(self.lbl_status_badge)
+        workspace = QWidget()
+        root = QVBoxLayout(workspace)
+        root.setContentsMargins(20, 16, 20, 16)
+        root.setSpacing(16)
+        self._pipeline_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._pipeline_layout.setSpacing(16)
+        (self.box_upload, self.lbl_upload_file, self.bar_upload, self.lbl_upload_stats,
+         self.lbl_upload_metric, self.lbl_upload_context) = self._telemetry_card("Active Upload", "upload", PRIMARY, "No active upload")
+        (self.box_compression, self.lbl_comp_file, self.bar_compression, self.lbl_comp_stats,
+         self.lbl_comp_metric, self.lbl_comp_context) = self._telemetry_card("Video Compression (FFmpeg)", "movie", GREEN, "No compression active")
+        self.bar_compression.setObjectName("studioEncodeProgress")
+        self._pipeline_layout.addWidget(self.box_upload, 1)
+        self._pipeline_layout.addWidget(self.box_compression, 1)
+        root.addLayout(self._pipeline_layout)
 
-        self.lbl_folder_info = QLabel(self._get_folder_info_text())
-        self.lbl_folder_info.setTextFormat(Qt.PlainText)
-        self.lbl_folder_info.setStyleSheet("color: #555555; font-size: 12px;")
-        top_bar.addWidget(self.lbl_folder_info)
+        readiness = QFrame()
+        readiness.setObjectName("studioCard")
+        strip = QHBoxLayout(readiness)
+        strip.setContentsMargins(12, 8, 12, 8)
+        strip.addWidget(_symbol("check", GREEN))
+        self.lbl_readiness = ElidedLabel("File readiness: idle")
+        strip.addWidget(self.lbl_readiness, 1)
+        self.lbl_queue_total = _label("0 jobs in queue", "studioMuted")
+        self.lbl_queue_total.setFont(mono(11))
+        strip.addWidget(self.lbl_queue_total)
+        root.addWidget(readiness)
 
-        top_bar.addStretch()
-
-        self.btn_start = QPushButton("Start")
-        self.btn_start.setFixedWidth(85)
-        self.btn_start.setStyleSheet("font-weight: bold;")
-        self.btn_start.clicked.connect(self._on_start_clicked)
-        top_bar.addWidget(self.btn_start)
-
-        self.btn_pause = QPushButton("Pause")
-        self.btn_pause.setFixedWidth(85)
-        self.btn_pause.setEnabled(False)
-        self.btn_pause.clicked.connect(self._on_pause_clicked)
-        top_bar.addWidget(self.btn_pause)
-
-        self.btn_stop = QPushButton("Stop")
-        self.btn_stop.setFixedWidth(85)
-        self.btn_stop.setEnabled(False)
-        self.btn_stop.clicked.connect(self._on_stop_clicked)
-        top_bar.addWidget(self.btn_stop)
-
-        self.btn_settings = QPushButton("Settings")
-        self.btn_settings.setFixedWidth(90)
-        self.btn_settings.clicked.connect(self._on_settings_clicked)
-        top_bar.addWidget(self.btn_settings)
-
-        root_layout.addLayout(top_bar)
-
-        # 2. Real-time Telemetry Section
-        cards_layout = QHBoxLayout()
-        cards_layout.setSpacing(12)
-
-        # Upload Card
-        self.box_upload = QGroupBox("Active Upload")
-        upload_layout = QVBoxLayout(self.box_upload)
-
-        self.lbl_upload_file = QLabel("No active upload")
-        self.lbl_upload_file.setTextFormat(Qt.PlainText)
-        self.lbl_upload_file.setWordWrap(True)
-        self.lbl_upload_file.setStyleSheet("font-weight: bold;")
-        upload_layout.addWidget(self.lbl_upload_file)
-
-        self.bar_upload = QProgressBar()
-        self.bar_upload.setRange(0, 100)
-        self.bar_upload.setValue(0)
-        self.bar_upload.setTextVisible(True)
-        upload_layout.addWidget(self.bar_upload)
-
-        self.lbl_upload_stats = QLabel("Idle")
-        self.lbl_upload_stats.setStyleSheet("color: #666666; font-size: 11px;")
-        upload_layout.addWidget(self.lbl_upload_stats)
-
-        cards_layout.addWidget(self.box_upload, 1)
-
-        # Compression Card
-        self.box_compression = QGroupBox("Video Compression (FFmpeg)")
-        comp_layout = QVBoxLayout(self.box_compression)
-
-        self.lbl_comp_file = QLabel("No compression active")
-        self.lbl_comp_file.setTextFormat(Qt.PlainText)
-        self.lbl_comp_file.setWordWrap(True)
-        self.lbl_comp_file.setStyleSheet("font-weight: bold;")
-        comp_layout.addWidget(self.lbl_comp_file)
-
-        self.bar_compression = QProgressBar()
-        self.bar_compression.setRange(0, 100)
-        self.bar_compression.setValue(0)
-        self.bar_compression.setTextVisible(True)
-        comp_layout.addWidget(self.bar_compression)
-
-        self.lbl_comp_stats = QLabel("Idle")
-        self.lbl_comp_stats.setStyleSheet("color: #666666; font-size: 11px;")
-        comp_layout.addWidget(self.lbl_comp_stats)
-
-        cards_layout.addWidget(self.box_compression, 1)
-
-        root_layout.addLayout(cards_layout)
-        self.lbl_readiness = QLabel("File readiness: idle")
-        self.lbl_readiness.setTextFormat(Qt.PlainText)
-        self.lbl_readiness.setWordWrap(True)
-        root_layout.addWidget(self.lbl_readiness)
-
-        # Queue, folder aggregates, and bounded operational history.
-        self.tabs = QTabWidget(self)
-        root_layout.addWidget(self.tabs, 1)
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(False)
+        root.addWidget(self.tabs, 1)
         self._init_queue_tab()
         self._init_folders_tab()
 
-        # Tab: Live Logs
         tab_logs = QWidget()
-        logs_layout = QVBoxLayout(tab_logs)
-        logs_layout.setContentsMargins(6, 6, 6, 6)
-
+        logs = QVBoxLayout(tab_logs)
+        logs.setContentsMargins(0, 12, 0, 0)
         self.log_viewer = QPlainTextEdit()
         self.log_viewer.setReadOnly(True)
         self.log_viewer.setMaximumBlockCount(1000)
-        self.log_viewer.setStyleSheet(
-            "font-family: monospace; font-size: 12px; background-color: #1e1e1e; color: #d4d4d4;"
-        )
-        logs_layout.addWidget(self.log_viewer)
+        self.log_viewer.setFont(mono(11))
+        logs.addWidget(self.log_viewer)
+        logs.addWidget(self._button("Clear Logs", self.log_viewer.clear), alignment=Qt.AlignLeft)
+        self.tabs.addTab(tab_logs, icon("logs", MUTED), "Live Logs")
 
-        log_actions = QHBoxLayout()
-        btn_clear_logs = QPushButton("Clear Logs")
-        btn_clear_logs.clicked.connect(self.log_viewer.clear)
-        log_actions.addWidget(btn_clear_logs)
-        log_actions.addStretch()
-        logs_layout.addLayout(log_actions)
+        self.history_panel = HistoryPanel()
+        self.btn_refresh_hist = self.history_panel.refresh_button
+        self.btn_clear_hist = self.history_panel.clear_button
+        self.history_panel.refresh_requested.connect(self._refresh_history_table)
+        self.history_panel.clear_requested.connect(self._on_clear_history_clicked)
+        self.history_panel.page_requested.connect(self._history_page_requested)
+        self.tabs.addTab(self.history_panel, icon("history", MUTED), "Sent History")
+        self.health_panel = HealthPanel()
+        self.health_panel.request_refresh.connect(self._refresh_health)
+        self.tabs.addTab(self.health_panel, icon("info", MUTED), "Health")
 
-        self.tabs.addTab(tab_logs, "Live Logs")
+        body = QScrollArea()
+        body.setWidgetResizable(True)
+        body.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        body.setWidget(workspace)
+        shell.addWidget(body, 1)
 
-        # Tab: Sent History
-        tab_history = QWidget()
-        hist_layout = QVBoxLayout(tab_history)
-        hist_layout.setContentsMargins(6, 6, 6, 6)
-
-        self.table_history = self._table(["Sent At", "Filename", "Full Path"])
-        hist_layout.addWidget(self.table_history)
-
-        hist_actions = QHBoxLayout()
-        self.btn_refresh_hist = QPushButton("Refresh History")
-        self.btn_refresh_hist.clicked.connect(self._refresh_history_table)
-        hist_actions.addWidget(self.btn_refresh_hist)
-
-        self.btn_clear_hist = QPushButton("Clear History")
-        self.btn_clear_hist.clicked.connect(self._on_clear_history_clicked)
-        hist_actions.addWidget(self.btn_clear_hist)
-        hist_actions.addStretch()
-        hist_layout.addLayout(hist_actions)
-
-        self.tabs.addTab(tab_history, "Sent History")
-
-        # Status Bar
         self.status_bar = QStatusBar(self)
         self.setStatusBar(self.status_bar)
-        self.lbl_connection = QLabel("Telegram: not connected")
-        self.status_bar.addPermanentWidget(self.lbl_connection)
-        self.lbl_sb_sent_count = QLabel("0 files sent")
+        self.status_bar.setSizeGripEnabled(False)
+        self.lbl_connection = _label("● Telegram: not connected")
+        self.status_bar.addWidget(self.lbl_connection)
+        self.lbl_sb_sent_count = _label("0 files sent")
+        self.lbl_sb_sent_count.setFont(mono(11))
         self.status_bar.addPermanentWidget(self.lbl_sb_sent_count)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "_pipeline_layout"):
+            self._pipeline_layout.setDirection(QBoxLayout.TopToBottom if self.width() < 900 else QBoxLayout.LeftToRight)
+            compact = self.width() < 830
+            self._header_layout.setDirection(QBoxLayout.TopToBottom if compact else QBoxLayout.LeftToRight)
+            self._header.setMinimumHeight(self._header_layout.sizeHint().height())
+            header = self.table_jobs.horizontalHeader()
+            mode = QHeaderView.Fixed if compact else QHeaderView.Stretch
+            if header.sectionResizeMode(0) != mode:
+                header.setSectionResizeMode(0, mode)
+                if compact:
+                    self.table_jobs.setColumnWidth(0, 230)
+            self._arrange_folders()
+
+    def _button(self, text, callback, symbol=None, **properties) -> QPushButton:
+        button = QPushButton(text)
+        button.setCursor(Qt.PointingHandCursor)
+        for key, value in properties.items():
+            button.setProperty(key, value)
+        if symbol is not None:
+            button.setIcon(self.style().standardIcon(symbol))
+        button.clicked.connect(callback)
+        return button
+
+    @staticmethod
+    def _telemetry_card(title: str, symbol: str, accent: str, empty: str):
+        view = QFrame()
+        view.setObjectName("studioCard")
+        layout = QVBoxLayout(view)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(8)
+        header = QHBoxLayout()
+        header.addWidget(_symbol(symbol, accent, 20))
+        header.addWidget(_label(title, "studioTitle"))
+        header.addStretch()
+        percentage = _label("0%")
+        percentage.setFont(mono())
+        percentage.setStyleSheet(f"color: {accent};")
+        header.addWidget(percentage)
+        layout.addLayout(header)
+        detail = QHBoxLayout()
+        name = ElidedLabel(empty)
+        name.setFont(mono())
+        metric = _label("", "studioMuted")
+        metric.setFont(mono(11))
+        detail.addWidget(name, 1)
+        detail.addWidget(metric)
+        layout.addLayout(detail)
+        progress = QProgressBar()
+        progress.setRange(0, 100)
+        progress.setValue(0)
+        progress.setTextVisible(False)
+        progress.setAccessibleName(title)
+        progress.valueChanged.connect(lambda value: percentage.setText(f"{value}%"))
+        layout.addWidget(progress)
+        bottom = QHBoxLayout()
+        context = _label("", "studioMuted")
+        stats = ElidedLabel("Idle")
+        stats.setFont(mono(11))
+        stats.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        bottom.addWidget(context)
+        bottom.addWidget(stats, 1)
+        layout.addLayout(bottom)
+        return view, name, progress, stats, metric, context
 
     @staticmethod
     def _table(columns: list[str]) -> QTableWidget:
@@ -288,6 +391,10 @@ class MainWindow(QMainWindow):
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        table.setShowGrid(False)
+        table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        table.verticalHeader().setDefaultSectionSize(41)
+        table.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         table.verticalHeader().hide()
         table.horizontalHeader().setStretchLastSection(True)
         return table
@@ -295,48 +402,136 @@ class MainWindow(QMainWindow):
     def _init_queue_tab(self) -> None:
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        self.lbl_queue_counts = QLabel("Start monitoring to load the queue.")
-        self.lbl_queue_counts.setTextFormat(Qt.PlainText)
-        self.lbl_queue_counts.setWordWrap(True)
-        layout.addWidget(self.lbl_queue_counts)
-        self.table_jobs = self._table(["File", "State", "Attempts", "Size", "Next Retry"])
+        layout.setContentsMargins(0, 12, 0, 0)
+        layout.setSpacing(12)
+        filters = QHBoxLayout()
+        self.queue_search = QLineEdit()
+        self.queue_search.setPlaceholderText("Search filename")
+        self.queue_search.setAccessibleName("Search queue by filename")
+        self.queue_folder = QLineEdit()
+        self.queue_folder.setPlaceholderText("Filter by folder")
+        self.queue_folder.setAccessibleName("Filter queue by folder")
+        self.queue_state = QComboBox()
+        self.queue_state.setAccessibleName("Filter queue by state")
+        self.queue_state.addItem("Open jobs", "")
+        for state in QUEUE_STATES:
+            self.queue_state.addItem(_status_text(state), state)
+        filters.addWidget(self.queue_search, 1)
+        filters.addWidget(self.queue_folder, 1)
+        filters.addWidget(self.queue_state)
+        layout.addLayout(filters)
+        self.queue_search.textChanged.connect(self._queue_filter_changed)
+        self.queue_folder.textChanged.connect(self._queue_filter_changed)
+        self.queue_state.currentIndexChanged.connect(self._queue_filter_changed)
+        self.lbl_queue_counts = ElidedLabel("Reading saved queue…")
+        self.lbl_queue_counts.setObjectName("studioMuted")
+        self.table_jobs = self._table(["FILE", "STATE", "ATTEMPTS", "SIZE", "NEXT RETRY"])
+        self.table_jobs.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.table_jobs.setMinimumHeight(166)
+        self.table_jobs.setWordWrap(False)
+        self._job_video_icon = icon("movie", PRIMARY)
         header = self.table_jobs.horizontalHeader()
         header.setStretchLastSection(False)
+        header.setMinimumSectionSize(86)
         header.setSectionResizeMode(0, QHeaderView.Stretch)
-        self.table_jobs.setColumnWidth(1, 145)
-        self.table_jobs.setColumnWidth(2, 70)
-        self.table_jobs.setColumnWidth(4, 155)
+        self.table_jobs.setItemDelegateForColumn(1, _StateBadge(self.table_jobs))
+        for column in (2, 3, 4):
+            self.table_jobs.horizontalHeaderItem(column).setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.table_jobs.setColumnWidth(1, 170)
+        self.table_jobs.setColumnWidth(2, 100)
+        self.table_jobs.setColumnWidth(3, 112)
+        self.table_jobs.setColumnWidth(4, 171)
         self.table_jobs.itemSelectionChanged.connect(self._refresh_job_selection)
         layout.addWidget(self.table_jobs, 1)
+        layout.addWidget(self.lbl_queue_counts)
+        paging = QHBoxLayout()
+        self.btn_queue_previous = self._button("Previous", lambda: self._turn_queue_page(-1))
+        self.btn_queue_next = self._button("Next", lambda: self._turn_queue_page(1))
+        self.btn_queue_previous.setEnabled(False)
+        self.btn_queue_next.setEnabled(False)
+        self.lbl_queue_page = _label("Reading saved queue…", "studioMuted")
+        self.btn_batch_retry = self._button("Retry Selected", self._retry_selected_jobs)
+        self.btn_batch_retry.setToolTip("Only retries eligible failures with their original file present. Never resends uncertain deliveries.")
+        paging.addWidget(self.btn_queue_previous)
+        paging.addWidget(self.btn_queue_next)
+        paging.addWidget(self.lbl_queue_page, 1)
+        paging.addWidget(self.btn_batch_retry)
+        layout.addLayout(paging)
+
+        inspector = QFrame()
+        inspector.setObjectName("studioCard")
+        panel = QVBoxLayout(inspector)
+        panel.setContentsMargins(16, 14, 16, 14)
+        panel.setSpacing(10)
+        heading = QHBoxLayout()
+        heading.addWidget(_symbol("info"))
+        heading.addWidget(_label("Job Details", "studioTitle"))
+        heading.addStretch()
+        panel.addLayout(heading)
+        self.lbl_job_name = ElidedLabel("No job selected")
+        self.lbl_job_name.setFont(mono(14))
+        panel.addWidget(self.lbl_job_name)
+        self.lbl_job_target = ElidedLabel()
+        self.lbl_job_target.setObjectName("studioMuted")
+        panel.addWidget(self.lbl_job_target)
+
+        inset = QFrame()
+        inset.setObjectName("studioInset")
+        details = QHBoxLayout(inset)
+        details.setContentsMargins(12, 8, 12, 8)
+        source = QVBoxLayout()
+        source.setSpacing(3)
+        source.addWidget(_label("SOURCE PATH / ACTIVITY", "studioLabel"))
 
         self.job_details = QPlainTextEdit()
+        self.job_details.setObjectName("studioJobActivity")
+        self.job_details.setFont(mono(11))
         self.job_details.setReadOnly(True)
-        self.job_details.setFixedHeight(77)
-        layout.addWidget(self.job_details)
+        self.job_details.setFixedHeight(48)
+        source.addWidget(self.job_details)
+        details.addLayout(source, 1)
+        state = QVBoxLayout()
+        state.setSpacing(3)
+        state.addWidget(_label("CURRENT STATE", "studioLabel"))
+        self.lbl_job_state = _label("—")
+        self.lbl_job_state.setFont(mono(11))
+        state.addWidget(self.lbl_job_state)
+        state.addStretch()
+        details.addLayout(state)
+        panel.addWidget(inset)
 
         actions = QHBoxLayout()
-        self.btn_job_pause = QPushButton("Pause Job")
-        self.btn_job_pause.clicked.connect(self._toggle_job_pause)
-        actions.addWidget(self.btn_job_pause)
-        self.btn_job_cancel = QPushButton("Cancel Job")
-        self.btn_job_cancel.clicked.connect(lambda: self._submit_job_control("cancel"))
-        actions.addWidget(self.btn_job_cancel)
-        self.btn_job_retry = QPushButton("Retry Job")
-        self.btn_job_retry.clicked.connect(lambda: self._submit_job_control("retry"))
-        actions.addWidget(self.btn_job_retry)
-        self.btn_job_reconcile = QPushButton("Diagnose Delivery…")
-        self.btn_job_reconcile.setToolTip("Check Telegram for an unconfirmed delivery without resending.")
-        self.btn_job_reconcile.clicked.connect(self._diagnose_delivery)
-        actions.addWidget(self.btn_job_reconcile)
+        self.btn_job_pause = self._button("Pause Job", self._toggle_job_pause, QStyle.SP_MediaPause)
+        self.btn_job_cancel = self._button("Cancel Job", lambda: self._submit_job_control("cancel"), danger=True)
+        self.btn_job_retry = self._button("Retry Job", lambda: self._submit_job_control("retry"), QStyle.SP_BrowserReload)
+        for button in (self.btn_job_pause, self.btn_job_cancel, self.btn_job_retry):
+            actions.addWidget(button)
         actions.addStretch()
-        layout.addLayout(actions)
-        self.tabs.addTab(tab, "Queue")
+        self.btn_job_reconcile = self._button("Diagnose Delivery…", self._diagnose_delivery)
+        self.btn_job_reconcile.setIcon(icon("info"))
+        self.btn_job_reconcile.setToolTip("Check Telegram for an unconfirmed delivery without resending.")
+        actions.addWidget(self.btn_job_reconcile)
+        panel.addLayout(actions)
+        layout.addWidget(inspector)
+        self.tabs.addTab(tab, icon("queue", PRIMARY), "Queue")
 
     def _init_folders_tab(self) -> None:
-        self.table_folders = self._table(["Folder", "Status", "Jobs by State"])
-        self.table_folders.setColumnWidth(0, 285)
-        self.table_folders.setColumnWidth(1, 140)
-        self.tabs.addTab(self.table_folders, "Folders")
+        tab = QScrollArea()
+        tab.setWidgetResizable(True)
+        content = QWidget()
+        self._folder_grid = QGridLayout(content)
+        self._folder_grid.setContentsMargins(0, 12, 0, 0)
+        self._folder_grid.setSpacing(12)
+        self._folder_grid.setAlignment(Qt.AlignTop)
+        tab.setWidget(content)
+        self.tabs.addTab(tab, icon("folder", MUTED), "Folders")
+
+    def _arrange_folders(self) -> None:
+        columns = 1 if self.width() < 900 else 2
+        if columns != self._folder_columns:
+            self._folder_columns = columns
+            for index, (card, _, _) in enumerate(self._folder_cards.values()):
+                self._folder_grid.addWidget(card, *divmod(index, columns))
 
     def _connect_signals(self) -> None:
         sig = self.worker.signals
@@ -366,6 +561,9 @@ class MainWindow(QMainWindow):
         self.worker.view_reset.connect(self._reset_queue_view)
         self.worker.job_control_finished.connect(self._on_job_control_finished)
         self.worker.history_updated.connect(self._show_history)
+        self.worker.queue_page_ready.connect(self._show_queue_page)
+        self.worker.batch_retry_finished.connect(self._batch_retry_finished)
+        self.worker.health_ready.connect(self._show_health)
         self.worker.logs_ready.connect(self._on_logs_ready, Qt.QueuedConnection)
         self.worker.shutdown_finished.connect(self._on_shutdown_finished)
 
@@ -428,6 +626,12 @@ class MainWindow(QMainWindow):
             if command == "start":
                 self.status_bar.showMessage("Monitoring could not start. See Live Logs.", 7000)
         self._refresh_controls()
+        self._schedule_queue_refresh()
+        if command == "reload":
+            self._history_token += 1
+            self._refresh_history_table()
+            if self.tabs.currentWidget() is self.health_panel:
+                self._refresh_health()
 
     @Slot(str, dict)
     def _on_status_changed(self, status: str, data: dict) -> None:
@@ -443,7 +647,9 @@ class MainWindow(QMainWindow):
             self._refresh_controls()
 
     def _set_connection(self, status: str, detail: str = "") -> None:
-        self.lbl_connection.setText(f"Telegram: {_status_text(status).lower()}")
+        self._connection = status
+        self.lbl_connection.setText(f"● Telegram: {_status_text(status).lower()}")
+        self.lbl_connection.setStyleSheet(f"color: {_tone(status)};")
         self.lbl_connection.setToolTip(detail)
 
     def _refresh_controls(self) -> None:
@@ -454,13 +660,14 @@ class MainWindow(QMainWindow):
             "resume": "Resuming",
             "stop": "Stopping",
             "reload": "Applying settings",
-        }.get(self._engine_command, _status_text(self._engine_status))
+        }.get(self._engine_command, "Monitoring" if self._engine_status == "running" else _status_text(self._engine_status))
         if self._closing:
             text = "Shutting down"
-        color = {"running": "#4CAF50", "paused": "#FF9800"}.get(self._engine_status, "#888888")
+        color = AMBER if self._closing or self._engine_command else _tone(self._engine_status)
         self.lbl_status_badge.setText(f"● {text.upper()}")
         self.lbl_status_badge.setStyleSheet(
-            f"font-weight: bold; font-size: 14px; color: {color}; padding: 4px 8px;"
+            f"color: {color}; background: #202426; border: 1px solid {color};"
+            "border-radius: 4px; padding: 4px 8px; font-size: 11px; font-weight: 600;"
         )
         self.btn_start.setEnabled(available and not self._running)
         self.btn_pause.setEnabled(available and self._running)
@@ -477,12 +684,16 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _reset_queue_view(self) -> None:
+        self._queue_offset = 0
+        self._queue_token += 1
+        self._schedule_queue_refresh()
         self._jobs.clear()
         self._job_rows.clear()
         self._job_by_path.clear()
         self._job_activity.clear()
         self._pending_job_controls.clear()
         self.table_jobs.setRowCount(0)
+        self._on_queue_status({})
         self.lbl_queue_counts.setText("Waiting for the queue snapshot.")
         self._reset_folders()
         self._set_connection("not connected")
@@ -493,12 +704,17 @@ class MainWindow(QMainWindow):
         self.lbl_comp_file.setText("No compression active")
         self.lbl_comp_stats.setText("Idle")
         self.bar_compression.setValue(0)
+        for label in (self.lbl_upload_metric, self.lbl_upload_context, self.lbl_comp_metric, self.lbl_comp_context):
+            label.clear()
         self.lbl_readiness.setText("File readiness: idle")
         self._refresh_job_selection()
 
     def _reset_folders(self) -> None:
-        self._folder_rows.clear()
-        self.table_folders.setRowCount(0)
+        for card, _, _ in self._folder_cards.values():
+            self._folder_grid.removeWidget(card)
+            card.deleteLater()
+        self._folder_cards.clear()
+        self.tabs.setTabText(1, "Folders")
         for folder in get_watch_folders(self._runtime_cfg):
             self._on_folder_status({"folder": folder, "status": "watch_root"})
 
@@ -508,24 +724,42 @@ class MainWindow(QMainWindow):
         if not path:
             return
         key = os.path.normcase(path)
-        item = self._folder_rows.get(key)
-        if item is None:
-            row = self.table_folders.rowCount()
-            self.table_folders.insertRow(row)
-            item = QTableWidgetItem(path)
-            item.setToolTip(path)
-            self.table_folders.setItem(row, 0, item)
-            self._folder_rows[key] = item
-        row = item.row()
-        self.table_folders.setItem(row, 1, QTableWidgetItem(_status_text(payload.get("status", ""))))
-        counts = _counts_text(payload.get("counts") or {}) or "—"
-        summary = QTableWidgetItem(counts)
-        summary.setToolTip(counts)
-        self.table_folders.setItem(row, 2, summary)
+        if key not in self._folder_cards:
+            card = QFrame()
+            card.setObjectName("studioCard")
+            layout = QVBoxLayout(card)
+            layout.setContentsMargins(16, 14, 16, 14)
+            heading = QHBoxLayout()
+            heading.addWidget(_symbol("folder"))
+            name = ElidedLabel(os.path.basename(os.path.normpath(path)) or path)
+            name.setObjectName("studioTitle")
+            heading.addWidget(name, 1)
+            status_label = _label("")
+            status_label.setFont(mono(11))
+            heading.addWidget(status_label)
+            layout.addLayout(heading)
+            location = ElidedLabel(path)
+            location.setFont(mono(11))
+            layout.addWidget(location)
+            counts_label = ElidedLabel()
+            counts_label.setObjectName("studioMuted")
+            layout.addWidget(counts_label)
+            self._folder_grid.addWidget(card, *divmod(len(self._folder_cards), self._folder_columns))
+            self._folder_cards[key] = card, status_label, counts_label
+            self.tabs.setTabText(1, f"Folders · {len(self._folder_cards)}")
+        _, status_label, counts_label = self._folder_cards[key]
+        state = payload.get("status") or ""
+        status_label.setText(_status_text(state))
+        status_label.setStyleSheet(f"color: {_tone(state)};")
+        counts_label.setText(_counts_text(payload.get("counts") or {}) or "No queued jobs reported")
 
     @Slot(dict)
     def _on_queue_status(self, payload: dict) -> None:
-        self.lbl_queue_counts.setText(_counts_text(payload.get("counts", payload)) or "Queue is empty.")
+        counts = payload.get("counts", payload)
+        pending = sum(count for state, count in counts.items() if state not in {"sent", "cancelled"})
+        self.lbl_queue_counts.setText(_counts_text(counts) or "Queue is empty.")
+        self.lbl_queue_total.setText(f"{pending} {'job' if pending == 1 else 'jobs'} in queue")
+        self.tabs.setTabText(0, f"Queue · {pending}" if pending else "Queue")
 
     @Slot(dict)
     def _on_job_changed(self, job: dict) -> None:
@@ -545,13 +779,15 @@ class MainWindow(QMainWindow):
                 self.lbl_readiness.setText("File readiness: idle")
             if self._compression_path == path and self.bar_compression.value() < 100:
                 self.lbl_comp_stats.setText(_status_text(state))
-        # Completed deliveries already have their own history tab.
-        if state == "sent":
-            item = self._job_rows.pop(job_id, None)
-            self._jobs.pop(job_id, None)
-            if item is not None:
-                self.table_jobs.removeRow(item.row())
-            return
+        if job_id in self._job_rows and (self.queue_state.currentData() == state or
+                                         (not self.queue_state.currentData() and state not in {"sent", "cancelled"})):
+            self._render_queue_job(job)
+        self._schedule_queue_refresh()
+
+    def _render_queue_job(self, job: dict) -> None:
+        job_id = job["id"]
+        state = job["state"]
+        path = job["path"]
 
         self._jobs[job_id] = job
         item = self._job_rows.get(job_id)
@@ -559,6 +795,8 @@ class MainWindow(QMainWindow):
             row = self.table_jobs.rowCount()
             self.table_jobs.insertRow(row)
             item = QTableWidgetItem(job.get("filename") or os.path.basename(path))
+            item.setFont(mono(12))
+            item.setIcon(self._job_video_icon)
             item.setData(Qt.UserRole, job_id)
             item.setToolTip(path)
             self.table_jobs.setItem(row, 0, item)
@@ -570,22 +808,121 @@ class MainWindow(QMainWindow):
         ):
             cell = self.table_jobs.item(row, column)
             if cell is None:
-                self.table_jobs.setItem(row, column, QTableWidgetItem(value))
+                cell = QTableWidgetItem(value)
+                cell.setFont(mono(11))
+                if column >= 2:
+                    cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.table_jobs.setItem(row, column, cell)
             elif cell.text() != value:
                 cell.setText(value)
+            if column == 1:
+                cell.setForeground(QColor(_tone(state)))
         if self.table_jobs.currentRow() == row:
             self._refresh_job_selection()
+
+    def _queue_filter_changed(self, *_ignored) -> None:
+        self._queue_offset = 0
+        self._queue_token += 1
+        self._schedule_queue_refresh()
+
+    def _turn_queue_page(self, direction: int) -> None:
+        self._queue_offset = max(0, self._queue_offset + direction * QUEUE_PAGE_SIZE)
+        self._queue_token += 1
+        self.btn_queue_previous.setEnabled(False)
+        self.btn_queue_next.setEnabled(False)
+        self._schedule_queue_refresh()
+
+    def _schedule_queue_refresh(self) -> None:
+        self._queue_dirty = True
+        if not self._closing and not self._queue_pending and not self._queue_timer.isActive():
+            self._queue_timer.start()
+
+    def _refresh_queue_table(self) -> None:
+        if self._closing or self._queue_pending:
+            return
+        self._queue_dirty = False
+        self._queue_pending = True
+        self.worker.refresh_queue(self._queue_token, self._queue_offset, self.queue_search.text().strip(),
+                                  self.queue_folder.text().strip(), self.queue_state.currentData())
+
+    @Slot(int, list, int, dict, str)
+    def _show_queue_page(self, token: int, records: list, total: int, counts: dict, error: str) -> None:
+        self._queue_pending = False
+        if self._closing:
+            return
+        if token == self._queue_token:
+            if error:
+                self.lbl_queue_page.setText(error)
+                self.btn_queue_previous.setEnabled(False)
+                self.btn_queue_next.setEnabled(False)
+            elif self._queue_offset and self._queue_offset >= total:
+                self._queue_offset = max(0, ((total - 1) // QUEUE_PAGE_SIZE) * QUEUE_PAGE_SIZE)
+                self._schedule_queue_refresh()
+            else:
+                selected = {item.data(Qt.UserRole) for item in self.table_jobs.selectedItems() if item.column() == 0}
+                previous = self.table_jobs.blockSignals(True)
+                try:
+                    if list(self._job_rows) != [job["id"] for job in records]:
+                        self._jobs.clear()
+                        self._job_rows.clear()
+                        self.table_jobs.setRowCount(0)
+                    for job in records:
+                        self._render_queue_job(job)
+                    selection = self.table_jobs.selectionModel()
+                    for job_id in selected:
+                        if (item := self._job_rows.get(job_id)) is not None and not item.isSelected():
+                            selection.select(self.table_jobs.model().index(item.row(), 0),
+                                             selection.SelectionFlag.Select | selection.SelectionFlag.Rows)
+                finally:
+                    self.table_jobs.blockSignals(previous)
+                self._on_queue_status({"counts": counts})
+                lo = self._queue_offset + 1 if records else 0
+                hi = self._queue_offset + len(records)
+                self.lbl_queue_page.setText(f"{lo}–{hi} of {total}")
+                self.btn_queue_previous.setEnabled(self._queue_offset > 0)
+                self.btn_queue_next.setEnabled(hi < total)
+                self._refresh_job_selection()
+        if self._queue_dirty:
+            self._schedule_queue_refresh()
+
+    def _batch_candidates(self) -> tuple[str, ...]:
+        return tuple(item.data(Qt.UserRole) for item in self.table_jobs.selectedItems()
+                     if item.column() == 0 and self._jobs[item.data(Qt.UserRole)]["state"] in BULK_RETRY_STATES)
+
+    def _retry_selected_jobs(self) -> None:
+        ids = self._batch_candidates()
+        if not self.btn_batch_retry.isEnabled() or not ids:
+            return
+        if QMessageBox.question(self, "Retry selected jobs",
+                                f"Requeue up to {len(ids)} selected failures? Missing, changed, or unconfirmed files will be skipped."
+                                ) != QMessageBox.Yes:
+            return
+        self._batch_pending = True
+        self._refresh_job_selection()
+        self.worker.retry_selected(ids)
+
+    @Slot(int, int, str)
+    def _batch_retry_finished(self, applied: int, requested: int, error: str) -> None:
+        self._batch_pending = False
+        self._refresh_job_selection()
+        self._schedule_queue_refresh()
+        self.status_bar.showMessage(error or f"Requeued {applied} of {requested} selected failures.", 8000)
 
     def _selected_job(self) -> Optional[dict]:
         selected = self.table_jobs.selectionModel().selectedRows()
         if not selected:
             return None
-        item = self.table_jobs.item(selected[0].row(), 0)
+        row = self.table_jobs.currentRow()
+        item = self.table_jobs.item(row, 0)
+        if item is None or not item.isSelected():
+            item = self.table_jobs.item(selected[0].row(), 0)
         return self._jobs.get(item.data(Qt.UserRole)) if item is not None else None
 
     @Slot()
     def _refresh_job_selection(self) -> None:
         job = self._selected_job()
+        self.btn_batch_retry.setEnabled(not self._batch_pending and not self._closing and not self._engine_command
+                                       and bool(self._batch_candidates()))
         state = job.get("state", "") if job else ""
         available = bool(
             job and self._running and not self._closing and not self._engine_command
@@ -597,6 +934,11 @@ class MainWindow(QMainWindow):
         self.btn_job_retry.setEnabled(available and state in _RETRYABLE)
         self.btn_job_reconcile.setEnabled(available and state == "ambiguous")
         if job:
+            self.lbl_job_name.setText(job.get("filename") or os.path.basename(job["path"]))
+            target = self.cfg.get("chat_id")
+            self.lbl_job_target.setText(f"Target: {target}" if target else "No Telegram destination configured")
+            self.lbl_job_state.setText(_status_text(state))
+            self.lbl_job_state.setStyleSheet(f"color: {_tone(state)};")
             details = [job["path"]]
             if error := job.get("error"):
                 details.append(redact_log_text(error))
@@ -606,6 +948,10 @@ class MainWindow(QMainWindow):
                 details.append("Telegram may have accepted this upload. Check delivery without resending.")
             text = "\n".join(details)
         else:
+            self.lbl_job_name.setText("No job selected")
+            self.lbl_job_target.setText("")
+            self.lbl_job_state.setText("—")
+            self.lbl_job_state.setStyleSheet("")
             text = "Select a job to see details."
         if text != self.job_details.toPlainText():
             self.job_details.setPlainText(text)
@@ -687,7 +1033,9 @@ class MainWindow(QMainWindow):
     @Slot(str, str, str, object)
     def _on_upload_started(self, path: str, filename: str, ftype: str, size: int) -> None:
         self._upload_path = path
-        self.lbl_upload_file.setText(f"{filename} ({_size_text(size)})")
+        self.lbl_upload_file.setText(filename)
+        self.lbl_upload_context.setText("Preparing transfer")
+        self.lbl_upload_metric.setText(f"{_size_text(0)} / {_size_text(size)}")
         self.bar_upload.setValue(0)
         text = f"Starting {ftype} upload"
         self.lbl_upload_stats.setText(text)
@@ -698,18 +1046,23 @@ class MainWindow(QMainWindow):
         self, path: str, filename: str, sent: int, total: int, speed: float, pct: int, bar: str
     ) -> None:
         eta = timedelta(seconds=round((total - sent) / (speed * 1024 ** 2))) if speed > 0 and total > sent else None
-        text = f"{_size_text(sent)} / {_size_text(total)} · {speed:.1f} MB/s"
+        transfer = f"{_size_text(sent)} / {_size_text(total)}"
+        text = f"{speed:.1f} MB/s"
         if eta is not None:
             text += f" · ETA {eta}"
         if path == self._upload_path:
             self.bar_upload.setValue(pct)
+            self.lbl_upload_metric.setText(transfer)
+            self.lbl_upload_context.setText("Transferring")
             self.lbl_upload_stats.setText(text)
-        self._set_job_activity(path, f"Transfer: {pct}% · {text}")
+        self._set_job_activity(path, f"Transfer: {pct}% · {transfer} · {text}")
 
     @Slot(str, str, object)
     def _on_upload_finished(self, path: str, filename: str, size: int) -> None:
         if path == self._upload_path:
             self.bar_upload.setValue(100)
+            self.lbl_upload_metric.setText(_size_text(size))
+            self.lbl_upload_context.setText("Confirmed by Telegram")
             self.lbl_upload_stats.setText("Completed")
         if not self._history_timer.isActive():
             self._history_timer.start()
@@ -719,6 +1072,7 @@ class MainWindow(QMainWindow):
     @Slot(str, str)
     def _on_upload_failed(self, path: str, filename: str) -> None:
         if path == self._upload_path:
+            self.lbl_upload_context.setText("Needs attention")
             self.lbl_upload_stats.setText("Upload not confirmed; see Queue")
         if self.tray is not None and self.tray.isVisible():
             self.tray.notify("Upload Not Confirmed", filename, QSystemTrayIcon.Warning)
@@ -727,7 +1081,9 @@ class MainWindow(QMainWindow):
     def _on_compression_started(self, path: str, filename: str, size_mb: float, target_mb: float) -> None:
         self._compression_path = path
         self._compression_encoder_text = str(self.cfg.get("encoder", "auto"))
-        self.lbl_comp_file.setText(f"{filename} ({size_mb:.0f} MB → target {target_mb:.0f} MB)")
+        self.lbl_comp_file.setText(filename)
+        self.lbl_comp_metric.setText(f"{size_mb:.0f} → {target_mb:.0f} MiB")
+        self.lbl_comp_context.setText("Encoding")
         self.bar_compression.setValue(0)
         self._set_compression_stats("Compressing")
 
@@ -755,6 +1111,7 @@ class MainWindow(QMainWindow):
     def _on_compression_finished(self, path: str, filename: str, comp_path: str, final_mb: float) -> None:
         if path == self._compression_path:
             self.bar_compression.setValue(100)
+            self.lbl_comp_context.setText("Encoding finished")
             self._set_compression_stats(f"Finished: {final_mb:.1f} MB")
 
     @Slot(int)
@@ -801,7 +1158,30 @@ class MainWindow(QMainWindow):
         self.log_viewer.appendPlainText(self._log_line(text, level, ts))
         self.log_viewer.moveCursor(QTextCursor.End)
 
-    @Slot()
+    def _workspace_changed(self, _index: int) -> None:
+        if self.tabs.currentWidget() is self.health_panel:
+            self._refresh_health()
+            self._health_timer.start()
+        else:
+            self._health_timer.stop()
+
+    def _refresh_health(self) -> None:
+        if not self._closing and not self._health_pending:
+            self._health_pending = True
+            self.worker.refresh_health({"connection": self._connection, "state": self._engine_status})
+
+    @Slot(dict)
+    def _show_health(self, snapshot: dict) -> None:
+        self._health_pending = False
+        if not self._closing:
+            self.health_panel.set_snapshot(snapshot)
+
+    @Slot(int, str, str, str, str)
+    def _history_page_requested(self, offset: int, text: str, folder: str, start: str, end: str) -> None:
+        self._history_query = (offset, text, folder, start, end)
+        self._history_token += 1
+        self._refresh_history_table()
+
     def _refresh_history_table(self) -> None:
         if self._closing:
             return
@@ -810,19 +1190,19 @@ class MainWindow(QMainWindow):
             return
         self._history_pending = True
         self._refresh_controls()
-        self.worker.refresh_history()
+        self.worker.refresh_history(self._history_token, *self._history_query)
 
-    @Slot(list, int)
-    def _show_history(self, records: list[dict], count: int) -> None:
+    @Slot(int, list, int, int, int, str)
+    def _show_history(self, token: int, records: list, total: int, count: int, offset: int, error: str) -> None:
         self._history_pending = False
-        if count >= 0:
-            self.table_history.setRowCount(len(records))
-            for row, rec in enumerate(records):
-                for column, key in enumerate(("sent_at", "filename", "file_path")):
-                    item = QTableWidgetItem(str(rec.get(key) or ""))
-                    item.setToolTip(item.text())
-                    self.table_history.setItem(row, column, item)
-            self.lbl_sb_sent_count.setText(f"{count} file(s) sent")
+        if token == self._history_token and not self._closing:
+            if not error and offset and offset >= total:
+                self._history_query = (0, *self._history_query[1:])
+                self._history_dirty = True
+            else:
+                self.history_panel.show_page(records, total, count, offset, error)
+            if count >= 0:
+                self.lbl_sb_sent_count.setText(f"{count} file(s) sent")
         if self._history_dirty and not self._closing:
             self._history_dirty = False
             self._history_timer.start()
@@ -838,7 +1218,7 @@ class MainWindow(QMainWindow):
         if reply == QMessageBox.Yes and self.btn_clear_hist.isEnabled():
             self._history_pending = True
             self._refresh_controls()
-            self.worker.clear_history()
+            self.worker.clear_history(self._history_token, *self._history_query)
 
     def set_tray_icon(self, tray: AppTrayIcon) -> None:
         self.tray = tray
@@ -881,6 +1261,8 @@ class MainWindow(QMainWindow):
         if not self._closing:
             self._closing = True
             self._history_timer.stop()
+            self._queue_timer.stop()
+            self._health_timer.stop()
             if self.tray is not None:
                 self.tray.hide()
             self._refresh_controls()

@@ -223,3 +223,42 @@ class TestMediaProcesses(unittest.TestCase):
             VideoCompressor.cleanup_output(path, work_root=work_root)
         self.assertAlmostEqual(duration, VideoCompressor.get_video_metadata(str(source))["duration"], delta=0.5)
         self.assertEqual(list(work_root.iterdir()), [])
+
+    @unittest.skipUnless(shutil.which(VideoCompressor.FFMPEG) and shutil.which(VideoCompressor.FFPROBE), "FFmpeg required")
+    def test_static_webp_validates_and_truncation_is_reported(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        static = root / "static.webp"
+        self._write_webp(static, "libwebp", 1)
+        self.assertTrue(VideoCompressor.validate_image(str(static)))
+        truncated = root / "truncated.webp"
+        truncated.write_bytes(static.read_bytes()[:-2])
+        with self.assertRaisesRegex(CompressionError, "Truncated WebP"):
+            VideoCompressor.validate_image(str(truncated))
+        unrelated = root / "misnamed.webp"
+        unrelated.write_bytes(b"not a WebP")
+        with self.assertRaisesRegex(CompressionError, "no RIFF/WebP header"):
+            VideoCompressor.validate_image(str(unrelated))
+        with self.assertRaises(CompressionError) as error:
+            VideoCompressor.validate_image(str(root / "missing.webp"))
+        self.assertTrue(error.exception.recoverable)
+
+    @unittest.skipUnless(shutil.which(VideoCompressor.FFMPEG) and shutil.which(VideoCompressor.FFPROBE), "FFmpeg required")
+    def test_animated_webp_validates_or_identifies_the_missing_demuxer(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        animated = root / "animated.webp"
+        self._write_webp(animated, "libwebp_anim", 4)
+        formats = subprocess.check_output([VideoCompressor.FFPROBE, "-v", "error", "-demuxers"], timeout=10)
+        if b"webp_anim" in formats:
+            self.assertTrue(VideoCompressor.validate_image(str(animated)))
+        else:
+            with self.assertRaisesRegex(CompressionError, "webp_anim demuxer"):
+                VideoCompressor.validate_image(str(animated))
+
+    def _write_webp(self, target: Path, encoder: str, frames: int) -> None:
+        available = subprocess.check_output([VideoCompressor.FFMPEG, "-v", "error", "-encoders"], timeout=10)
+        if encoder.encode() not in available.split():
+            self.skipTest(f"FFmpeg encoder {encoder} unavailable")
+        subprocess.run([
+            VideoCompressor.FFMPEG, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=4",
+            "-frames:v", str(frames), "-c:v", encoder, str(target),
+        ], check=True, timeout=10)

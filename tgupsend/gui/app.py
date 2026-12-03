@@ -8,37 +8,16 @@ from __future__ import annotations
 import sys
 from typing import Optional
 
-from PySide6.QtGui import QPalette, QColor
-from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
 from tgupsend.core.config import ConfigError, redact_log_text
 from tgupsend.gui.tray import create_default_app_icon, AppTrayIcon
 from tgupsend.gui.main_window import MainWindow
+from tgupsend.gui.studio import apply_theme
 
 
 def apply_dark_theme(app: QApplication) -> None:
-    """Applies a clean, modern cross-platform dark palette to the Qt application."""
-    app.setStyle("Fusion")
-
-    palette = QPalette()
-    palette.setColor(QPalette.Window, QColor(36, 36, 36))
-    palette.setColor(QPalette.WindowText, QColor(220, 220, 220))
-    palette.setColor(QPalette.Base, QColor(25, 25, 25))
-    palette.setColor(QPalette.AlternateBase, QColor(36, 36, 36))
-    palette.setColor(QPalette.ToolTipBase, QColor(255, 255, 255))
-    palette.setColor(QPalette.ToolTipText, QColor(255, 255, 255))
-    palette.setColor(QPalette.Text, QColor(220, 220, 220))
-    palette.setColor(QPalette.Button, QColor(48, 48, 48))
-    palette.setColor(QPalette.ButtonText, QColor(220, 220, 220))
-    palette.setColor(QPalette.BrightText, Qt.red)
-    palette.setColor(QPalette.Link, QColor(42, 130, 218))
-    palette.setColor(QPalette.Highlight, QColor(36, 129, 204))
-    palette.setColor(QPalette.HighlightedText, Qt.white)
-    palette.setColor(QPalette.Disabled, QPalette.Text, QColor(128, 128, 128))
-    palette.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(128, 128, 128))
-
-    app.setPalette(palette)
+    apply_theme(app)
 
 
 def run_gui(config_path: Optional[str] = None, start_minimized: Optional[bool] = None) -> int:

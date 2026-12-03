@@ -19,7 +19,7 @@ from watchdog.observers import Observer
 from tgupsend.core.client import DeliveryError, TelegramMTProtoBot
 from tgupsend.core.compressor import CompressionError, VideoCompressor
 from tgupsend.core.config import get_ignored_folders, get_watch_folders, register_log_secrets
-from tgupsend.core.db import InstallationLock, Job, SentFilesDB
+from tgupsend.core.db import InstallationLock, Job, SentFilesDB, destination_key
 from tgupsend.core.events import EventEmitter, EventType
 
 logger = logging.getLogger("TelegramUploader")
@@ -184,9 +184,7 @@ class UploaderEngine:
         self.session = os.path.abspath(cfg.get("telegram_session_name", "telegram_uploader"))
         profile_key = hashlib.sha256(os.path.normcase(os.path.basename(self.db_path)).encode()).hexdigest()[:16]
         self._parts_root = Path(self.db_path).parent / ".tgupsend-parts" / profile_key
-        token_id = str(cfg.get("bot_token", "")).partition(":")[0]
-        destination = str(cfg.get("chat_id", "")).strip()
-        self.destination = hashlib.sha256(f"{token_id}/{destination.casefold()}".encode()).hexdigest()
+        self.destination = destination_key(cfg)
         self.max_bytes = min(int(float(cfg.get("max_file_size_mb", 2000)) * MIB), TelegramMTProtoBot.MAX_VIDEO_BYTES)
         self.target_mb = float(cfg.get("target_size_mb", 1900))
         self.quiet = max(0.1, float(cfg.get("file_stable_seconds", 10)))
@@ -431,7 +429,8 @@ class UploaderEngine:
                         sent_bytes=sent, total_bytes=total, speed_mb=speed, pct=pct, bar=bar,
                         eta=(total - sent) / (speed * MIB) if speed > 0 else None))
         if kind != "video":
-            send = self.bot.send_photo if size <= self.bot.MAX_PHOTO_BYTES else self.bot.send_document
+            as_photo = size <= self.bot.MAX_PHOTO_BYTES and Path(path).suffix.casefold() != ".webp"
+            send = self.bot.send_photo if as_photo else self.bot.send_document
             return send(path, **args)
         meta = VideoCompressor.get_video_metadata(path)
         with tempfile.TemporaryDirectory(prefix="tgupsend-thumb-") as thumb_dir:
@@ -788,6 +787,16 @@ class UploaderEngine:
 
     def retry_job(self, job_id: str) -> bool:
         return self._control(self.db.retry_job, job_id) if self.db else False
+
+    def retry_failed_batch(self, job_ids: tuple[str, ...]) -> tuple[str, ...]:
+        if self.db is None:
+            return ()
+        applied = self.db.retry_failed_batch(self.destination, job_ids)
+        for job_id in applied:
+            self._publish(job_id)
+        if applied:
+            self._wake.set()
+        return applied
 
     def set_job_paused(self, job_id: str, paused: bool) -> bool:
         return self._control(self.db.set_job_paused, job_id, paused) if self.db else False

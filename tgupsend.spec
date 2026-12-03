@@ -45,6 +45,7 @@ a = Analysis(
     datas=[
         (str(root / "config.example.json"), "."),
         (str(assets / "icon.png"), "assets"),
+        (str(assets / "fonts"), "assets/fonts"),
     ],
     # Telethon loads the optional native acceleration module at runtime.
     hiddenimports=["cryptg"],
