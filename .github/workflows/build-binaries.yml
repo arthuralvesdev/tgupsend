@@ -15,6 +15,10 @@ on:
   pull_request:
     branches:
       - main
+
+permissions:
+  contents: read
+
 jobs:
   build-windows:
     if: ${{ github.event_name != 'workflow_dispatch' || !inputs.linux_only }}
@@ -44,9 +48,11 @@ jobs:
           $expected = python -c "from tgupsend import __version__; print(__version__)"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($exe.VersionInfo.ProductVersion -ne $expected) {
+            # The PE resource is also required for the installer filename.
             throw "Unexpected tgupsend.exe product version: $($exe.VersionInfo.ProductVersion)"
           }
           $result = Start-Process -FilePath $exe.FullName -ArgumentList "--version" -Wait -PassThru
+          if ($null -eq $result.ExitCode) { throw "tgupsend.exe did not report an exit code" }
           if ($result.ExitCode -ne 0) { exit $result.ExitCode }
           "setup=dist/tgupsend-setup-v$expected.exe" >> $env:GITHUB_OUTPUT
 
@@ -60,15 +66,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Create Release Asset
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/tgupsend.exe
-            ${{ steps.windows-output.outputs.setup }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   build-linux:
     name: Build tgupsend (Linux x64)
     runs-on: ubuntu-22.04
@@ -145,13 +142,44 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Create Release Asset
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+  publish-release:
+    name: Publish Windows and Linux release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
         with:
-          files: |
-            dist/tgupsend
-            dist/tgupsend-x86_64.AppImage
-            dist/tgupsend-x86_64.AppImage.sha256
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: tgupsend-windows-x64
+          path: release/windows
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: tgupsend-linux-x64
+          path: release/linux
+
+      - name: Verify and publish both platforms together
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 -c 'from tgupsend import __version__; print(__version__)')
+          test "$GITHUB_REF_NAME" = "v$version"
+          assets=(
+            release/windows/tgupsend.exe
+            "release/windows/tgupsend-setup-v$version.exe"
+            release/linux/tgupsend
+            release/linux/tgupsend-x86_64.AppImage
+            release/linux/tgupsend-x86_64.AppImage.sha256
+          )
+          for asset in "${assets[@]}"; do
+            test -s "$asset"
+          done
+          (cd release/linux && sha256sum --check tgupsend-x86_64.AppImage.sha256)
+          gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "tgupsend $version" --generate-notes

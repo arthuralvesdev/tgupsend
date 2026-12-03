@@ -18,7 +18,7 @@ function Invoke-BuildCommand([string]$Program, [string[]]$Arguments) {
     }
 }
 
-$python = (Get-Command python -CommandType Application).Source
+$python = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 if (-not $SkipVenvCreation) {
     $venv = Join-Path $PSScriptRoot ".build_venv"
     $venvPython = Join-Path $venv "Scripts\python.exe"
@@ -28,7 +28,7 @@ if (-not $SkipVenvCreation) {
     $python = $venvPython
 }
 
-$iscc = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue
+$iscc = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 $isccPath = $iscc.Source
 if (-not $isccPath) {
     foreach ($root in @("$env:LOCALAPPDATA\Programs", "${env:ProgramFiles(x86)}", "$env:ProgramFiles")) {
