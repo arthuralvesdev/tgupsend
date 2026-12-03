@@ -1,106 +1,100 @@
 <#
 .SYNOPSIS
-    tgupsend - Standalone Windows Executable Build Script
-.DESCRIPTION
-    Builds a single-file tgupsend.exe with PySide6 GUI and native icon embedding.
+    Builds Windows release artifacts under this repository's dist directory.
 #>
 
 [CmdletBinding()]
 param(
-    [switch]$SkipVenvCreation = $false
+    [switch]$SkipVenvCreation,
+    [switch]$RequireInstaller
 )
 
 $ErrorActionPreference = "Stop"
 
-Write-Host "===================================================" -ForegroundColor Cyan
-Write-Host "  tgupsend - Windows Executable Build Script" -ForegroundColor Cyan
-Write-Host "===================================================" -ForegroundColor Cyan
-Write-Host ""
-
-# Stop any running instance before building
-Get-Process -Name "tgupsend" -ErrorAction SilentlyContinue | Stop-Process -Force
-
-# 1. Check Python
-try {
-    $pythonVersion = python --version 2>&1
-    Write-Host "[OK] Found $pythonVersion" -ForegroundColor Green
-} catch {
-    Write-Error "Python is not installed or not in PATH. Please install Python 3.9+."
-    exit 1
+function Invoke-BuildCommand([string]$Program, [string[]]$Arguments) {
+    & $Program @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "$Program exited with code $LASTEXITCODE."
+    }
 }
 
-# 2. Check FFmpeg (warning only)
-try {
-    $ffmpegVersion = ffmpeg -version 2>&1 | Select-Object -First 1
-    Write-Host "[OK] Found $ffmpegVersion" -ForegroundColor Green
-} catch {
-    Write-Host "[!] Warning: ffmpeg not detected in PATH. It will be required at runtime for video compression." -ForegroundColor Yellow
-}
-
-# 3. Virtual environment setup
-$venvDir = ".build_venv"
+$python = (Get-Command python -CommandType Application).Source
 if (-not $SkipVenvCreation) {
-    if (-not (Test-Path $venvDir)) {
-        Write-Host "[1/5] Creating virtual environment ($venvDir)..." -ForegroundColor Yellow
-        python -m venv $venvDir
+    $venv = Join-Path $PSScriptRoot ".build_venv"
+    $venvPython = Join-Path $venv "Scripts\python.exe"
+    if (-not (Test-Path -LiteralPath $venvPython -PathType Leaf)) {
+        Invoke-BuildCommand $python @("-m", "venv", $venv)
     }
-    Write-Host "[2/5] Activating virtual environment..." -ForegroundColor Yellow
-    & "$venvDir\Scripts\Activate.ps1"
+    $python = $venvPython
 }
 
-# 4. Install dependencies
-Write-Host "[3/5] Installing dependencies and PyInstaller..." -ForegroundColor Yellow
-python -m pip install --upgrade pip --quiet
-python -m pip install -r requirements.txt pyinstaller --quiet
-
-# 5. Build with PyInstaller
-Write-Host "[4/5] Building standalone executable with PyInstaller..." -ForegroundColor Yellow
-python -m PyInstaller --clean -y tgupsend.spec
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "PyInstaller build failed."
-    exit 1
-}
-
-# 6. Result verification
-$exePath = "dist\tgupsend.exe"
-if (Test-Path $exePath) {
-    $item = Get-Item $exePath
-    $sizeMb = [math]::Round($item.Length / 1MB, 2)
-    Write-Host ""
-    Write-Host "===================================================" -ForegroundColor Green
-    Write-Host "  [SUCCESS] Binary successfully generated!" -ForegroundColor Green
-    Write-Host "  Location: $exePath" -ForegroundColor White
-    Write-Host "  Size    : $sizeMb MB" -ForegroundColor White
-    Write-Host "===================================================" -ForegroundColor Green
-} else {
-    Write-Error "Build finished but dist\tgupsend.exe was not found."
-    exit 1
-}
-
-# 7. Build Inno Setup Installer if compiler is present
-Write-Host ""
-Write-Host "[5/5] Checking for Inno Setup compiler..." -ForegroundColor Yellow
-$isccCandidates = @(
-    "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
-    "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-    "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
-)
-$isccPath = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-
-if ($isccPath) {
-    Write-Host "Compiling setup installer with Inno Setup ($isccPath)..." -ForegroundColor Yellow
-    & $isccPath "installer\tgupsend.iss"
-    $setupExe = Get-ChildItem "dist\tgupsend-setup-*.exe" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if ($setupExe) {
-        $setupSizeMb = [math]::Round($setupExe.Length / 1MB, 2)
-        Write-Host ""
-        Write-Host "===================================================" -ForegroundColor Green
-        Write-Host "  [SUCCESS] Windows Setup Installer generated!" -ForegroundColor Green
-        Write-Host "  Location: $($setupExe.FullName)" -ForegroundColor White
-        Write-Host "  Size    : $setupSizeMb MB" -ForegroundColor White
-        Write-Host "===================================================" -ForegroundColor Green
+$iscc = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue
+$isccPath = $iscc.Source
+if (-not $isccPath) {
+    foreach ($root in @("$env:LOCALAPPDATA\Programs", "${env:ProgramFiles(x86)}", "$env:ProgramFiles")) {
+        if ($root) {
+            $candidate = Join-Path $root "Inno Setup 6\ISCC.exe"
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                $isccPath = $candidate
+                break
+            }
+        }
     }
-} else {
-    Write-Host "[INFO] Inno Setup compiler (ISCC.exe) not found. Skipping installer generation." -ForegroundColor Yellow
-    Write-Host "To build the setup wizard installer, install Inno Setup 6: winget install JRSoftware.InnoSetup" -ForegroundColor Gray
+}
+if (-not $isccPath) {
+    if ($RequireInstaller) {
+        throw "Inno Setup 6 compiler (ISCC.exe) not found."
+    }
+    Write-Warning "Inno Setup 6 compiler (ISCC.exe) not found; building the standalone executable only."
+}
+
+$requirements = Join-Path $PSScriptRoot "requirements.txt"
+Invoke-BuildCommand $python @("-m", "pip", "install", "-r", $requirements, "pyinstaller==6.22.3", "setuptools>=84.1.0")
+
+$stage = Join-Path ([IO.Path]::GetTempPath()) ("tgupsend-build-" + [guid]::NewGuid())
+New-Item -Path $stage -ItemType Directory | Out-Null
+try {
+    $stageDist = Join-Path $stage "dist"
+    $stageWork = Join-Path $stage "work"
+    $spec = Join-Path $PSScriptRoot "tgupsend.spec"
+    Invoke-BuildCommand $python @("-m", "PyInstaller", "--clean", "--noconfirm", "--distpath", $stageDist, "--workpath", $stageWork, $spec)
+
+    $exe = Get-Item -LiteralPath (Join-Path $stageDist "tgupsend.exe")
+    $version = $exe.VersionInfo.ProductVersion
+    if ($exe.Length -le 0 -or $version -notmatch '^\d+\.\d+\.\d+$') {
+        throw "PyInstaller output is empty or lacks a release version resource."
+    }
+    $artifacts = @($exe)
+
+    if ($isccPath) {
+        $installerScript = Join-Path $PSScriptRoot "installer\tgupsend.iss"
+        Invoke-BuildCommand $isccPath @("/DBinaryDir=$stageDist", "/O$stageDist", $installerScript)
+        $setup = Get-Item -LiteralPath (Join-Path $stageDist "tgupsend-setup-v$version.exe")
+        if ($setup.Length -le 0) {
+            throw "Inno Setup output is empty."
+        }
+        $artifacts += $setup
+    }
+
+    $outputDir = Join-Path $PSScriptRoot "dist"
+    $dist = Get-Item -LiteralPath $outputDir -Force -ErrorAction SilentlyContinue
+    if ($dist -and (-not $dist.PSIsContainer -or ($dist.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+        throw "Build output must be a regular directory: $outputDir"
+    }
+    if (-not $dist) {
+        New-Item -Path $outputDir -ItemType Directory | Out-Null
+    }
+    foreach ($artifact in $artifacts) {
+        $target = Join-Path $outputDir $artifact.Name
+        $existing = Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+        if ($existing -and ($existing.PSIsContainer -or ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+            throw "Build artifact target is not a regular file: $target"
+        }
+        Copy-Item -LiteralPath $artifact.FullName -Destination $target
+    }
+    foreach ($artifact in $artifacts) {
+        Write-Host "Built $(Join-Path $outputDir $artifact.Name)"
+    }
+} finally {
+    Remove-Item -LiteralPath $stage -Recurse -Force
 }

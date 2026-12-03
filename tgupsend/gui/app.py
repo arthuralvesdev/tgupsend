@@ -8,10 +8,11 @@ from __future__ import annotations
 import sys
 from typing import Optional
 
-from PySide6.QtCore import Qt
 from PySide6.QtGui import QPalette, QColor
-from PySide6.QtWidgets import QApplication, QSystemTrayIcon
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
+from tgupsend.core.config import ConfigError, redact_log_text
 from tgupsend.gui.tray import create_default_app_icon, AppTrayIcon
 from tgupsend.gui.main_window import MainWindow
 
@@ -40,7 +41,7 @@ def apply_dark_theme(app: QApplication) -> None:
     app.setPalette(palette)
 
 
-def run_gui(config_path: str = "config.json", start_minimized: Optional[bool] = None) -> int:
+def run_gui(config_path: Optional[str] = None, start_minimized: Optional[bool] = None) -> int:
     """Initializes Qt runtime and starts main GUI loop."""
     app = QApplication.instance()
     if app is None:
@@ -53,7 +54,12 @@ def run_gui(config_path: str = "config.json", start_minimized: Optional[bool] = 
 
     apply_dark_theme(app)
 
-    window = MainWindow(config_path=config_path)
+    try:
+        window = MainWindow(config_path=config_path)
+    except (ConfigError, OSError) as exc:
+        message = QMessageBox(QMessageBox.Critical, "tgupsend could not start", redact_log_text(str(exc)))
+        message.exec()
+        return 1
     tray_available = QSystemTrayIcon.isSystemTrayAvailable()
     if tray_available:
         notifications_on = window.cfg.get("enable_notifications", True)
@@ -70,4 +76,8 @@ def run_gui(config_path: str = "config.json", start_minimized: Optional[bool] = 
         window.showMinimized()
     else:
         window.hide()
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        # Normal close waits for the worker via Qt. This covers external app.quit().
+        window.worker.shutdown(wait=True)

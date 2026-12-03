@@ -12,9 +12,10 @@
     "folder_idle_seconds": 0,
     "file_stable_seconds": 5,
     "delay_between_uploads": 2,
-    "request_timeout": 300,
-    "upload_workers": 4,
     "file_stable_checks": 3,
     "enable_notifications": true,
+    "split_oversize": false,
+    "reconciliation_interval_seconds": 120,
+    "log_file": "uploader.log",
     "ignored_folders": ["Screens", "temp"]
 }

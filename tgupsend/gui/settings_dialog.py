@@ -6,9 +6,10 @@ Provides credential management, path selection, and performance tuning.
 from __future__ import annotations
 
 import os
+from threading import Thread
 from typing import Dict, Any, Optional
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtWidgets import (
     QDialog,
     QVBoxLayout,
@@ -27,8 +28,9 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QDialogButtonBox,
 )
+from telethon.sessions import MemorySession
 
-from tgupsend.core.config import DEFAULT_CONFIG, validate_config, get_watch_folders
+from tgupsend.core.config import DEFAULT_CONFIG, get_configured_watch_folders, register_log_secrets, validate_config
 from tgupsend.core.client import TelegramMTProtoBot
 from tgupsend.core.autostart import set_autostart, is_autostart_enabled
 
@@ -37,12 +39,20 @@ class SettingsDialog(QDialog):
     """Configuration management dialog with connection test capability."""
 
     config_saved = Signal(dict)
+    _connection_test_finished = Signal(bool)
 
-    def __init__(self, current_config: Dict[str, Any], parent: Optional[QWidget] = None):
+    def __init__(
+        self,
+        current_config: Dict[str, Any],
+        parent: Optional[QWidget] = None,
+        *,
+        profile_dir: Optional[str] = None,
+    ):
         super().__init__(parent)
         self.setWindowTitle("tgupsend — Settings")
         self.resize(560, 480)
         self.setMinimumSize(480, 420)
+        self.profile_dir = profile_dir if profile_dir is not None else os.getcwd()
 
         self.cfg = dict(DEFAULT_CONFIG)
         if "watch_folder" in current_config and "watch_folders" not in current_config:
@@ -51,6 +61,7 @@ class SettingsDialog(QDialog):
 
         self._init_ui()
         self._load_values()
+        self._connection_test_finished.connect(self._on_connection_test_finished)
 
     def _init_ui(self) -> None:
         main_layout = QVBoxLayout(self)
@@ -129,7 +140,7 @@ class SettingsDialog(QDialog):
 
         folder_row = QHBoxLayout()
         self.input_watch_folder = QLineEdit()
-        self.input_watch_folder.setPlaceholderText("/path/folder1; /path/folder2 (semicolon-separated)")
+        self.input_watch_folder.setPlaceholderText("folder1; folder2 (relative to the config file)")
         self.btn_browse_folder = QPushButton("Add Folder...")
         self.btn_browse_folder.clicked.connect(self._on_browse_folder)
         folder_row.addWidget(self.input_watch_folder)
@@ -159,6 +170,10 @@ class SettingsDialog(QDialog):
         self.spin_target_mb.setRange(400, 3900)
         self.spin_target_mb.setSuffix(" MB")
         layout.addRow("Compression Target Size:", self.spin_target_mb)
+
+        self.chk_split_oversize = QCheckBox("Split into playable parts if compression cannot fit")
+        self.chk_split_oversize.setToolTip("Off by default; allows multiple messages for one oversized video.")
+        layout.addRow("Oversized Videos:", self.chk_split_oversize)
 
         self.spin_workers = QSpinBox()
         self.spin_workers.setRange(1, 16)
@@ -192,6 +207,7 @@ class SettingsDialog(QDialog):
 
         self.chk_start_minimized = QCheckBox("Start minimized to system tray")
         layout.addRow("Tray Behavior:", self.chk_start_minimized)
+
     def _load_values(self) -> None:
         self.input_bot_token.setText(str(self.cfg.get("bot_token", "")))
         self.input_chat_id.setText(str(self.cfg.get("chat_id", "")))
@@ -199,7 +215,7 @@ class SettingsDialog(QDialog):
         self.input_api_hash.setText(str(self.cfg.get("telegram_api_hash", "")))
         self.input_session_name.setText(str(self.cfg.get("telegram_session_name", "telegram_uploader")))
 
-        watch_folders = get_watch_folders(self.cfg)
+        watch_folders = get_configured_watch_folders(self.cfg)
         self.input_watch_folder.setText("; ".join(watch_folders))
         self.input_db_file.setText(str(self.cfg.get("db_file", "sent_files.db")))
         raw_ignored = self.cfg.get("ignored_folders", ["Screens"])
@@ -214,6 +230,7 @@ class SettingsDialog(QDialog):
 
         self.spin_max_mb.setValue(int(float(self.cfg.get("max_file_size_mb", 2000))))
         self.spin_target_mb.setValue(int(float(self.cfg.get("target_size_mb", 1900))))
+        self.chk_split_oversize.setChecked(bool(self.cfg.get("split_oversize", False)))
         self.spin_workers.setValue(int(self.cfg.get("upload_workers", 4)))
         self.spin_delay.setValue(float(self.cfg.get("delay_between_uploads", 1.0)))
         self.spin_stable_secs.setValue(float(self.cfg.get("file_stable_seconds", 10.0)))
@@ -225,19 +242,22 @@ class SettingsDialog(QDialog):
 
     def get_config_dict(self) -> Dict[str, Any]:
         """Collects current dialog values into a dictionary."""
+        folders = [p.strip() for p in self.input_watch_folder.text().split(";") if p.strip()] or ["./monitorar"]
         return {
+            **self.cfg,
             "bot_token": self.input_bot_token.text().strip(),
             "chat_id": self.input_chat_id.text().strip(),
             "telegram_api_id": self.input_api_id.text().strip(),
             "telegram_api_hash": self.input_api_hash.text().strip(),
             "telegram_session_name": self.input_session_name.text().strip() or "telegram_uploader",
-            "watch_folder": [p.strip() for p in self.input_watch_folder.text().split(";") if p.strip()][0] if [p.strip() for p in self.input_watch_folder.text().split(";") if p.strip()] else "./monitorar",
-            "watch_folders": [p.strip() for p in self.input_watch_folder.text().split(";") if p.strip()] or ["./monitorar"],
+            "watch_folder": folders[0],
+            "watch_folders": folders,
             "db_file": self.input_db_file.text().strip() or "sent_files.db",
             "ignored_folders": [f.strip() for f in self.input_ignored_folders.text().split(",") if f.strip()] or ["Screens"],
             "encoder": self.combo_encoder.currentText(),
             "max_file_size_mb": float(self.spin_max_mb.value()),
             "target_size_mb": float(self.spin_target_mb.value()),
+            "split_oversize": self.chk_split_oversize.isChecked(),
             "upload_workers": int(self.spin_workers.value()),
             "delay_between_uploads": float(self.spin_delay.value()),
             "file_stable_seconds": float(self.spin_stable_secs.value()),
@@ -257,58 +277,56 @@ class SettingsDialog(QDialog):
             self.btn_toggle_token.setText("Show")
 
     def _on_browse_folder(self) -> None:
-        current = self.input_watch_folder.text().strip()
-        start_dir = os.getcwd()
-        if current:
-            first_path = [p.strip() for p in current.split(";") if p.strip()]
-            if first_path and os.path.isdir(first_path[0]):
-                start_dir = first_path[0]
+        existing = [p.strip() for p in self.input_watch_folder.text().split(";") if p.strip()]
+        paths = [os.path.normcase(os.path.abspath(os.path.join(self.profile_dir, path))) for path in existing]
+        start_dir = paths[0] if paths and os.path.isdir(paths[0]) else self.profile_dir
         selected = QFileDialog.getExistingDirectory(self, "Select Folder to Monitor", start_dir)
         if selected:
-            abs_sel = os.path.abspath(selected)
-            if not current:
-                self.input_watch_folder.setText(abs_sel)
-            else:
-                existing = [p.strip() for p in current.split(";") if p.strip()]
-                if abs_sel not in existing:
-                    existing.append(abs_sel)
+            absolute = os.path.abspath(selected)
+            if os.path.normcase(absolute) not in paths:
+                existing.append(absolute)
                 self.input_watch_folder.setText("; ".join(existing))
 
     def _on_test_connection(self) -> None:
         data = self.get_config_dict()
         errors = validate_config(data)
         if errors:
-            self.lbl_conn_result.setText(f"<font color='red'>Missing credentials</font>")
+            self.lbl_conn_result.setText("Invalid configuration")
             QMessageBox.warning(self, "Invalid Configuration", "\n".join(errors))
             return
 
         self.lbl_conn_result.setText("Connecting...")
         self.btn_test_conn.setEnabled(False)
+        register_log_secrets(data)
 
+        Thread(target=self._test_connection, args=(data,), daemon=True).start()
+
+    def _test_connection(self, data: Dict[str, Any]) -> None:
+        success = False
         try:
             bot = TelegramMTProtoBot(
                 token=data["bot_token"],
                 chat_id=data["chat_id"],
                 api_id=data["telegram_api_id"],
                 api_hash=data["telegram_api_hash"],
-                session_name="test_session",
+                session_name=MemorySession(),
             )
-            success = bot.check_connection()
-            bot.close()
-            for ext in (".session", ".session-journal"):
-                if os.path.exists("test_session" + ext):
-                    try:
-                        os.remove("test_session" + ext)
-                    except OSError:
-                        pass
-            if success:
-                self.lbl_conn_result.setText("<font color='green'>Connected successfully!</font>")
-            else:
-                self.lbl_conn_result.setText("<font color='red'>Connection failed</font>")
-        except Exception as e:
-            self.lbl_conn_result.setText(f"<font color='red'>Error: {e}</font>")
-        finally:
-            self.btn_test_conn.setEnabled(True)
+            try:
+                success = bot.check_connection()
+            finally:
+                bot.close()
+        except Exception:
+            success = False
+        try:
+            self._connection_test_finished.emit(success)
+        except RuntimeError:
+            # The dialog can be closed while the isolated test finishes.
+            pass
+
+    @Slot(bool)
+    def _on_connection_test_finished(self, success: bool) -> None:
+        self.lbl_conn_result.setText("Connected successfully." if success else "Connection failed.")
+        self.btn_test_conn.setEnabled(True)
 
     def _on_save(self) -> None:
         cfg = self.get_config_dict()

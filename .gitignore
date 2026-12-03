@@ -11,6 +11,8 @@ venv/
 config.json
 *.session
 *.session-journal
+*.session-wal
+*.session-shm
 
 # Database & logs
 *.db
@@ -18,9 +20,12 @@ config.json
 *.db-wal
 *.log
 uploader.log
+uploader.log.*
+*.tgupsend.lock
 
 # Temporary compression files
 temp_compressed/
+.tgupsend-parts/
 *.tmp
 
 # PyInstaller & build outputs

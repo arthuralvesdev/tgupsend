@@ -2,6 +2,11 @@ name: Build Standalone Binaries (Windows & Linux)
 
 on:
   workflow_dispatch:
+    inputs:
+      linux_only:
+        description: Build only the Linux artifacts
+        type: boolean
+        default: false
   push:
     branches:
       - main
@@ -12,12 +17,15 @@ on:
       - main
 jobs:
   build-windows:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.linux_only }}
     name: Build tgupsend.exe (Windows x64)
-    runs-on: windows-latest
+    runs-on: windows-2025
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -25,39 +33,22 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
-      - name: Install dependencies and PyInstaller
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pyinstaller
+      - name: Build Windows artifacts
+        run: .\build_windows.ps1 -SkipVenvCreation -RequireInstaller
 
-      - name: Build Standalone Executable
+      - name: Smoke-test packaged entry point without a profile
+        id: windows-output
+        timeout-minutes: 2
         run: |
-          pyinstaller --clean -y tgupsend.spec
-
-      - name: Verify Executable Exists
-        run: |
-          if (Test-Path "dist\tgupsend.exe") {
-            $size = (Get-Item "dist\tgupsend.exe").Length / 1MB
-            Write-Host "Binary built successfully: $size MB"
-          } else {
-            Write-Error "Binary dist\tgupsend.exe not found!"
-            exit 1
+          $exe = Get-Item -LiteralPath "dist\tgupsend.exe"
+          $expected = python -c "from tgupsend import __version__; print(__version__)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($exe.VersionInfo.ProductVersion -ne $expected) {
+            throw "Unexpected tgupsend.exe product version: $($exe.VersionInfo.ProductVersion)"
           }
-      - name: Install Inno Setup
-        run: choco install innosetup -y --no-progress
-
-      - name: Build Windows Setup Installer
-        run: |
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\tgupsend.iss
-          if (Test-Path "dist\tgupsend-setup-*.exe") {
-            $setup = (Get-Item "dist\tgupsend-setup-*.exe")
-            $size = [math]::Round($setup.Length / 1MB, 2)
-            Write-Host "Installer built successfully: $($setup.Name) ($size MB)"
-          } else {
-            Write-Error "Installer dist\tgupsend-setup-*.exe not found!"
-            exit 1
-          }
+          $result = Start-Process -FilePath $exe.FullName -ArgumentList "--version" -Wait -PassThru
+          if ($result.ExitCode -ne 0) { exit $result.ExitCode }
+          "setup=dist/tgupsend-setup-v$expected.exe" >> $env:GITHUB_OUTPUT
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
@@ -65,7 +56,8 @@ jobs:
           name: tgupsend-windows-x64
           path: |
             dist/tgupsend.exe
-            dist/tgupsend-setup-*.exe
+            ${{ steps.windows-output.outputs.setup }}
+          if-no-files-found: error
           retention-days: 14
 
       - name: Create Release Asset
@@ -74,16 +66,18 @@ jobs:
         with:
           files: |
             dist/tgupsend.exe
-            dist/tgupsend-setup-*.exe
+            ${{ steps.windows-output.outputs.setup }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   build-linux:
     name: Build tgupsend (Linux x64)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -95,33 +89,69 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install pyinstaller
+          pip install pyinstaller==6.22.3 'setuptools>=84.1.0'
+
+      - name: Run Linux regressions
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y ffmpeg libegl1 libxkbcommon0 desktop-file-utils
+          python -m unittest discover -s tests -v
 
       - name: Build Standalone Executable
         run: |
           pyinstaller --clean -y tgupsend.spec
 
-      - name: Verify Executable Exists
+      - name: Smoke-test packaged entry point without a profile
+        timeout-minutes: 2
         run: |
-          if [ -f "dist/tgupsend" ]; then
-            chmod +x dist/tgupsend
-            ls -lh dist/tgupsend
-          else
-            echo "Binary dist/tgupsend not found!" >&2
+          expected=$(python -c 'from tgupsend import __version__; print(__version__)')
+          actual=$(dist/tgupsend --version)
+          if [ "$actual" != "$expected" ]; then
+            echo "Unexpected tgupsend version: $actual" >&2
             exit 1
           fi
+
+      - name: Package and smoke-test the portable AppImage
+        run: |
+          bash package_linux_appimage.sh dist/tgupsend dist/tgupsend-x86_64.AppImage
+          expected=$(dist/tgupsend --version)
+          appdir=$(mktemp -d)
+          portable=$(mktemp -d)
+          trap 'rm -rf "$appdir" "$portable"' EXIT
+          install -m 755 dist/tgupsend-x86_64.AppImage "$portable/"
+          (
+            cd "$appdir"
+            app="$portable/tgupsend-x86_64.AppImage"
+            test "$(APPIMAGE_EXTRACT_AND_RUN=1 "$app" --version)" = "$expected"
+            APPIMAGE_EXTRACT_AND_RUN=1 "$app" --cli
+            test -f "$portable/config.json"
+            test -f "$portable/uploader.log"
+            test ! -e "$portable/telegram_uploader.session"
+            test ! -e "$portable/sent_files.db"
+            test -z "$(ls -A)"
+          )
+          (cd dist && sha256sum tgupsend-x86_64.AppImage > tgupsend-x86_64.AppImage.sha256)
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: tgupsend-linux-x64
-          path: dist/tgupsend
+          path: |
+            dist/tgupsend
+            dist/tgupsend-x86_64.AppImage
+            dist/tgupsend-x86_64.AppImage.sha256
+          if-no-files-found: error
           retention-days: 14
 
       - name: Create Release Asset
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/tgupsend
+          files: |
+            dist/tgupsend
+            dist/tgupsend-x86_64.AppImage
+            dist/tgupsend-x86_64.AppImage.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

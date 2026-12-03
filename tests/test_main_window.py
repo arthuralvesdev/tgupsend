@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import QApplication
 
 from tgupsend.core.config import save_config, DEFAULT_CONFIG
@@ -30,7 +31,10 @@ class TestMainWindow(unittest.TestCase):
         self.window = MainWindow(config_path=self.config_file)
 
     def tearDown(self):
-        self.window.close()
+        self.window.force_quit()
+        self.window.worker.shutdown(wait=True)
+        self.window.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         self.tmpdir.cleanup()
 
     def test_window_initialization(self):

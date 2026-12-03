@@ -10,114 +10,59 @@ import os
 import sys
 
 # Auto-reexec inside local virtualenv if running outside one and dependencies are missing
-if sys.prefix == getattr(sys, "base_prefix", sys.prefix):
+if not getattr(sys, "frozen", False) and sys.prefix == getattr(sys, "base_prefix", sys.prefix):
     repo_dir = os.path.dirname(os.path.abspath(__file__))
-    venv_python = os.path.join(repo_dir, ".venv", "bin", "python")
+    venv_path = ("Scripts", "python.exe") if os.name == "nt" else ("bin", "python")
+    venv_python = os.path.join(repo_dir, ".venv", *venv_path)
     if os.path.isfile(venv_python) and os.access(venv_python, os.X_OK):
         try:
             import telethon  # noqa: F401
             import watchdog  # noqa: F401
         except ImportError:
             os.execv(venv_python, [venv_python] + sys.argv)
-import time
-import logging
-from threading import Thread
+from threading import Event
 
-from watchdog.observers import Observer
+from tgupsend import __version__
+from tgupsend.core import UploaderEngine, load_config, setup_logging, validate_config
+from tgupsend.core.config import resolve_config_path, resolve_profile_paths
+from tgupsend.core.db import InstallationBusyError
 
-from tgupsend.core import (
-    load_config,
-    validate_config,
-    setup_logging,
-    get_watch_folders,
-    MediaUploader,
-    FolderTracker,
-    FolderEventHandler,
-    is_ignored_path,
-)
-from tgupsend.core.engine import run_initial_scan
-
-
-logger = setup_logging("uploader.log")
 
 
 def main():
-    logger.info("=" * 60)
-    logger.info("  Telegram Media Uploader v3.3")
-    logger.info("=" * 60)
-
-    config_file = "config.json"
+    config_file = resolve_config_path()
     for arg in sys.argv[1:]:
         if not arg.startswith("--"):
-            config_file = arg
+            config_file = resolve_config_path(arg)
             break
 
-    if not os.path.exists(config_file):
-        load_config(config_file, create_default_if_missing=True)
-        logger.warning(f"'{config_file}' created. Please fill in credentials and run again.")
-        sys.exit(0)
-
-    cfg = load_config(config_file)
+    existed = os.path.isfile(config_file)
+    cfg = resolve_profile_paths(config_file, load_config(config_file))
+    logger = setup_logging(cfg["log_file"], config=cfg)
+    logger.info("Telegram Media Uploader %s", __version__)
+    if not existed:
+        logger.warning("Configuration created. Set the credentials and restart.")
+        return
     errors = validate_config(cfg)
     if errors:
-        for err in errors:
-            logger.error(err)
+        for error in errors:
+            logger.error("%s", error)
         sys.exit(1)
 
-    watch_folders = get_watch_folders(cfg)
-    for folder in watch_folders:
-        os.makedirs(folder, exist_ok=True)
-
-    logger.info(f"Monitored folder(s): {', '.join(watch_folders)}")
-    logger.info(f"Chat ID            : {cfg['chat_id']}")
-    uploader = MediaUploader(cfg)
-
-    if not uploader.bot.check_connection():
-        logger.error("No Telegram connection.")
-        sys.exit(1)
-
-    n_sent = uploader.db.count()
-    logger.info(f"Database: {n_sent} file(s) recorded. Upload resumes where it left off.")
-
-    tracker = FolderTracker(
-        uploader=uploader,
-        watch_root=watch_folders,
-        idle_secs=float(cfg.get("folder_idle_seconds", 0)),
-        stable_secs=float(cfg.get("file_stable_seconds", 10)),
-    )
-
-    Thread(target=run_initial_scan, args=(uploader, watch_folders, tracker), daemon=True).start()
-
-    handler = FolderEventHandler(tracker)
-    observer = Observer()
-    for folder in watch_folders:
-        if os.path.isdir(folder):
-            observer.schedule(handler, folder, recursive=True)
-    observer.start()
-
-    logger.info("Monitoring active. Press Ctrl+C to exit.")
-
+    engine = UploaderEngine(cfg)
     try:
-        while True:
-            tracker.tick()
-            time.sleep(1)
-            if not observer.is_alive():
-                logger.warning("Observer stopped. Restarting...")
-                try:
-                    observer = Observer()
-                    for folder in watch_folders:
-                        if os.path.isdir(folder):
-                            observer.schedule(handler, folder, recursive=True)
-                    observer.start()
-                except Exception as e:
-                    logger.error(f"Failed to restart observer: {e}")
+        engine.start()
+        logger.info("Monitoring active. Press Ctrl+C to exit.")
+        wait = Event()
+        while engine.is_running():
+            wait.wait(0.5)
     except KeyboardInterrupt:
         logger.info("Shutting down...")
+    except InstallationBusyError:
+        logger.error("This database or Telegram session is already in use.")
+        sys.exit(1)
     finally:
-        observer.stop()
-        observer.join()
-        uploader.bot.close()
-        logger.info("Stopped.")
+        engine.stop()
 
 
 if __name__ == "__main__":

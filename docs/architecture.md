@@ -1,180 +1,48 @@
-# 🏛️ Architecture & Internal Design — `tgupsend`
+# `tgupsend` architecture
 
-This document details the internal design, component relationships, concurrency model, and execution workflows of **Telegram Media Uploader** (`tgupsend` v3.2).
+## Discovery and delivery
 
----
-
-## 1. High-Level Component Diagram
+Watchdog events nominate supported paths; startup and periodic recursive scans recover missed events and discover new work. Discovery and delivery run independently: a slow source, transcode or transfer does not stop discovery from writing jobs to SQLite. The sender handles one job at a time. Desktop and CLI share the same engine, queue and Telethon transport; OS locks prevent another uploader from opening the same database or Telethon session for delivery.
 
 ```mermaid
-flowchart TD
-    subgraph Filesystem ["Filesystem & Ingestion"]
-        FS[Monitored Directory]
-        WD[Watchdog Observer]
-        IS[Initial Scan Thread]
-    end
-
-    subgraph Orchestration ["Orchestration & Queue"]
-        EVH[FolderEventHandler]
-        FT[FolderTracker]
-        MU[MediaUploader]
-    end
-
-    subgraph Verification ["Integrity & State"]
-        FRC[FileReadinessChecker]
-        FFP[ffprobe Container Validation]
-        DB[(sent_files.db SQLite WAL)]
-    end
-
-    subgraph Processing ["Processing & Optimization"]
-        VC[VideoCompressor]
-        GPU{GPU Encoder Available?}
-        ENC_GPU[NVENC / AMF / QSV]
-        ENC_CPU[CPU libx264 Fallback]
-        THUMB[Thumbnail Generator]
-    end
-
-    subgraph Transport ["Transport & Delivery"]
-        BOT[TelegramMTProtoBot]
-        TL[Telethon Client]
-        CRYPTG[cryptg Native C Acceleration]
-        TG[(Telegram MTProto API)]
-    end
-
-    FS -->|Events| WD
-    FS -->|Recursive Walk| IS
-    WD --> EVH
-    EVH -->|Notify| FT
-    IS -->|Notify| FT
-
-    FT -->|Folder Batches| MU
-    MU -->|Check SHA-1| DB
-    MU -->|Verify File Ready| FRC
-    FRC --> FFP
-
-    MU -->|Video >= 2000MB| VC
-    VC --> GPU
-    GPU -->|Yes| ENC_GPU
-    GPU -->|No / Failed| ENC_CPU
-    VC --> THUMB
-
-    MU -->|Send Media| BOT
-    BOT --> TL
-    TL -.->|AES-IGE| CRYPTG
-    TL -->|Parallel Workers| TG
-
-    MU -->|Success| DB
+flowchart LR
+    Events[Watchdog events] --> Scan[Discovery]
+    Sweep[Startup and periodic scans] --> Scan
+    Scan --> Queue[(SQLite WAL: history, jobs, parts)]
+    Queue --> Sender[One delivery worker]
+    Sender --> Media[Source checks and optional FFmpeg]
+    Media --> Upload[Telethon serial file upload]
+    Upload --> Checkpoint[Persist sending checkpoint]
+    Checkpoint --> Send[Final Telegram media RPC]
+    Send --> Receipt[Positive Telegram message ID]
+    Receipt --> Queue
+    Send -->|Outcome unknown| Ambiguous[Ambiguous: check, never auto-resend]
 ```
 
----
+Jobs are scoped to the bot and destination. A path revision is keyed by absolute path, size and modification time; a source is checked for stability and fingerprinted with SHA-256. A matching confirmed receipt for identical content in the same destination can avoid another upload. Legacy `sent_files` history stays in the database, but a legacy path row is not a Telegram receipt and does not contain the old file's content hash or destination. Keep historical paths and the intended destination consistent during migration; changing paths, content or destinations can change what qualifies for deduplication.
 
-## 2. Core Components Reference
+## Telegram acceptance boundary
 
-### 2.1 `FolderTracker` and `FolderEventHandler`
-- **Role:** Handles filesystem notifications emitted by Python's `watchdog` library.
-- **Debounce Strategy:** Stores incoming events in an internal dictionary (`_pending[folder] = timestamp`).
-- **Timing Parameters:**
-  - `folder_idle_seconds`: Enforces an idle period after the last modification event before declaring a folder ready for processing.
-  - `file_stable_seconds`: Ensures files inside the folder have stopped changing before dispatching.
+Byte progress represents file transfer, not delivery. After uploading file blocks and before invoking the message-creating RPC, the sender records `uploading` in SQLite. The final request carries an operation identifier in the caption and a stable `random_id`. `sent` requires a positive message ID recorded in the database. A crash or lost response at that boundary can leave a message delivered remotely without a local receipt. On restart, interrupted work before the checkpoint can be processed again; undecided work at the checkpoint becomes `ambiguous`.
 
-### 2.2 `FileReadinessChecker`
-- **Role:** Prevents the upload of partial, corrupted, or actively writing files (e.g. active downloads, rendering exports, network transfers).
-- **Three-Tier Verification:**
-  1. **Size Invariance:** Measures file size over multiple checks (`file_stable_checks`) across time intervals.
-  2. **Timestamp Freshness:** Confirms that `time.time() - mtime >= stable_secs`.
-  3. **Container Integrity:** For supported video formats (`.mp4`, `.mov`, `.mkv`, etc.), executes `ffprobe -select_streams v:0 -show_entries stream=codec_name -of json`. If the video atom (`moov`) is missing or unclosed, `ffprobe` returns non-zero, prompting the checker to wait (up to `max_wait_minutes=120`).
+`Check Delivery` and automatic reconciliation seek positive evidence for an ambiguous operation without sending it again. Reconciliation searches a bounded message history; bot accounts may be denied access, or the marker may be outside the window or edited. No match is **not** proof of non-delivery. Ambiguous work remains unresolved rather than being blindly retried. This is not an exactly-once guarantee. Check the destination directly and retain the DB, staged parts and logs while investigating. Ordinary recoverable failures before acceptance can be retried, with backoff and Telegram flood-wait deferral.
 
-### 2.3 `VideoCompressor`
-- **Role:** Handles dynamic compression and thumbnail generation for oversized media ($\ge$ `max_file_size_mb`).
-- **Dynamic Bitrate Allocation:**
-  $$\text{target\_bits} = \text{target\_mb} \times 8 \times 1024^2$$
-  $$\text{video\_kbps} = \max\left(400, \frac{\frac{\text{target\_bits}}{\text{duration}} - 128{,}000}{1000}\right)$$
-- **Hardware Acceleration:**
-  - NVIDIA NVENC: `h264_nvenc` (preset `p4`, `-rc vbr`)
-  - AMD AMF: `h264_amf` (quality `speed`)
-  - Intel QuickSync: `h264_qsv` (preset `veryfast`)
-  - CPU Fallback: `libx264` (preset `veryfast`)
-- **Two-Pass Safeguard:** If the output still exceeds `target_size_mb`, an aggressive second pass downscales video to 720p (`scale=1280:-2`) with 96 kbps AAC audio.
-- **Faststart Streaming:** Always appends `-movflags +faststart` to move metadata to the beginning of the container, enabling immediate playback on Telegram clients without downloading the full video first.
+For bot accounts, an operator can supply a known Telegram message ID in the dashboard. The client verifies that the message belongs to the configured destination, contains media and has the exact operation marker. Scheduled video-processing IDs do not prove that a message was published.
 
-### 2.4 `TelegramMTProtoBot`
-- **Role:** Communicates directly with Telegram's MTProto servers using `telethon.sync.TelegramClient`.
-- **Parallel Upload Workers:** Supports chunked multi-connection uploads through `workers=upload_workers` (default `4`).
-- **Native Acceleration:** Detects `cryptg`. When present, Telegram payload encryption/decryption bypasses pure Python and runs in compiled C.
-- **Throttled Progress Reporting:** Tracks transferred bytes and logs progress only every 10% or every 60 seconds, displaying a progress bar, elapsed/total MB, and current speed in MB/s.
+Telethon's official upload API transfers the blocks of an individual file serially. The old `upload_workers` setting does not create extra connections; `cryptg` accelerates MTProto cryptography only. Do not infer throughput from either a worker count or an FFmpeg encoding rate.
 
-### 2.5 `SentFilesDB`
-- **Role:** Persistent SQLite store keeping track of all sent media.
-- **Schema:**
-  ```sql
-  CREATE TABLE sent_files (
-      file_hash TEXT PRIMARY KEY,
-      file_path TEXT,
-      sent_at   TEXT DEFAULT (datetime('now','localtime'))
-  );
-  ```
-- **Key Generation:** SHA-1 hash of the normalized absolute path (`hashlib.sha1(os.path.abspath(path).encode()).hexdigest()`).
-- **Concurrency:** Uses `PRAGMA journal_mode=WAL` with a 10-second SQLite connection timeout and thread lock synchronization.
+## Media preparation and split manifests
 
----
+The configuration names end in `_mb` for compatibility but sizes are MiB (`1 MiB = 1,048,576 bytes`). `max_file_size_mb` is clamped to the 2,000 MiB bot ceiling; a nonempty upload must fit the resulting hard byte cap. `target_size_mb` is a bitrate planning target below that cap, not a promise about the encoded file's exact size.
 
-## 3. Upload Lifecycle Sequence
+For an oversized video, the planner probes duration and streams, budgets for audio and MP4 overhead, and tries bounded encode attempts from the original with GPU-to-CPU fallback. A candidate is accepted only if its measured bytes fit the hard cap and its video, audio and duration pass probing and decoding checks. Failure does not replace or truncate the original.
 
-```mermaid
-sequenceDiagram
-    autonumber
-    actor User as File System
-    participant WT as Watchdog / InitialScan
-    participant FT as FolderTracker
-    participant MU as MediaUploader
-    participant DB as SentFilesDB
-    participant FRC as FileReadinessChecker
-    participant VC as VideoCompressor
-    participant TG as Telegram MTProto
+`split_oversize` is off by default. When enabled and a single compressed file cannot fit, FFmpeg can produce multiple independently playable MP4s. A manifest of the ordered, validated files and their sizes is committed before sending any part. Parts are sent serially as separate Telegram messages, each with its own checkpoint and receipt. Restart skips confirmed parts; an uncertain part blocks advancement until it is resolved. A job enters history only after all parts are confirmed. This is not atomic across messages: the destination can already contain a prefix of a split video if later parts fail. Preserve `.tgupsend-parts` beside the database; persisted paths are absolute, so moving a profile with pending staged artifacts requires retaining those paths.
 
-    User->>WT: Media file created / modified
-    WT->>FT: notify(path)
-    loop Periodic Tick
-        FT->>FT: Check folder_idle_seconds & file stability
-    end
-    FT->>MU: upload_folder(folder_path)
-    MU->>DB: Filter files already in DB
-    MU->>TG: send_message("📁 Uploading: <folder> | 📊 N file(s)")
-    
-    loop Each Pending File
-        MU->>FRC: wait_until_ready(file)
-        FRC-->>MU: Verified ready (ffprobe OK, size stable)
-        
-        alt Video >= max_file_size_mb
-            MU->>VC: compress(video, target_mb)
-            VC-->>MU: compressed_video.mp4 + thumbnail.jpg
-        end
-        
-        MU->>TG: send_file(with progress callback)
-        TG-->>MU: Upload completed
-        MU->>DB: mark_sent(file_hash, file_path)
-    end
-    
-    MU->>TG: send_message("✅ Completed: <folder>")
-```
+## Profiles, diagnostics and releases
 
----
+Without an argument, a frozen portable build uses `config.json` beside the executable; source launches default to the working directory. A selected config file is the base for relative watched folders, database, session and log paths. Windows installer shortcuts supply the current user's `%LOCALAPPDATA%\tgupsend\config.json` explicitly. Keep SQLite and Telethon state on a durable writable local filesystem and back it up only after stopping all processes using that profile. See [the Windows migration and rollback procedure](../README.pt.md#atualização-migração-e-reversão-no-windows).
 
-## 4. Concurrency Model
+The GUI shows folder and job states; `uploader.log` is a rotating JSON Lines log. Capture the job/operation ID, state, timestamp, byte counts, FFmpeg/ffprobe versions and error when diagnosing a failure. Logs redact configured credentials, but can still contain filenames and local paths; review them before sharing. Never attach a live config, Telethon session, database, staged media or unreviewed log to a release or support report.
 
-1. **Main Loop:** Runs `FolderTracker.tick()` once every second, triggering pending folders and supervising the `Observer` thread health.
-2. **Initial Scan Thread:** Dispatched as a background daemon thread on boot to scan large directory trees without stalling the main execution or delaying real-time event watchers.
-3. **Watchdog Observer Thread:** Spawns native OS filesystem listeners (`inotify` on Linux, `ReadDirectoryChangesW` on Windows, `FSEvents` on macOS).
-4. **Telethon Worker Pool:** Telethon uses internal asyncio event loops and concurrent worker tasks to stream chunks over multiple parallel TCP connections.
-
----
-
-## 5. Fault Tolerance & Error Recovery
-
-| Failure Mode | Detection | Automated Recovery Action |
-|---|---|---|
-| Incomplete / downloading video | `ffprobe` non-zero exit code / missing `moov` | `FileReadinessChecker` sleeps and retries up to 120 minutes. |
-| Telegram rate limit | `telethon.errors.FloodWaitError` | Sleeps for `e.seconds + 5` and retries automatically. |
-| Transient network / RPC failure | `telethon.errors.RPCError` / generic exception | Up to 3 retry attempts with exponential delays (`15s`, `30s`). |
-| GPU encoder crash / unsupported | FFmpeg process non-zero exit | Logs warning and automatically falls back to CPU `libx264`. |
-| Process killed / rebooted | SIGTERM / Power off | SQLite WAL ensures no corrupted DB state. Resumes from unsent files upon restart. |
+PyInstaller collects the Python application and its runtime libraries; only the public example config and icon are application data inputs. FFmpeg and ffprobe are installed separately and detected at runtime. The Windows PE resource derives its product version from `tgupsend.__version__`; Inno Setup names the installer from the staged executable's version. Release builds pin PyInstaller 6.22.3 in CI and the Windows script. `requirements.txt` still uses minimum versions and the separate `Pipfile.lock` is not used by those builds. The pin is not a complete reproducibility or dependency-security claim: record the resolved environment and review dependencies (including Python/Qt binaries, Telethon, `cryptg`, PyInstaller hooks and the installer compiler) before publishing. An externally supplied FFmpeg must be kept current by the operator.

@@ -3,7 +3,15 @@
 
 #define MyAppName "Telegram Media Uploader"
 #define MyAppExeName "tgupsend.exe"
-#define MyAppVersion "3.3.0"
+#ifndef BinaryDir
+  #define BinaryDir AddBackslash(SourcePath) + "..\dist"
+#endif
+#define BinaryPath AddBackslash(BinaryDir) + MyAppExeName
+#define MyAppVersion GetStringFileInfo(BinaryPath, "ProductVersion")
+#if MyAppVersion == ""
+  #error The tgupsend executable has no ProductVersion. Build it with tgupsend.spec first.
+#endif
+#define ProfileDir "{localappdata}\tgupsend"
 #define MyAppPublisher "arthuralvesdev"
 #define MyAppURL "https://github.com/arthuralvesdev/tgupsend"
 
@@ -25,9 +33,10 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
+ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+CloseApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -37,16 +46,19 @@ Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortugue
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "startmenuicon"; Description: "Create Start Menu shortcut"; GroupDescription: "{cm:AdditionalIcons}"
 
+[Dirs]
+Name: "{#ProfileDir}"; Flags: uninsneveruninstall
+
 [Files]
-Source: "..\dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinaryPath}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\config.example.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\icon.ico"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\assets\icon.png"; DestDir: "{app}\assets"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: startmenuicon; IconFilename: "{app}\assets\icon.ico"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; IconFilename: "{app}\assets\icon.ico"
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: """{#ProfileDir}\config.json"""; Tasks: startmenuicon; IconFilename: "{app}\assets\icon.ico"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: """{#ProfileDir}\config.json"""; Tasks: desktopicon; IconFilename: "{app}\assets\icon.ico"
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Parameters: """{#ProfileDir}\config.json"""; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent unchecked
