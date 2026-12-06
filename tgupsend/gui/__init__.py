@@ -7,7 +7,8 @@ from tgupsend.gui.worker import EngineWorker
 from tgupsend.gui.settings_dialog import SettingsDialog
 from tgupsend.gui.main_window import MainWindow
 from tgupsend.gui.tray import AppTrayIcon, create_default_app_icon
-from tgupsend.gui.app import run_gui, apply_dark_theme
+from tgupsend.gui.app import run_gui
+from tgupsend.gui.studio import apply_theme
 
 __all__ = [
     "EngineSignals",
@@ -18,5 +19,5 @@ __all__ = [
     "AppTrayIcon",
     "create_default_app_icon",
     "run_gui",
-    "apply_dark_theme",
+    "apply_theme",
 ]

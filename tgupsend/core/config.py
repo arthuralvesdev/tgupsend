@@ -7,6 +7,7 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
+from collections import deque
 import logging
 from logging.handlers import RotatingFileHandler
 import math
@@ -19,6 +20,7 @@ from typing import Dict, List, Any, Optional, Set
 from urllib.parse import quote
 
 from tgupsend.core.events import EventEmitter, EventType
+from tgupsend.core.recovery import operation_context
 
 
 _MIB = 1024 ** 2
@@ -27,6 +29,9 @@ _TELEGRAM_MAX_FILE_MB = 2000  # Bot upload part-count limit at 512 KiB per part.
 
 class ConfigError(ValueError):
     """Invalid configuration file or a file that could not be read or saved."""
+
+
+THEMES = {"light": "Light", "dark": "Dark", "dark_oled": "Dark OLED"}
 
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -47,11 +52,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "file_stable_seconds": 10,
     "file_stable_checks": 3,
     "delay_between_uploads": 1,
+    "upload_order": "random",
     "upload_workers": 4,
     "enable_notifications": True,
     "ignored_folders": ["Screens"],
     "autostart_on_boot": False,
     "start_minimized": False,
+    "theme": "dark",
 }
 
 
@@ -226,6 +233,11 @@ def _limit_errors(cfg: Dict[str, Any]) -> List[str]:
             )
     if not isinstance(cfg.get("split_oversize", DEFAULT_CONFIG["split_oversize"]), bool):
         errors.append("Parameter 'split_oversize' must be true or false.")
+    if cfg.get("upload_order", DEFAULT_CONFIG["upload_order"]) not in ("random", "folder"):
+        errors.append("Parameter 'upload_order' must be 'random' or 'folder'.")
+    theme = cfg.get("theme", DEFAULT_CONFIG["theme"])
+    if not isinstance(theme, str) or theme not in THEMES:
+        errors.append("Parameter 'theme' must be 'light', 'dark', or 'dark_oled'.")
     return errors
 
 
@@ -331,6 +343,26 @@ _LOG_CONTEXT_FIELDS = (
 )
 
 
+def read_operation_logs(path: str, operation_id: str) -> list[str]:
+    """Find exact correlated entries, including retained rotations."""
+    latest = deque(maxlen=200)
+    for index in range(_LOG_BACKUP_COUNT, -1, -1):
+        try:
+            with open(f"{path}.{index}" if index else path, encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    if operation_id not in line:
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(entry, dict) and entry.get("operation_id") == operation_id:
+                        latest.append(redact_log_text(line.rstrip()))
+        except OSError:
+            continue
+    return list(latest)
+
+
 class _JSONLogFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         entry = {
@@ -339,6 +371,8 @@ class _JSONLogFormatter(logging.Formatter):
             "logger": redact_log_text(record.name),
             "message": redact_log_text(record.getMessage()),
         }
+        if operation_id := operation_context.get():
+            entry["operation_id"] = operation_id
         for key in _LOG_CONTEXT_FIELDS:
             if key not in record.__dict__:
                 continue

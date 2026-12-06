@@ -192,7 +192,10 @@ class HealthPanel(QWidget):
             label.setText(text)
 
     def _export(self) -> None:
-        path, _ = QFileDialog.getSaveFileName(self, "Export health report", "health-report.json", "JSON (*.json)")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export health report", "health-report.json", "JSON (*.json)",
+            options=QFileDialog.Option.DontUseNativeDialog,
+        )
         if path:
             output = QSaveFile(path)
             data = (json.dumps(self._snapshot, indent=2, ensure_ascii=False) + "\n").encode("utf-8")

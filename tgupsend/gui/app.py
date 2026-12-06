@@ -1,6 +1,6 @@
 """
 Desktop application launcher and runtime lifecycle management.
-Configures Qt application, dark styling, system tray, and main window.
+Configures Qt application, system tray, and main window.
 """
 
 from __future__ import annotations
@@ -16,10 +16,6 @@ from tgupsend.gui.main_window import MainWindow
 from tgupsend.gui.studio import apply_theme
 
 
-def apply_dark_theme(app: QApplication) -> None:
-    apply_theme(app)
-
-
 def run_gui(config_path: Optional[str] = None, start_minimized: Optional[bool] = None) -> int:
     """Initializes Qt runtime and starts main GUI loop."""
     app = QApplication.instance()
@@ -31,11 +27,10 @@ def run_gui(config_path: Optional[str] = None, start_minimized: Optional[bool] =
     app.setOrganizationName("tgupsend")
     app.setWindowIcon(create_default_app_icon())
 
-    apply_dark_theme(app)
-
     try:
         window = MainWindow(config_path=config_path)
     except (ConfigError, OSError) as exc:
+        apply_theme(app)
         message = QMessageBox(QMessageBox.Critical, "tgupsend could not start", redact_log_text(str(exc)))
         message.exec()
         return 1

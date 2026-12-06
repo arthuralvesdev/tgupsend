@@ -30,10 +30,14 @@ _T = TypeVar("_T")
 
 
 class DeliveryError(Exception):
-    def __init__(self, kind: DeliveryKind, message: str, *, retry_after: float = 0):
+    def __init__(self, kind: DeliveryKind, message: str, *, retry_after: float = 0, category: str | None = None):
         super().__init__(message)
         self.kind = kind
         self.retry_after = retry_after
+        self.category = category or (
+            "unconfirmed" if kind == "ambiguous" else "rate_limit" if retry_after else
+            {"auth": "auth", "retry": "connection", "permanent": "rejected", "cancelled": "interrupted"}.get(kind, "unknown")
+        )
 
 
 def has_cryptg() -> bool:
@@ -163,7 +167,7 @@ class TelegramMTProtoBot:
                 if last_progress is not None:
                     idle_remaining = last_progress() + self._UPLOAD_IDLE_TIMEOUT - now
                     if idle_remaining <= 0:
-                        raise DeliveryError("retry", "telegram.prepare: Upload stopped making progress.")
+                        raise DeliveryError("retry", "telegram.prepare: Upload stopped making progress.", category="timeout")
                     remaining = min(remaining, idle_remaining, self._STOP_POLL_INTERVAL)
                 elif stop_event is not None:
                     remaining = min(remaining, self._STOP_POLL_INTERVAL)
@@ -214,11 +218,11 @@ class TelegramMTProtoBot:
         if isinstance(exc, CancelledError):
             return DeliveryError("cancelled", prefix + "Delivery cancelled before sending.")
         if isinstance(exc, PermissionError):
-            return DeliveryError("retry", prefix + "Local file is locked or access is denied.")
+            return DeliveryError("retry", prefix + "Local file is locked or access is denied.", category="access")
         if isinstance(exc, (FileNotFoundError, IsADirectoryError)):
-            return DeliveryError("permanent", prefix + "Cannot open the local file.")
+            return DeliveryError("permanent", prefix + "Cannot open the local file.", category="access")
         if isinstance(exc, TimeoutError):
-            return DeliveryError("retry", prefix + "Telegram operation timed out.")
+            return DeliveryError("retry", prefix + "Telegram operation timed out.", category="timeout")
         return DeliveryError("retry", prefix + "Telegram operation failed before sending.")
 
     async def _authenticate(self, *, verify: bool = False) -> None:
@@ -363,7 +367,8 @@ class TelegramMTProtoBot:
         try:
             before_commit()
         except Exception:
-            raise DeliveryError("retry", "telegram.checkpoint: Could not persist the delivery checkpoint.") from None
+            raise DeliveryError("retry", "telegram.checkpoint: Could not persist the delivery checkpoint.",
+                                category="storage") from None
 
         async def send() -> int:
             self._check_stop(stop_event)
@@ -403,7 +408,7 @@ class TelegramMTProtoBot:
             )
             current = os.fstat(source.fileno())
             if source.tell() != size or current.st_size != size or current.st_mtime_ns != initial.st_mtime_ns:
-                raise DeliveryError("retry", "telegram.prepare: File changed during the upload.")
+                raise DeliveryError("retry", "telegram.prepare: File changed during the upload.", category="changed")
 
         self._check_stop(stop_event)
         mime = mimetypes.guess_type(name)[0] or "application/octet-stream"

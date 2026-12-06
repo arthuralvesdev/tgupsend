@@ -115,14 +115,20 @@ def format_bar(current: float, total: float, width: int = 20) -> str:
 
 
 class CompressionError(RuntimeError):
-    def __init__(self, message: str, *, recoverable: bool = False, can_split: bool = False):
+    category = "encoder"
+
+    def __init__(self, message: str, *, recoverable: bool = False, can_split: bool = False, category: str | None = None):
         super().__init__(message)
         self.recoverable = recoverable
         self.can_split = can_split
+        if category is not None:
+            self.category = category
 
 
 class CompressionLimitError(CompressionError):
     """The byte ceiling was not achievable within the configured quality and attempt bounds."""
+
+    category = "limit"
 
 
 class _Cancelled(Exception):
@@ -134,7 +140,7 @@ class _ProcessFailed(CompressionError):
 
 
 class _InvalidMedia(CompressionError):
-    pass
+    category = "media"
 
 
 @dataclass(frozen=True)
@@ -242,7 +248,8 @@ def _run_process(
             **SUBPROCESS_EXTRA,
         )
     except FileNotFoundError as exc:
-        raise CompressionError(f"{cmd[0]} not found. Install FFmpeg (including ffprobe) and add it to PATH.") from exc
+        raise CompressionError(f"{cmd[0]} not found. Install FFmpeg (including ffprobe) and add it to PATH.",
+                               category="tools") from exc
     except OSError as exc:
         raise CompressionError(f"Could not launch {cmd[0]}: {exc}", recoverable=True) from exc
 
@@ -629,7 +636,7 @@ class VideoCompressor:
             raise CompressionError(
                 f"Not enough scratch space in {work.parent}: {free:,} bytes free; need about {required:,}. "
                 "Free disk space or place compression scratch on a larger drive.",
-                recoverable=True,
+                recoverable=True, category="storage",
             )
 
     @classmethod

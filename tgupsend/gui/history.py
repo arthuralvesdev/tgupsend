@@ -9,14 +9,13 @@ from pathlib import Path
 from urllib.parse import quote
 
 from PySide6.QtCore import Signal, Qt, QUrl
-from PySide6.QtGui import QColor, QDesktopServices
+from PySide6.QtGui import QDesktopServices, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView, QDateEdit, QHeaderView, QHBoxLayout, QLabel, QLineEdit, QPushButton, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QStyledItemDelegate, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from tgupsend.core.db import destination_key
-from tgupsend.gui.studio import PRIMARY
 
 
 HISTORY_PAGE_SIZE = 100
@@ -132,6 +131,15 @@ def read_history_page(
         conn.close()
 
 
+class _MessageLink(QStyledItemDelegate):
+    def initStyleOption(self, option, index) -> None:
+        super().initStyleOption(option, index)
+        if index.data(Qt.UserRole):
+            link = option.palette.color(QPalette.Link)
+            option.palette.setColor(QPalette.Text, link)
+            option.palette.setColor(QPalette.HighlightedText, link)
+
+
 class HistoryPanel(QWidget):
     refresh_requested = Signal()
     clear_requested = Signal()
@@ -157,12 +165,13 @@ class HistoryPanel(QWidget):
         self.from_date.setDate(self.from_date.minimumDate())
         self.to_date.setDate(self.to_date.minimumDate())
         self.table = QTableWidget(0, 5)
+        self.table.setItemDelegateForColumn(4, _MessageLink(self.table))
         self.table.setHorizontalHeaderLabels(["Sent At", "Filename", "Full Path", "Status", "Message"])
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setShowGrid(False)
         self.table.setWordWrap(False)
         self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(38)
+        self.table.verticalHeader().setDefaultSectionSize(max(38, self.table.fontMetrics().height() + 12))
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         header = self.table.horizontalHeader()
@@ -238,7 +247,6 @@ class HistoryPanel(QWidget):
                 item.setToolTip(item.text())
                 if column == 4 and record.get("message_link"):
                     item.setData(Qt.UserRole, record["message_link"])
-                    item.setForeground(QColor(PRIMARY))
                     item.setToolTip("Open confirmed message in Telegram")
                 self.table.setItem(row, column, item)
         self.count_label.setText(f"{total} matching / {history_total} total")

@@ -198,6 +198,7 @@ No portátil, o arquivo padrão fica ao lado do executável; no código-fonte, f
     "file_stable_seconds": 10,
     "file_stable_checks": 3,
     "delay_between_uploads": 1,
+    "upload_order": "random",
     "enable_notifications": true,
     "ignored_folders": ["Screens", "temp", ".git"],
     "autostart_on_boot": false,
@@ -225,12 +226,20 @@ No portátil, o arquivo padrão fica ao lado do executável; no código-fonte, f
 | `file_stable_seconds` | `float` | `10` | Tempo mínimo em que o arquivo deve permanecer sem modificação de data/tamanho. |
 | `file_stable_checks` | `int` | `3` | Número de medições consecutivas para confirmar que o tamanho do arquivo não está variando. |
 | `delay_between_uploads` | `float` | `1` | Intervalo em segundos entre envios sucessivos para evitar limites de flood. |
+| `upload_order` | `string` | `"random"` | `"random"` sorteia entre os arquivos aptos de todas as pastas; `"folder"` conclui uma pasta por vez. |
 | `enable_notifications` | `bool` | `true` | Habilita notificações nativas do sistema operacional via bandeja. |
 | `ignored_folders` | `array` | `["Screens"]` | Lista de nomes de pastas ignoradas automaticamente. |
 | `autostart_on_boot` | `bool` | `false` | Inicia o aplicativo automaticamente com o login do sistema operacional. |
 | `start_minimized` | `bool` | `false` | Inicia o aplicativo diretamente minimizado na bandeja do sistema. |
+| `theme` | `string` | `"dark"` | Aparência do perfil: `"light"`, `"dark"` ou `"dark_oled"`. |
 
 Perfis antigos podem manter `upload_workers`, mas o valor é ignorado e pode ser removido.
+
+Na interface, escolha **Settings → Upload & Retry Policy → Upload Order** antes de clicar em **Start**. O modo selecionado aparece na barra de status. Em **Sequential by folder**, a fila começa pela pasta do arquivo pendente mais antigo e mantém a ordem normal dos arquivos dentro dela. A próxima pasta só começa quando os arquivos da atual forem confirmados ou cancelados. Se um envio falhar, resolva a falha ou cancele o item quando permitido para liberar a próxima pasta. Em **Random**, arquivos de outras pastas podem seguir enquanto um vídeo é codificado ou um item aguarda nova tentativa.
+
+Em **Settings → Appearance → Theme**, escolha **Light**, **Dark** ou **Dark OLED**. A mudança é aplicada e salva na hora, sem reiniciar o aplicativo ou interromper os envios. As notificações da bandeja seguem a aparência definida pelo sistema operacional.
+
+Use a **Central de Erros** para filtrar falhas por categoria, consultar tentativas e copiar o diagnóstico com os logs correlacionados. Selecione um ou vários arquivos para tentar novamente, reencodar, reprocessar ou ignorar; a ação só se aplica aos itens compatíveis. **Ignorar** não apaga o original. Uma entrega incerta só permite **Verificar entrega**; partes já confirmadas não são reenviadas. Se a falha for resolvida, o item sai das pendências, mas permanece disponível em **Incluir histórico**.
 
 ---
 
