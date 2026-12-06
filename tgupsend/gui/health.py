@@ -26,6 +26,21 @@ _LIVE_VALUES = {
     "connection": {"not connected", "connected", "disconnected", "connecting", "reconnecting"},
     "state": {"idle", "running", "paused", "stopped"},
 }
+_CONNECTION_PT = {
+    "not connected": "desconectado",
+    "connected": "conectado",
+    "disconnected": "desconectado",
+    "connecting": "conectando",
+    "reconnecting": "reconectando",
+    "unknown": "desconhecido",
+}
+_STATE_PT = {
+    "idle": "ocioso",
+    "running": "em execução",
+    "paused": "pausado",
+    "stopped": "parado",
+    "unknown": "desconhecido",
+}
 
 
 def _version(executable: str) -> bool:
@@ -122,23 +137,23 @@ class HealthPanel(QWidget):
         layout.addLayout(self._form)
         self._values: dict[str, QLabel] = {}
         for key, title in (
-            ("connection", "Connection"), ("state", "State"),
-            ("flood_wait_seconds", "Telegram rate limit"),
-            ("next_retry_seconds", "Next retry"),
-            ("monitor_folders", "Monitor folders"), ("disk_available", "Free space on working drive"),
+            ("connection", "Conexão"), ("state", "Estado"),
+            ("flood_wait_seconds", "Limite de taxa do Telegram"),
+            ("next_retry_seconds", "Próxima tentativa"),
+            ("monitor_folders", "Pastas monitoradas"), ("disk_available", "Espaço livre no disco"),
             ("ffmpeg", "FFmpeg"), ("ffprobe", "FFprobe"),
-            ("nvenc_listed", "NVENC capability listed"),
-            ("nvenc_functional", "NVENC functional"), ("checked_at", "Checked at (UTC)"),
+            ("nvenc_listed", "Suporte a NVENC listado"),
+            ("nvenc_functional", "NVENC funcional"), ("checked_at", "Verificado em (UTC)"),
         ):
             value = QLabel("—")
             value.setTextFormat(Qt.PlainText)
             value.setTextInteractionFlags(Qt.TextSelectableByMouse)
             self._form.addRow(title, value)
             self._values[key] = value
-        self.refresh_button = QPushButton("Refresh")
+        self.refresh_button = QPushButton("Atualizar")
         self.refresh_button.clicked.connect(self.request_refresh.emit)
         layout.addWidget(self.refresh_button)
-        self.export_button = QPushButton("Export privacy-safe JSON")
+        self.export_button = QPushButton("Exportar JSON sem dados sensíveis")
         self.export_button.clicked.connect(self._export)
         self.export_button.setEnabled(False)
         layout.addWidget(self.export_button)
@@ -172,28 +187,32 @@ class HealthPanel(QWidget):
         for key, label in self._values.items():
             value = self._snapshot.get(key)
             if key == "monitor_folders" and isinstance(value, dict):
-                text = f"{value.get('available', 0)} available / {value.get('configured', 0)} configured"
+                text = f"{value.get('available', 0)} disponíveis / {value.get('configured', 0)} configuradas"
                 paths = snapshot.get("unavailable_local") or []
                 if paths:
-                    text += f" · {len(paths)} unavailable (hover for paths)"
+                    text += f" · {len(paths)} indisponíveis (passe o mouse)"
                 label.setToolTip("\n".join(paths))
             elif key == "disk_available" and isinstance(value, int):
                 text = f"{value / (1024 ** 3):.1f} GiB"
             elif value is None:
                 text = "—"
+            elif key == "connection":
+                text = _CONNECTION_PT.get(str(value), str(value))
+            elif key == "state":
+                text = _STATE_PT.get(str(value), str(value))
             elif key == "flood_wait_seconds":
-                text = f"{value} s remaining" if value else "No active rate limit"
+                text = f"{value} s restantes" if value else "Sem limite ativo"
             elif key == "next_retry_seconds":
-                text = f"In {value} s" if value else "Due now (subject to monitoring and connection)"
+                text = f"Em {value} s" if value else "Pronta agora (sujeita ao monitoramento e conexão)"
             elif isinstance(value, bool):
-                text = "Available" if value else "Unavailable"
+                text = "Disponível" if value else "Indisponível"
             else:
                 text = str(value)
             label.setText(text)
 
     def _export(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
-            self, "Export health report", "health-report.json", "JSON (*.json)",
+            self, "Exportar diagnóstico de saúde", "health-report.json", "JSON (*.json)",
             options=QFileDialog.Option.DontUseNativeDialog,
         )
         if path:
@@ -201,4 +220,4 @@ class HealthPanel(QWidget):
             data = (json.dumps(self._snapshot, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
             if not output.open(QIODevice.WriteOnly) or output.write(data) != len(data) or not output.commit():
                 output.cancelWriting()
-                QMessageBox.warning(self, "Health report not saved", "Check write permissions and available disk space.")
+                QMessageBox.warning(self, "Relatório não salvo", "Verifique as permissões de escrita e o espaço em disco.")

@@ -36,25 +36,25 @@ class TestTrayAndApp(unittest.TestCase):
         self.assertIsNotNone(tray.menu)
 
         actions = [a.text() for a in tray.menu.actions() if a.text()]
-        self.assertIn("Open Dashboard", actions)
-        self.assertIn("Settings...", actions)
-        self.assertIn("Quit tgupsend", actions)
+        self.assertIn("Abrir Painel", actions)
+        self.assertIn("Configurações...", actions)
+        self.assertIn("Sair do tgupsend", actions)
 
     def test_tray_state_updates(self):
         tray = self.make_tray()
 
         tray.set_engine_state(is_running=False, is_paused=False)
-        self.assertEqual(tray.action_status.text(), "Status: Stopped")
+        self.assertEqual(tray.action_status.text(), "Status: Parado")
         self.assertFalse(tray.action_pause.isEnabled())
 
         tray.set_engine_state(is_running=True, is_paused=False)
-        self.assertEqual(tray.action_status.text(), "Status: Running")
+        self.assertEqual(tray.action_status.text(), "Status: Em execução")
         self.assertTrue(tray.action_pause.isEnabled())
-        self.assertEqual(tray.action_pause.text(), "Pause Uploads")
+        self.assertEqual(tray.action_pause.text(), "Pausar Envios")
 
         tray.set_engine_state(is_running=True, is_paused=True)
-        self.assertEqual(tray.action_status.text(), "Status: Paused")
-        self.assertEqual(tray.action_pause.text(), "Resume Uploads")
+        self.assertEqual(tray.action_status.text(), "Status: Pausado")
+        self.assertEqual(tray.action_pause.text(), "Retomar Envios")
 
 
 if __name__ == "__main__":

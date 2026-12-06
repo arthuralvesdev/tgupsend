@@ -53,7 +53,7 @@ class TestSettingsDialog(unittest.TestCase):
 
     def test_upload_order_selection_survives_save_and_reopen(self):
         self.dialog.show()
-        self.dialog.combo_upload_order.setCurrentText("Sequential by folder")
+        self.dialog.combo_upload_order.setCurrentText("Sequencial por pasta")
         saved = []
         self.dialog.config_saved.connect(saved.append)
         with patch("tgupsend.gui.settings_dialog.set_autostart"):
@@ -61,7 +61,7 @@ class TestSettingsDialog(unittest.TestCase):
         self.assertEqual(saved[0]["upload_order"], "folder")
         running = SettingsDialog(saved[0], upload_order_locked=True)
         self.addCleanup(running.close)
-        self.assertEqual(running.combo_upload_order.currentText(), "Sequential by folder")
+        self.assertEqual(running.combo_upload_order.currentText(), "Sequencial por pasta")
         self.assertFalse(running.combo_upload_order.isEnabled())
 
     def test_dialog_field_mutation(self):

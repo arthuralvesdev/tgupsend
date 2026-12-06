@@ -162,7 +162,7 @@ class EngineWorker(QObject):
             self.queue_page_ready.emit(token, rows, total, snapshot, "")
         except Exception:
             logger.exception("Desktop could not read the queue page")
-            self.queue_page_ready.emit(token, [], 0, {}, "Could not read the queue. See Live Logs.")
+            self.queue_page_ready.emit(token, [], 0, {}, "Não foi possível ler a fila. Veja os Logs ao Vivo.")
 
     def refresh_recovery(self, token: int, category: str, offset: int, archive: bool) -> None:
         self._submit(self._read_recovery, token, category, offset, archive)
@@ -226,7 +226,7 @@ class EngineWorker(QObject):
             self.batch_retry_finished.emit(len(applied), len(job_ids), "")
         except Exception:
             logger.exception("Desktop could not retry selected jobs")
-            self.batch_retry_finished.emit(0, len(job_ids), "Could not retry jobs. Check profile ownership and Live Logs.")
+            self.batch_retry_finished.emit(0, len(job_ids), "Não foi possível reenviar os itens. Verifique o perfil e os Logs ao Vivo.")
 
     def refresh_history(self, token: int, offset: int, text: str, folder: str, start: str, end: str) -> None:
         self._submit(self._read_history, token, offset, text, folder, start, end)
@@ -239,14 +239,14 @@ class EngineWorker(QObject):
         try:
             if clear and os.path.isfile(path):
                 if self._engine is not None and self._engine.is_running():
-                    raise RuntimeError("Stop monitoring before clearing history")
+                    raise RuntimeError("Pare o monitoramento antes de limpar o histórico")
                 with InstallationLock(path, self.cfg["telegram_session_name"]):
                     SentFilesDB(path).clear()
             records, total, count = read_history_page(path, self.cfg, offset, text, folder, start, end)
             self.history_updated.emit(token, records, total, count, offset, "")
         except Exception:
             logger.exception("Desktop could not update sent history")
-            self.history_updated.emit(token, [], 0, -1, offset, "Could not read or update history. See Live Logs.")
+            self.history_updated.emit(token, [], 0, -1, offset, "Não foi possível ler ou atualizar o histórico. Veja os Logs ao Vivo.")
 
     def refresh_health(self, live: dict) -> None:
         if not self._closed:

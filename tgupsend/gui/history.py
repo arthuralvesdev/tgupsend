@@ -115,8 +115,8 @@ def read_history_page(
             path = row["file_path"] or ""
             mid = row["message_id"]
             mid = mid if type(mid) is int and mid > 0 else None
-            status = ("legacy" if row["is_legacy"] else
-                      "confirmed" if mid else "no matching receipt")
+            status = ("legado" if row["is_legacy"] else
+                      "confirmado" if mid else "sem recibo correspondente")
             record = {
                 "path": path, "folder": str(Path(path).parent), "sent_at": row["sent_at"] or "",
                 "status": status, "message_id": mid, "message_link": None,
@@ -149,24 +149,24 @@ class HistoryPanel(QWidget):
         super().__init__(parent)
         self.offset = 0
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Search filename or path")
+        self.search.setPlaceholderText("Buscar nome do arquivo ou caminho")
         self.folder = QLineEdit()
-        self.folder.setPlaceholderText("Folder path")
+        self.folder.setPlaceholderText("Caminho da pasta")
         self.from_date = QDateEdit()
         self.from_date.setCalendarPopup(True)
         self.from_date.setDisplayFormat("yyyy-MM-dd")
         self.to_date = QDateEdit()
         self.to_date.setCalendarPopup(True)
         self.to_date.setDisplayFormat("yyyy-MM-dd")
-        self.from_date.setSpecialValueText("From date")
-        self.from_date.setAccessibleName("History from date")
-        self.to_date.setSpecialValueText("To date")
-        self.to_date.setAccessibleName("History to date")
+        self.from_date.setSpecialValueText("Data inicial")
+        self.from_date.setAccessibleName("Data inicial do histórico")
+        self.to_date.setSpecialValueText("Data final")
+        self.to_date.setAccessibleName("Data final do histórico")
         self.from_date.setDate(self.from_date.minimumDate())
         self.to_date.setDate(self.to_date.minimumDate())
         self.table = QTableWidget(0, 5)
         self.table.setItemDelegateForColumn(4, _MessageLink(self.table))
-        self.table.setHorizontalHeaderLabels(["Sent At", "Filename", "Full Path", "Status", "Message"])
+        self.table.setHorizontalHeaderLabels(["Enviado em", "Arquivo", "Caminho Completo", "Status", "Mensagem"])
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setShowGrid(False)
         self.table.setWordWrap(False)
@@ -179,13 +179,13 @@ class HistoryPanel(QWidget):
         header.setSectionResizeMode(2, QHeaderView.Stretch)
         for column, width in ((0, 171), (1, 210), (3, 155), (4, 117)):
             self.table.setColumnWidth(column, width)
-        self.refresh_button = QPushButton("Refresh")
-        self.clear_button = QPushButton("Clear History")
-        self.previous_button = QPushButton("Previous")
-        self.next_button = QPushButton("Next")
+        self.refresh_button = QPushButton("Atualizar")
+        self.clear_button = QPushButton("Limpar Histórico")
+        self.previous_button = QPushButton("Anterior")
+        self.next_button = QPushButton("Próxima")
         self.previous_button.setEnabled(False)
         self.next_button.setEnabled(False)
-        self.count_label = QLabel("0 records")
+        self.count_label = QLabel("0 registros")
         filters = QHBoxLayout()
         for widget in (self.search, self.folder, self.from_date, self.to_date):
             filters.addWidget(widget)
@@ -247,8 +247,8 @@ class HistoryPanel(QWidget):
                 item.setToolTip(item.text())
                 if column == 4 and record.get("message_link"):
                     item.setData(Qt.UserRole, record["message_link"])
-                    item.setToolTip("Open confirmed message in Telegram")
+                    item.setToolTip("Abrir mensagem confirmada no Telegram")
                 self.table.setItem(row, column, item)
-        self.count_label.setText(f"{total} matching / {history_total} total")
+        self.count_label.setText(f"{total} encontrados / {history_total} no total")
         self.previous_button.setEnabled(self.offset > 0)
         self.next_button.setEnabled(self.offset + len(records) < total)
