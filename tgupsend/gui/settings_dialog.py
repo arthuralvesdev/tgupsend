@@ -9,7 +9,7 @@ import os
 from threading import Thread
 from typing import Dict, Any, Optional
 
-from PySide6.QtCore import Qt, Signal, Slot
+from PySide6.QtCore import QSignalBlocker, Qt, Signal, Slot
 from PySide6.QtWidgets import (
     QBoxLayout,
     QDialog,
@@ -32,16 +32,19 @@ from PySide6.QtWidgets import (
 )
 from telethon.sessions import MemorySession
 
-from tgupsend.core.config import DEFAULT_CONFIG, get_configured_watch_folders, register_log_secrets, validate_config
+from tgupsend.core.config import DEFAULT_CONFIG, THEMES, get_configured_watch_folders, register_log_secrets, validate_config
 from tgupsend.core.client import TelegramMTProtoBot
 from tgupsend.core.autostart import set_autostart, is_autostart_enabled
-from tgupsend.gui.studio import CORAL, GREEN, PRIMARY, icon, mono
+from tgupsend.gui.studio import CORAL, GREEN, PRIMARY, IconLabel, set_tone, ui_font
+
+UPLOAD_ORDER_LABELS = {"folder": "Sequential by folder", "random": "Random"}
 
 
 class SettingsDialog(QDialog):
     """Configuration management dialog with connection test capability."""
 
     config_saved = Signal(dict)
+    theme_changed = Signal(str)
     _connection_test_finished = Signal(bool)
 
     def __init__(
@@ -50,6 +53,7 @@ class SettingsDialog(QDialog):
         parent: Optional[QWidget] = None,
         *,
         profile_dir: Optional[str] = None,
+        upload_order_locked: bool = False,
     ):
         super().__init__(parent)
         self.setWindowTitle("tgupsend — Settings")
@@ -65,7 +69,11 @@ class SettingsDialog(QDialog):
         self._initial_cfg = dict(self.cfg)
         self._init_ui()
         self._load_values()
+        if upload_order_locked:
+            self.combo_upload_order.setEnabled(False)
+            self.combo_upload_order.setToolTip("Stop monitoring before changing the upload order.")
         self._connection_test_finished.connect(self._on_connection_test_finished)
+        self.combo_theme.currentIndexChanged.connect(lambda: self.theme_changed.emit(self.combo_theme.currentData()))
 
     def _init_ui(self) -> None:
         main_layout = QVBoxLayout(self)
@@ -109,6 +117,13 @@ class SettingsDialog(QDialog):
         cards = QVBoxLayout(content)
         cards.setContentsMargins(0, 0, 0, 0)
         cards.setSpacing(14)
+        appearance = self._make_card("Appearance", "Theme changes apply immediately and are saved to this profile.", "settings")
+        self.combo_theme = QComboBox()
+        for key, label in THEMES.items():
+            self.combo_theme.addItem(label, key)
+        appearance.form.addRow("Theme:", self.combo_theme)
+        cards.addWidget(appearance)
+
 
         self.tab_telegram = self._make_card("Telegram MTProto Session", "Bot credentials and default upload destination.", "send")
         self._setup_telegram_tab()
@@ -119,7 +134,7 @@ class SettingsDialog(QDialog):
         self.tab_performance = self._make_card("Video Compression (FFmpeg)", "Transcoding rules applied before upload.", "movie", GREEN)
         self._setup_performance_tab()
         self._policy_layout.addWidget(self.tab_performance, 1)
-        self.tab_upload = self._make_card("Upload & Retry Policy", "Concurrency and source file stability.", "upload")
+        self.tab_upload = self._make_card("Upload & Retry Policy", "Upload order and source file stability.", "upload")
         self._setup_upload_tab()
         self._policy_layout.addWidget(self.tab_upload, 1)
         cards.addLayout(self._policy_layout)
@@ -144,9 +159,7 @@ class SettingsDialog(QDialog):
         layout.setContentsMargins(18, 16, 18, 18)
         layout.setSpacing(12)
         title_row = QHBoxLayout()
-        mark = QLabel()
-        mark.setPixmap(icon(symbol, color).pixmap(20))
-        title_row.addWidget(mark)
+        title_row.addWidget(IconLabel(symbol, color, 20))
         heading = QLabel(title)
         heading.setObjectName("studioTitle")
         title_row.addWidget(heading, 1)
@@ -192,16 +205,16 @@ class SettingsDialog(QDialog):
         field(1, 0, "BOT TOKEN", self.input_bot_token, token_row)
         self.input_chat_id = QLineEdit()
         self.input_chat_id.setPlaceholderText("-1001234567890")
-        self.input_chat_id.setFont(mono())
+        self.input_chat_id.setFont(ui_font())
         field(1, 1, "DEFAULT CHAT / CHANNEL", self.input_chat_id)
         self.input_api_id = QLineEdit()
         self.input_api_id.setPlaceholderText("Numeric API ID from my.telegram.org")
-        self.input_api_id.setFont(mono())
+        self.input_api_id.setFont(ui_font())
         field(0, 0, "API ID", self.input_api_id)
         self.input_api_hash = QLineEdit()
         self.input_api_hash.setPlaceholderText("Alphanumeric API Hash")
         self.input_api_hash.setEchoMode(QLineEdit.Password)
-        self.input_api_hash.setFont(mono())
+        self.input_api_hash.setFont(ui_font())
         field(0, 1, "API HASH", self.input_api_hash)
         self.input_session_name = QLineEdit()
         self.input_session_name.setPlaceholderText("telegram_uploader")
@@ -263,10 +276,18 @@ class SettingsDialog(QDialog):
             f"Effective upload cap: {cap} MiB (Telegram maximum: {telegram_cap} MiB). "
             "Videos above the effective cap are compressed; the target must be lower than the cap."
         )
-        self.lbl_size_limit.setStyleSheet("" if valid else f"color: {CORAL};")
+        set_tone(self.lbl_size_limit, None if valid else CORAL)
 
     def _setup_upload_tab(self) -> None:
         layout = self.tab_upload.form
+        self.combo_upload_order = QComboBox()
+        for mode, label in UPLOAD_ORDER_LABELS.items():
+            self.combo_upload_order.addItem(label, mode)
+        layout.addRow("Upload Order:", self.combo_upload_order)
+        order_help = QLabel("Sequential: finish one folder before the next. Random: pick from all ready files.")
+        order_help.setWordWrap(True)
+        order_help.setObjectName("studioMuted")
+        layout.addRow(order_help)
         self.spin_delay = QDoubleSpinBox()
         self.spin_delay.setRange(0.0, 30.0)
         self.spin_delay.setSingleStep(0.5)
@@ -293,11 +314,17 @@ class SettingsDialog(QDialog):
         self.chk_start_minimized = QCheckBox("Start minimized to system tray")
         layout.addRow("Tray Behavior:", self.chk_start_minimized)
 
+    def set_saved_theme(self, theme: str) -> None:
+        self.cfg["theme"] = self._initial_cfg["theme"] = theme
+        with QSignalBlocker(self.combo_theme):
+            self.combo_theme.setCurrentIndex(self.combo_theme.findData(theme))
+
     def _discard_changes(self) -> None:
         self.cfg = dict(self._initial_cfg)
         self._load_values()
 
     def _load_values(self) -> None:
+        self.combo_theme.setCurrentIndex(self.combo_theme.findData(self.cfg["theme"]))
         self.input_bot_token.setText(str(self.cfg.get("bot_token", "")))
         self.input_chat_id.setText(str(self.cfg.get("chat_id", "")))
         self.input_api_id.setText(str(self.cfg.get("telegram_api_id", "")))
@@ -320,6 +347,10 @@ class SettingsDialog(QDialog):
         self.spin_target_mb.setValue(int(float(self.cfg.get("target_size_mb", 1900))))
 
         self.chk_split_oversize.setChecked(bool(self.cfg.get("split_oversize", False)))
+        order_index = self.combo_upload_order.findData(self.cfg["upload_order"])
+        if order_index < 0:
+            order_index = self.combo_upload_order.findData(DEFAULT_CONFIG["upload_order"])
+        self.combo_upload_order.setCurrentIndex(order_index)
         self.spin_delay.setValue(float(self.cfg.get("delay_between_uploads", 1.0)))
         self.spin_stable_secs.setValue(float(self.cfg.get("file_stable_seconds", 10.0)))
         self.spin_stable_checks.setValue(int(self.cfg.get("file_stable_checks", 3)))
@@ -346,6 +377,7 @@ class SettingsDialog(QDialog):
             "max_file_size_mb": float(self.spin_max_mb.value()),
             "target_size_mb": float(self.spin_target_mb.value()),
             "split_oversize": self.chk_split_oversize.isChecked(),
+            "upload_order": self.combo_upload_order.currentData(),
             "delay_between_uploads": float(self.spin_delay.value()),
             "file_stable_seconds": float(self.spin_stable_secs.value()),
             "file_stable_checks": int(self.spin_stable_checks.value()),
@@ -367,7 +399,10 @@ class SettingsDialog(QDialog):
         existing = [p.strip() for p in self.input_watch_folder.text().split(";") if p.strip()]
         paths = [os.path.normcase(os.path.abspath(os.path.join(self.profile_dir, path))) for path in existing]
         start_dir = paths[0] if paths and os.path.isdir(paths[0]) else self.profile_dir
-        selected = QFileDialog.getExistingDirectory(self, "Select Folder to Monitor", start_dir)
+        selected = QFileDialog.getExistingDirectory(
+            self, "Select Folder to Monitor", start_dir,
+            QFileDialog.Option.ShowDirsOnly | QFileDialog.Option.DontUseNativeDialog,
+        )
         if selected:
             absolute = os.path.abspath(selected)
             if os.path.normcase(absolute) not in paths:
@@ -413,7 +448,7 @@ class SettingsDialog(QDialog):
     @Slot(bool)
     def _on_connection_test_finished(self, success: bool) -> None:
         self.lbl_conn_result.setText("Connected successfully." if success else "Connection failed.")
-        self.lbl_conn_result.setStyleSheet(f"color: {GREEN if success else CORAL};")
+        set_tone(self.lbl_conn_result, GREEN if success else CORAL)
         self.btn_test_conn.setEnabled(True)
 
     def _on_save(self) -> None:

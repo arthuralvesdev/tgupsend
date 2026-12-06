@@ -2,16 +2,17 @@
 
 ## Discovery and delivery
 
-Watchdog events nominate supported paths; startup and periodic recursive scans recover missed events and discover new work. Discovery and delivery run independently: a slow source, transcode or transfer does not stop discovery from writing jobs to SQLite. The sender handles one job at a time. Desktop and CLI share the same engine, queue and Telethon transport; OS locks prevent another uploader from opening the same database or Telethon session for delivery.
+Watchdog events nominate supported paths; startup and periodic scans recover missed events. The initial scan records file size, modification time and encoding eligibility in SQLite before either queue starts. One encoding worker prepares oversized videos in order, without waiting for uploads, upload delays or Telegram connectivity. One delivery worker sends direct files and validated encoded files. Random mode picks among due files available to upload; sequential mode preserves queue order in the current directory and waits until its queued jobs are confirmed or cancelled before advancing. Encoding can still prepare files in later directories. Desktop and CLI share this engine; OS locks prevent two uploaders from using the same queue or Telethon session.
 
 ```mermaid
 flowchart LR
     Events[Watchdog events] --> Scan[Discovery]
     Sweep[Startup and periodic scans] --> Scan
     Scan --> Queue[(SQLite WAL: history, jobs, parts)]
-    Queue --> Sender[One delivery worker]
-    Sender --> Media[Source checks and optional FFmpeg]
-    Media --> Upload[Telethon serial file upload]
+    Queue -->|Oversized videos| Encode[Serial FFmpeg worker]
+    Encode -->|Validated part manifest| Queue
+    Queue -->|Direct or encoded files| Sender[Serial delivery worker]
+    Sender --> Upload[Telethon serial file upload]
     Upload --> Checkpoint[Persist sending checkpoint]
     Checkpoint --> Send[Final Telegram media RPC]
     Send --> Receipt[Positive Telegram message ID]

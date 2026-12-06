@@ -1,17 +1,52 @@
 """Native Qt presentation tokens for the tgupsend Studio interface."""
-from pathlib import Path
-import sys
 
-from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPainter, QPalette, QPen, QPixmap
-from PySide6.QtWidgets import QLabel, QSizePolicy
+from functools import lru_cache
+from string import Template
 
-PRIMARY = "#89ceff"
-GREEN = "#4edea3"
-AMBER = "#ffb86e"
-CORAL = "#ffb4ab"
-MUTED = "#bec8d2"
-OUTLINE = "#88929b"
+from PySide6.QtCore import QEvent, QPointF, QRect, Qt
+from PySide6.QtGui import QColor, QIcon, QIconEngine, QPainter, QPalette, QPen, QPixmap
+from PySide6.QtWidgets import QApplication, QLabel, QSizePolicy
+
+PRIMARY, GREEN, AMBER, CORAL, MUTED, OUTLINE = "primary", "green", "amber", "coral", "muted", "outline"
+_TONES = (PRIMARY, GREEN, AMBER, CORAL, MUTED, OUTLINE)
+
+_DARK = dict(
+    canvas="#121416", surface="#1a1c1e", inset="#0c0e10", raised="#1e2022",
+    control="#282a2c", hover="#333537", divider="#3e4850", grid="#30383e", badge="#202426",
+    text="#e2e2e5", muted="#bec8d2", outline="#88929b", primary="#89ceff",
+    green="#4edea3", amber="#ffb86e", coral="#ffb4ab", accent="#0ea5e9", encode="#00a572",
+    on_primary="#00344d", selection="#234359", brand="#183142", brand_border="#46677e",
+    danger="#432125", danger_hover="#690005",
+)
+_COLORS = {
+    "dark": _DARK,
+    "dark_oled": _DARK | dict(
+        canvas="#000000", surface="#0e0e0e", inset="#070707", raised="#161616",
+        control="#202020", hover="#292929", divider="#353535", grid="#252525",
+        badge="#141414", brand="#101b22", brand_border="#354653",
+    ),
+    "light": dict(
+        canvas="#f4f6f8", surface="#ffffff", inset="#f8fafc", raised="#edf1f5",
+        control="#e8edf2", hover="#dbe5ed", divider="#a2b0bd", grid="#dce3e9", badge="#e8edf2",
+        text="#1b242c", muted="#465767", outline="#526170", primary="#005e8c",
+        green="#006544", amber="#854600", coral="#a52229", accent="#006c9c", encode="#008057",
+        on_primary="#ffffff", selection="#d4e9f6", brand="#e2f2fc", brand_border="#90acbc",
+        danger="#fce7e7", danger_hover="#f8d2d2",
+    ),
+}
+
+
+def theme_color(role):
+    return QColor(_COLORS[QApplication.instance().property("studioTheme") or "dark"][role])
+
+
+def set_tone(label, role):
+    if label.property("tone") != role:
+        label.setProperty("tone", role)
+        style = label.style()
+        style.unpolish(label)
+        style.polish(label)
+        label.update()
 
 
 class ElidedLabel(QLabel):
@@ -39,12 +74,60 @@ class ElidedLabel(QLabel):
         super().resizeEvent(event)
         self._elide()
 
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.FontChange:
+            self._elide()
+
     def _elide(self):
         super().setText(self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideMiddle, self.contentsRect().width()))
 
 
+class _StudioIcon(QIconEngine):
+    def __init__(self, kind, role):
+        super().__init__()
+        self.kind, self.role = kind, role
+
+    def clone(self):
+        return _StudioIcon(self.kind, self.role)
+
+    def paint(self, painter, rect, mode, state):
+        role = OUTLINE if mode == QIcon.Mode.Disabled else self.role
+        painter.drawPixmap(rect, _icon_pixmap(self.kind, theme_color(role).name()))
+
+    def pixmap(self, size, mode, state):
+        pixmap = QPixmap(size)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        self.paint(painter, pixmap.rect(), mode, state)
+        painter.end()
+        return pixmap
+
+
 def icon(kind, color=PRIMARY):
-    """Small vector line icons, rendered locally without a remote icon font."""
+    return QIcon(_StudioIcon(kind, color))
+
+
+class IconLabel(QLabel):
+    """Paint the current theme's icon instead of retaining a colored pixmap."""
+
+    def __init__(self, kind, color=PRIMARY, size=18):
+        super().__init__()
+        self._icon = icon(kind, color)
+        self._size = size
+        self.setFixedSize(size, size)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        rect = QRect(0, 0, self._size, self._size)
+        rect.moveCenter(self.rect().center())
+        painter = QPainter(self)
+        self._icon.paint(painter, rect)
+        painter.end()
+
+
+@lru_cache(maxsize=96)
+def _icon_pixmap(kind, color):
     lines = {
         "send": [[(3, 3), (17, 10), (3, 17), (6, 10), (3, 3)], [(6, 10), (17, 10)]],
         "upload": [[(3, 13), (2, 10), (4, 7), (7, 7), (9, 4), (13, 4), (16, 7), (18, 9), (18, 13), (15, 15), (13, 15)], [(6, 15), (4, 15), (3, 13)], [(10, 17), (10, 9)], [(7, 12), (10, 9), (13, 12)]],
@@ -71,82 +154,111 @@ def icon(kind, color=PRIMARY):
         for a, b in zip(line, line[1:]):
             painter.drawLine(QPointF(*a), QPointF(*b))
     painter.end()
-    return QIcon(pix)
+    return pix
 
 
-def mono(size=12):
-    font = QFont("Space Mono")
-    font.setPixelSize(size)
-    font.setStyleHint(QFont.StyleHint.Monospace)
+def ui_font(size=12):
+    """Scale a Studio size relative to the platform's normal body font (13)."""
+    font = QApplication.font()
+    if font.pointSizeF() > 0:
+        font.setPointSizeF(font.pointSizeF() * size / 13)
+    else:
+        font.setPixelSize(max(1, round(font.pixelSize() * size / 13)))
     return font
 
 
-def apply_theme(app):
-    app.setStyle("Fusion")
-    palette = app.palette()
-    for role, color in (
-        (QPalette.Window, "#121416"), (QPalette.WindowText, "#e2e2e5"),
-        (QPalette.Base, "#0c0e10"), (QPalette.AlternateBase, "#1e2022"),
-        (QPalette.Text, "#e2e2e5"), (QPalette.Button, "#282a2c"),
-        (QPalette.ButtonText, "#e2e2e5"), (QPalette.PlaceholderText, OUTLINE),
-        (QPalette.Highlight, "#234359"), (QPalette.HighlightedText, "#e2e2e5"),
+def _font_size(size):
+    font = ui_font(size)
+    return f"{font.pointSizeF():.3f}pt" if font.pointSizeF() > 0 else f"{font.pixelSize()}px"
+
+
+def apply_theme(app, theme="dark"):
+    if app.property("studioTheme") == theme:
+        return
+    if app.property("studioTheme") is None:
+        app.setStyle("Fusion")
+    colors = _COLORS[theme]
+    app.setProperty("studioTheme", theme)
+    palette = app.style().standardPalette()
+    for role, token in (
+        (QPalette.Window, "canvas"), (QPalette.WindowText, "text"),
+        (QPalette.Base, "inset"), (QPalette.AlternateBase, "raised"),
+        (QPalette.Text, "text"), (QPalette.Button, "control"), (QPalette.ButtonText, "text"),
+        (QPalette.PlaceholderText, "outline"), (QPalette.Highlight, "selection"),
+        (QPalette.HighlightedText, "text"), (QPalette.ToolTipBase, "control"),
+        (QPalette.ToolTipText, "text"), (QPalette.Link, PRIMARY),
+        (QPalette.Light, "hover"), (QPalette.Midlight, "control"), (QPalette.Mid, "divider"),
+        (QPalette.Dark, "grid"), (QPalette.Shadow, "canvas"),
+        (QPalette.BrightText, "coral"),
     ):
-        palette.setColor(role, QColor(color))
+        palette.setColor(role, QColor(colors[token]))
+    for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText):
+        palette.setColor(QPalette.Disabled, role, QColor(colors["outline"]))
     app.setPalette(palette)
-    root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2])) / "assets" / "fonts"
-    for path in sorted(root.glob("*.ttf")):
-        QFontDatabase.addApplicationFont(str(path))
-    font = QFont("Geist")
-    font.setPixelSize(13)
-    app.setFont(font)
-    app.setStyleSheet(STYLES)
+    tones = "\n".join(
+        f'QLabel[tone="{tone}"], QLabel#studioMuted[tone="{tone}"] {{ color: {colors[tone]}; }}'
+        f'QLabel#studioStatus[tone="{tone}"] {{ color: {colors[tone]}; border-color: {colors[tone]}; }}'
+        for tone in _TONES
+    )
+    app.setStyleSheet(_STYLES.substitute(colors) + tones + f"""
+QLabel#studioBrand {{ font-size: {_font_size(16)}; }}
+QLabel#studioHeading {{ font-size: {_font_size(22)}; }}
+QLabel#studioTitle {{ font-size: {_font_size(14)}; }}
+QLabel#studioMuted {{ font-size: {_font_size(12)}; }}
+QLabel#studioLabel, QHeaderView::section {{ font-size: {_font_size(11)}; }}
+""")
 
 
-STYLES = """
-QWidget { color: #e2e2e5; }
-QMainWindow, QDialog, QWidget#studioCanvas { background: #121416; }
-QFrame#studioHeader, QStatusBar { background: #1a1c1e; }
-QFrame#studioHeader { border-bottom: 1px solid #3e4850; }
-QStatusBar { border-top: 1px solid #3e4850; padding: 4px 16px; }
+_STYLES = Template("""
+QMainWindow, QWidget#studioCanvas { background: $canvas; }
+QDialog, QFrame#studioHeader, QStatusBar { background: $surface; }
+QFrame#studioHeader { border-bottom: 1px solid $divider; }
+QStatusBar { border-top: 1px solid $divider; padding: 4px 16px; }
 QStatusBar::item { border: none; }
-#studioCard { background: #1a1c1e; border: 1px solid #3e4850; border-radius: 6px; }
-#studioInset { background: #0c0e10; border: 1px solid #3e4850; border-radius: 6px; }
+#studioCard { background: $surface; border: 1px solid $divider; border-radius: 6px; }
+#studioInset { background: $inset; border: 1px solid $divider; border-radius: 6px; }
 #studioCard QLabel, #studioInset QLabel { background: transparent; border: none; }
-QLabel#studioBrand { font-family: 'Space Grotesk'; font-size: 16px; font-weight: 600; }
-QLabel#studioHeading { font-family: 'Space Grotesk'; font-size: 22px; font-weight: 600; }
-QLabel#studioTitle { font-size: 14px; font-weight: 600; }
-QLabel#studioMuted { color: #bec8d2; font-size: 12px; }
-QLabel#studioLabel { color: #88929b; font-size: 11px; }
-QFrame#studioDivider { background: #3e4850; }
-QPushButton { background: #282a2c; color: #e2e2e5; border: 1px solid #3e4850; border-radius: 6px; padding: 7px 12px; font-weight: 500; }
-QPushButton:hover { background: #333537; }
-QPushButton:focus { border-color: #89ceff; }
-QPushButton:pressed { background: #1e2022; }
-QPushButton[primary="true"] { background: #89ceff; color: #00344d; border-color: #89ceff; }
-QPushButton[primary="true"]:hover { background: #0ea5e9; }
-QPushButton[danger="true"]:enabled { background: #432125; color: #ffb4ab; }
-QPushButton[danger="true"]:enabled:hover { background: #690005; }
-QPushButton:disabled, QPushButton[primary="true"]:disabled { background: #1e2022; color: #88929b; border-color: #3e4850; }
-QTabWidget::pane { border: none; border-top: 1px solid #3e4850; }
-QTabBar::tab { background: #121416; color: #bec8d2; border-bottom: 2px solid transparent; padding: 8px 15px; }
-QTabBar::tab:selected { color: #89ceff; border-color: #89ceff; }
-QTabBar::tab:hover { color: #e2e2e5; }
-QTableWidget { background: #1a1c1e; border: 1px solid #3e4850; border-radius: 6px; gridline-color: #3e4850; selection-background-color: #282a2c; selection-color: #e2e2e5; outline: 0; }
-QTableWidget::item { padding: 3px 14px; border-bottom: 1px solid #30383e; }
-QTableWidget::item:hover { background: #1e2022; }
-QTableWidget::item:selected { background: #282a2c; }
-QHeaderView::section { background: #1e2022; color: #bec8d2; border: none; border-bottom: 1px solid #3e4850; padding: 8px 14px; font-size: 11px; }
-QProgressBar { border: none; border-radius: 4px; background: #0c0e10; min-height: 8px; max-height: 8px; }
-QProgressBar::chunk { background: #0ea5e9; border-radius: 4px; }
-QProgressBar#studioEncodeProgress::chunk { background: #00a572; }
-QPlainTextEdit, QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox { background: #0c0e10; border: 1px solid #3e4850; border-radius: 6px; padding: 6px 9px; selection-background-color: #0ea5e9; selection-color: #00344d; }
-QPlainTextEdit:focus, QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus { border-color: #89ceff; }
+QLabel#studioMark { background: $brand; border: 1px solid $brand_border; border-radius: 5px; }
+QLabel#studioStatus { background: $badge; border: 1px solid $divider; border-radius: 4px; padding: 4px 8px; font-weight: 600; }
+QLabel#studioBrand, QLabel#studioHeading, QLabel#studioTitle { font-weight: 600; }
+QLabel#studioMuted { color: $muted; }
+QLabel#studioLabel { color: $outline; }
+QFrame#studioDivider { background: $divider; }
+QPushButton { background: $control; color: $text; border: 1px solid $divider; border-radius: 6px; padding: 7px 12px; font-weight: 500; }
+QPushButton:hover { background: $hover; }
+QPushButton:pressed { background: $raised; }
+QPushButton[primary="true"] { background: $primary; color: $on_primary; border-color: $primary; }
+QPushButton[primary="true"]:hover, QPushButton[primary="true"]:pressed { background: $accent; }
+QPushButton[danger="true"]:enabled { background: $danger; color: $coral; }
+QPushButton[danger="true"]:enabled:hover { background: $danger_hover; }
+QPushButton:focus, QPushButton[primary="true"]:focus { border: 1px solid $primary; }
+QPushButton[primary="true"]:focus { border-color: $on_primary; }
+QPushButton:disabled, QPushButton[primary="true"]:disabled { background: $raised; color: $outline; border-color: $divider; }
+QTabWidget::pane { border: none; border-top: 1px solid $divider; }
+QTabBar::tab { background: $canvas; color: $muted; border-bottom: 2px solid transparent; padding: 8px 15px; }
+QTabBar::tab:hover { color: $text; }
+QTabBar::tab:selected { color: $primary; border-color: $primary; }
+QAbstractItemView { background: $surface; alternate-background-color: $raised; selection-background-color: $selection; selection-color: $text; }
+QTableWidget { border: 1px solid $divider; border-radius: 6px; gridline-color: $divider; outline: 0; }
+QTableWidget::item { padding: 3px 14px; border-bottom: 1px solid $grid; }
+QTableWidget::item:hover:!selected { background: $raised; }
+QHeaderView::section { background: $raised; color: $muted; border: none; border-bottom: 1px solid $divider; padding: 8px 14px; }
+QProgressBar { border: none; border-radius: 4px; background: $inset; min-height: 8px; max-height: 8px; }
+QProgressBar::chunk { background: $accent; border-radius: 4px; }
+QProgressBar#studioEncodeProgress::chunk { background: $encode; }
+QPlainTextEdit, QLineEdit, QAbstractSpinBox, QComboBox { background: $inset; border: 1px solid $divider; border-radius: 6px; padding: 6px 9px; selection-background-color: $selection; selection-color: $text; }
+QPlainTextEdit:focus, QLineEdit:focus, QAbstractSpinBox:focus, QComboBox:focus { border-color: $primary; }
+QLineEdit:disabled, QAbstractSpinBox:disabled, QComboBox:disabled { background: $raised; color: $outline; }
 QPlainTextEdit#studioJobActivity { border: none; padding: 0; }
-QComboBox QAbstractItemView, QMenu { background: #1e2022; color: #e2e2e5; selection-background-color: #333537; }
+QComboBox QAbstractItemView, QMenu { background: $raised; }
+QMenu::item:selected { background: $selection; color: $text; }
+QMenu::item:disabled { color: $outline; }
+QMenu::separator { height: 1px; background: $divider; margin: 4px 8px; }
 QScrollArea { background: transparent; border: none; }
-QScrollBar:vertical { width: 10px; background: #121416; margin: 0; }
-QScrollBar:horizontal { height: 10px; background: #121416; margin: 0; }
-QScrollBar::handle { background: #3e4850; border-radius: 4px; min-height: 22px; min-width: 22px; }
+QScrollBar:vertical { width: 10px; background: $canvas; margin: 0; }
+QScrollBar:horizontal { height: 10px; background: $canvas; margin: 0; }
+QScrollBar::handle { background: $divider; border-radius: 4px; min-height: 22px; min-width: 22px; }
+QScrollBar::handle:hover { background: $outline; }
 QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
-QToolTip { background: #282a2c; color: #e2e2e5; border: 1px solid #3e4850; }
-"""
+QToolTip { background: $control; color: $text; border: 1px solid $divider; }
+""")

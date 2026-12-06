@@ -7,13 +7,15 @@ import tempfile
 import time
 import unittest
 import zlib
-from contextlib import closing
+from contextlib import closing, contextmanager
+from itertools import count
 from pathlib import Path
 from threading import Condition, Event
 from unittest.mock import Mock, patch
 
 from tgupsend.core.client import DeliveryError, TelegramMTProtoBot
-from tgupsend.core.compressor import CompressionLimitError, VideoCompressor
+from tgupsend.core.compressor import CompressionError, CompressionLimitError, VideoCompressor
+from tgupsend.core.db import read_recovery_history, read_recovery_page
 from tgupsend.core.engine import UploaderEngine
 from tgupsend.core.events import EventEmitter, EventType
 
@@ -138,7 +140,6 @@ class EngineRecoveryTests(unittest.TestCase):
 
     def test_delayed_retry_does_not_block_another_job(self):
         unstable = self.media("retry.png", pixel_png(4))
-        good = self.media("other/good.png", pixel_png(5))
 
         def send(path, **kwargs):
             if path == unstable:
@@ -148,9 +149,11 @@ class EngineRecoveryTests(unittest.TestCase):
         self.deliver.side_effect = send
         self.enterContext(patch("tgupsend.core.engine.random.uniform", return_value=60))
         engine, await_event, _ = self.engine()
-        self.stage(engine, unstable, good)
+        self.stage(engine, unstable)
 
         retry = await_event(EventType.JOB_CHANGED, path=unstable, state="retry")
+        good = self.media("other/good.png", pixel_png(5))
+        engine.notify_many([good])
         sent = await_event(EventType.JOB_CHANGED, path=good, state="sent")
         self.assertLess(sent.timestamp, retry.get("next_attempt"))
         engine.stop()
@@ -174,7 +177,7 @@ class EngineRecoveryTests(unittest.TestCase):
             return self.receipt(path, **kwargs)
 
         self.deliver.side_effect = send
-        first, await_first, _ = self.engine()
+        first, await_first, _ = self.engine(upload_order="folder")
         self.stage(first, cancelled, waiting)
         self.assertTrue(entered.wait(DEADLINE))
         pending = next(job for job in first.list_jobs() if job.path == waiting)
@@ -292,6 +295,212 @@ class EngineRecoveryTests(unittest.TestCase):
         self.assertEqual([Path(call.args[0]).name for call in self.deliver.call_args_list],
                          ["part-0.mp4", "part-1.mp4", "part-2.mp4"])
 
+    def test_random_can_interleave_folders_instead_of_using_insertion_order(self):
+        first = self.media("a/first.png", pixel_png(26))
+        second = self.media("b/second.png", pixel_png(27))
+        third = self.media("a/third.png", pixel_png(28))
+        engine, await_event, _ = self.engine(upload_order="random")
+        self.assertTrue(engine.connect())
+        connect = engine.db._connect
+        # Give each successive candidate a lower draw, making the shuffle reproducible.
+        scores = count(0, -1)
+
+        @contextmanager
+        def with_fixed_draw(**kwargs):
+            with connect(**kwargs) as conn:
+                conn.create_function("random", 0, lambda: next(scores))
+                yield conn
+
+        self.enterContext(patch.object(engine.db, "_connect", with_fixed_draw))
+        self.assertEqual(engine.notify_many([first, second, third]), 3)
+        engine.start()
+        await_event(EventType.UPLOAD_FINISHED, path=first)
+        engine.stop()
+        self.assertEqual([call.args[0] for call in self.deliver.call_args_list], [third, second, first])
+
+    def test_sequential_finishes_current_folder_in_queue_order_before_next_folder(self):
+        first = self.media("a/z.png", pixel_png(21))
+        other = self.media("b/next.png", pixel_png(22))
+        second = self.media("a/a.png", pixel_png(23))
+        engine, await_event, _ = self.engine(upload_order="folder")
+        self.stage(engine, first, other, second)
+
+        await_event(EventType.UPLOAD_FINISHED, path=other)
+        engine.stop()
+        self.assertEqual([call.args[0] for call in self.deliver.call_args_list], [first, second, other])
+
+    def test_sequential_waits_for_retry_before_advancing_to_next_folder(self):
+        first = self.media("a/retry.png", pixel_png(24))
+        other = self.media("b/next.png", pixel_png(25))
+
+        def send(path, *, before_commit, **kwargs):
+            if path == first and self.deliver.call_count == 1:
+                raise DeliveryError("retry", "Temporary transport failure")
+            return self.receipt(path, before_commit=before_commit)
+
+        self.deliver.side_effect = send
+        self.enterContext(patch("tgupsend.core.engine.random.uniform", return_value=60))
+        engine, await_event, _ = self.engine(upload_order="folder")
+        self.stage(engine, first, other)
+
+        retry = await_event(EventType.JOB_CHANGED, path=first, state="retry")
+        await_event(EventType.QUEUE_STATUS, counts={"retry": 1, "waiting": 1})
+        self.assertTrue(engine.retry_job(retry.get("id")))
+        await_event(EventType.UPLOAD_FINISHED, path=other)
+        engine.stop()
+        self.assertEqual([call.args[0] for call in self.deliver.call_args_list], [first, first, other])
+
+    def test_startup_queues_all_encodes_and_stages_them_without_telegram(self):
+        sources = [self.media(f"{i}/large.mp4", bytes([i]) * 1500) for i in range(3)]
+        photo = self.media("photo.png", pixel_png(29))
+        engine, await_event, events = self.engine(max_file_size_mb=1024 / MIB)
+        attempts = []
+
+        def compress(path, *, work_root, **kwargs):
+            scan = [event for event in events if event.type == EventType.SCAN_FINISHED]
+            self.assertEqual([event.get("pending") for event in scan], [4])
+            attempts.append(path)
+            if len(attempts) == 1:
+                self.assertEqual(len(engine.list_jobs()), 4)
+                raise CompressionLimitError("Invalid source")
+            output = Path(work_root) / f"encoded-{Path(path).parent.name}.mp4"
+            output.write_bytes(b"encoded")
+            return str(output)
+
+        encode = self.enterContext(patch.object(VideoCompressor, "compress", side_effect=compress))
+        self.enterContext(patch.object(VideoCompressor, "get_video_metadata", return_value=None))
+        self.enterContext(patch.object(VideoCompressor, "create_thumbnail", return_value=None))
+        with patch.object(TelegramMTProtoBot, "check_connection", return_value=False):
+            engine.start()
+            await_event(EventType.QUEUE_STATUS, encoding_pending=0, upload_pending=3,
+                        counts={"waiting": 3, "permanent_failure": 1})
+            engine.stop()
+        self.deliver.assert_not_called()
+        self.assertCountEqual(attempts, sources)
+        failed, *prepared = attempts
+        self.assertEqual({job.path: job.state for job in engine.list_jobs()}[failed], "permanent_failure")
+
+        restarted, await_restarted, _ = self.engine(max_file_size_mb=1024 / MIB)
+        restarted.start()
+        for path in [*prepared, photo]:
+            await_restarted(EventType.UPLOAD_FINISHED, path=path)
+        restarted.stop()
+        self.assertEqual(encode.call_count, 3)
+        self.assertCountEqual([Path(call.args[0]).name for call in self.deliver.call_args_list],
+                              [*(f"encoded-{Path(path).parent.name}.mp4" for path in prepared), "photo.png"])
+
+    def test_encoder_advances_while_sequential_delivery_is_busy(self):
+        first = self.media("one/first.mp4", b"a" * 1500)
+        next_video = self.media("two/next.mp4", b"b" * 1500)
+        photo = self.media("one/photo.png", pixel_png(30))
+        unblock_first_encode, unblock_upload = Event(), Event()
+
+        def compress(path, *, work_root, **kwargs):
+            if path == first:
+                self.assertTrue(unblock_first_encode.wait(DEADLINE))
+            else:
+                await_event(EventType.UPLOAD_STARTED, path=first)
+            output = Path(work_root) / f"encoded-{Path(path).name}"
+            output.write_bytes(b"encoded")
+            return str(output)
+
+        def send(path, *, before_commit, **kwargs):
+            if Path(path).name == "encoded-first.mp4":
+                self.assertTrue(unblock_upload.wait(DEADLINE))
+            return self.receipt(path, before_commit=before_commit)
+
+        self.enterContext(patch.object(VideoCompressor, "compress", side_effect=compress))
+        self.enterContext(patch.object(VideoCompressor, "get_video_metadata", return_value=None))
+        self.enterContext(patch.object(VideoCompressor, "create_thumbnail", return_value=None))
+        self.deliver.side_effect = send
+        engine, await_event, _ = self.engine(max_file_size_mb=1024 / MIB, upload_order="folder")
+        self.addCleanup(unblock_first_encode.set)
+        self.addCleanup(unblock_upload.set)
+        self.stage(engine, first, next_video, photo)
+
+        await_event(EventType.QUEUE_STATUS, encoding_pending=1, upload_pending=1,
+                    counts={"compressing": 1, "waiting": 2})
+        self.deliver.assert_not_called()
+        unblock_first_encode.set()
+        await_event(EventType.COMPRESSION_FINISHED, path=next_video)
+        self.deliver.assert_called_once()
+        self.assertEqual({job.path: job.encoding for job in engine.list_jobs()}[next_video], "staged")
+        unblock_upload.set()
+        await_event(EventType.UPLOAD_FINISHED, path=next_video)
+        engine.stop()
+        self.assertEqual([Path(call.args[0]).name for call in self.deliver.call_args_list],
+                         ["encoded-first.mp4", "photo.png", "encoded-next.mp4"])
+
+    def test_small_file_is_sent_while_first_video_encodes_and_second_video_waits(self):
+        first = self.media("first.mp4", b"a" * 1500)
+        finish_first = Event()
+
+        def compress(path, *, work_root, **kwargs):
+            if path == first:
+                self.assertTrue(finish_first.wait(DEADLINE))
+            output = Path(work_root) / f"encoded-{Path(path).name}"
+            output.write_bytes(b"encoded")
+            return str(output)
+
+        encode = self.enterContext(patch.object(VideoCompressor, "compress", side_effect=compress))
+        self.enterContext(patch.object(VideoCompressor, "get_video_metadata", return_value=None))
+        self.enterContext(patch.object(VideoCompressor, "create_thumbnail", return_value=None))
+        engine, await_event, _ = self.engine(max_file_size_mb=1024 / MIB)
+        self.addCleanup(finish_first.set)
+        self.stage(engine, first)
+
+        await_event(EventType.COMPRESSION_STARTED, path=first)
+        second = self.media("second.mp4", b"b" * 1500)
+        photo = self.media("other/photo.png", pixel_png(11))
+        engine.notify_many([second, photo])
+        await_event(EventType.UPLOAD_FINISHED, path=photo)
+        jobs = {job.path: job for job in engine.list_jobs()}
+        self.assertEqual(jobs[first].state, "compressing")
+        self.assertEqual(jobs[second].state, "waiting")
+        self.deliver.assert_called_once()
+
+        finish_first.set()
+        await_event(EventType.UPLOAD_FINISHED, path=first)
+        await_event(EventType.UPLOAD_FINISHED, path=second)
+        engine.stop()
+        self.assertEqual([call.args[0] for call in encode.call_args_list], [first, second])
+        self.assertEqual([Path(call.args[0]).name for call in self.deliver.call_args_list],
+                         ["photo.png", "encoded-first.mp4", "encoded-second.mp4"])
+        self.assertTrue(all(job.state == "sent" and job.attempts == 1 for job in engine.list_jobs()))
+
+    def test_cancelling_encode_does_not_cancel_concurrent_upload(self):
+        movie = self.media("cancel.mp4", b"video" * 300)
+        cancelled_encode = Event()
+        finish_upload = Event()
+
+        def compress(path, *, stop_event, **kwargs):
+            self.assertTrue(stop_event.wait(DEADLINE))
+            cancelled_encode.set()
+            return None
+
+        def send(path, *, before_commit, stop_event, **kwargs):
+            self.assertTrue(finish_upload.wait(DEADLINE))
+            self.assertFalse(stop_event.is_set())
+            return self.receipt(path, before_commit=before_commit)
+
+        self.enterContext(patch.object(VideoCompressor, "compress", side_effect=compress))
+        self.deliver.side_effect = send
+        engine, await_event, _ = self.engine(max_file_size_mb=1024 / MIB)
+        self.addCleanup(finish_upload.set)
+        self.stage(engine, movie)
+
+        job = await_event(EventType.JOB_CHANGED, path=movie, state="compressing")
+        photo = self.media("other/upload.png", pixel_png(12))
+        engine.notify_many([photo])
+        await_event(EventType.UPLOAD_STARTED, path=photo)
+        self.assertTrue(engine.cancel_job(job.get("id")))
+        self.assertTrue(cancelled_encode.wait(DEADLINE))
+        finish_upload.set()
+        await_event(EventType.UPLOAD_FINISHED, path=photo)
+        engine.stop()
+        self.assertEqual(engine.db.job(job.get("id")).state, "cancelled")
+        self.assertEqual([call.args[0] for call in self.deliver.call_args_list], [photo])
+
     def test_oversize_compression_output_never_reaches_transport(self):
         original = self.media("source.mp4", b"input" * 300)
 
@@ -311,6 +520,71 @@ class EngineRecoveryTests(unittest.TestCase):
         self.deliver.assert_not_called()
         self.assertFalse(engine.db.is_sent(original))
         self.assertEqual(Path(original).read_bytes(), b"input" * 300)
+
+    def test_reencoding_preserves_failure_history_and_records_the_receipt(self):
+        original = self.media("recover.mp4", b"source" * 300)
+
+        def compress(path, *, work_root, **kwargs):
+            if encode.call_count == 1:
+                raise CompressionLimitError("Cannot fit the current target")
+            output = Path(work_root) / "encoded.mp4"
+            output.write_bytes(b"valid staged contents")
+            return str(output)
+
+        encode = self.enterContext(patch.object(VideoCompressor, "compress", side_effect=compress))
+        self.enterContext(patch.object(VideoCompressor, "get_video_metadata", return_value=None))
+        self.enterContext(patch.object(VideoCompressor, "create_thumbnail", return_value=None))
+        engine, await_event, _ = self.engine(max_file_size_mb=1024 / MIB)
+        self.stage(engine, original)
+        failure = await_event(EventType.JOB_CHANGED, path=original, state="permanent_failure")
+        job_id = failure.get("id")
+        pending, counts, _ = read_recovery_page(engine.db_path, engine.destination, "limit", 0, False)
+        self.assertEqual(counts, {"limit": 1})
+        self.assertEqual((pending[0]["stage"], pending[0]["error_type"]), ("encoding", "CompressionLimitError"))
+        engine.stop()
+        engine.start()
+        self.assertEqual(engine.retry_failed_batch((job_id,), "reencode"), (job_id,))
+        await_event(EventType.UPLOAD_FINISHED, path=original)
+        engine.stop()
+
+        self.assertEqual(Path(original).read_bytes(), b"source" * 300)
+        self.assertEqual([e["kind"] for e in read_recovery_history(engine.db_path, engine.destination, job_id)],
+                         ["failure", "reencode", "sent"])
+        self.assertEqual(read_recovery_page(engine.db_path, engine.destination, "", 0, False)[0], [])
+        self.assertEqual(read_recovery_page(engine.db_path, engine.destination, "", 0, True)[0][0]["attempts"], 2)
+
+    def test_missing_scan_root_is_recoverable_without_blocking_another_root(self):
+        missing = self.root / "restored"
+        good = self.media("existing.png", pixel_png(31))
+        engine, await_event, _ = self.engine(watch_folders=[str(missing), str(self.watch)], upload_order="folder")
+        engine.start()
+        await_event(EventType.UPLOAD_FINISHED, path=good)
+        issues, _, _ = read_recovery_page(engine.db_path, engine.destination, "access", 0, False)
+        issue, = issues
+        self.assertEqual((issue["stage"], issue["path"]), ("scan", str(missing)))
+        missing.mkdir()
+        recovered = missing / "recovered.png"
+        recovered.write_bytes(pixel_png(32))
+        self.assertEqual(engine.retry_failed_batch((issue["id"],), "retry"), (issue["id"],))
+        await_event(EventType.UPLOAD_FINISHED, path=str(recovered))
+        engine.stop()
+        self.assertEqual([e["kind"] for e in read_recovery_history(engine.db_path, engine.destination, issue["id"])],
+                         ["failure", "retry", "resolved"])
+
+    def test_automatic_encoding_retries_stop_and_preserve_every_failure(self):
+        original = self.media("limited.mp4", b"source" * 300)
+        encode = self.enterContext(patch.object(
+            VideoCompressor, "compress", side_effect=CompressionError("Temporary FFmpeg failure", recoverable=True),
+        ))
+        self.enterContext(patch("tgupsend.core.engine.random.uniform", return_value=0))
+        engine, await_event, _ = self.engine(max_file_size_mb=1024 / MIB)
+        self.stage(engine, original)
+        failure = await_event(EventType.JOB_CHANGED, path=original, state="recoverable_failure")
+        engine.stop()
+        self.assertEqual(encode.call_count, 8)
+        history = read_recovery_history(engine.db_path, engine.destination, failure.get("id"))
+        self.assertEqual([row["attempt"] for row in history], list(range(1, 9)))
+        self.assertEqual({row["category"] for row in history}, {"encoder"})
 
     def test_initial_scan_persists_a_thousand_waiting_files(self):
         image = pixel_png(10)

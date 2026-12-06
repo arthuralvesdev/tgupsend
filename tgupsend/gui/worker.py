@@ -11,9 +11,10 @@ from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QObject, Signal
 
-from tgupsend.core.config import close_logging, setup_logging
+from tgupsend.core.config import close_logging, read_operation_logs, setup_logging
 from tgupsend.core.db import (
     InstallationLock, SentFilesDB, destination_key, read_queue_page, read_queue_timing,
+    read_recovery_history, read_recovery_page,
 )
 from tgupsend.core.engine import UploaderEngine
 from tgupsend.core.events import EventEmitter
@@ -34,6 +35,9 @@ class EngineWorker(QObject):
     history_updated = Signal(int, list, int, int, int, str)
     queue_page_ready = Signal(int, list, int, dict, str)
     batch_retry_finished = Signal(int, int, str)
+    recovery_page_ready = Signal(int, list, dict, int, str)
+    recovery_detail_ready = Signal(int, list, list)
+    recovery_finished = Signal(int, int, str)
     health_ready = Signal(dict)
     logs_ready = Signal()
 
@@ -147,33 +151,78 @@ class EngineWorker(QObject):
 
     def _read_queue(self, token, offset, text, folder, state) -> None:
         try:
-            records, total, counts = read_queue_page(
+            records, total, snapshot = read_queue_page(
                 self.cfg["db_file"], destination_key(self.cfg), offset, text, folder, state,
             )
             rows = [
-                dict(id=job.id, path=job.path, state=job.state, attempts=job.attempts,
+                dict(id=job.id, path=job.path, state=job.state, encoding=job.encoding, attempts=job.attempts,
                      size_bytes=job.size, error=job.error, next_attempt=job.next_attempt)
                 for job in records
             ]
-            self.queue_page_ready.emit(token, rows, total, counts, "")
+            self.queue_page_ready.emit(token, rows, total, snapshot, "")
         except Exception:
             logger.exception("Desktop could not read the queue page")
             self.queue_page_ready.emit(token, [], 0, {}, "Could not read the queue. See Live Logs.")
+
+    def refresh_recovery(self, token: int, category: str, offset: int, archive: bool) -> None:
+        self._submit(self._read_recovery, token, category, offset, archive)
+
+    def _read_recovery(self, token, category, offset, archive) -> None:
+        try:
+            rows, counts, total = read_recovery_page(
+                self.cfg["db_file"], destination_key(self.cfg), category, offset, archive,
+            )
+            self.recovery_page_ready.emit(token, rows, counts, total, "")
+        except Exception:
+            logger.exception("Desktop could not read recovery issues")
+            self.recovery_page_ready.emit(token, [], {}, 0, "Não foi possível ler a Central de Erros. Consulte os logs.")
+
+    def recovery_detail(self, token: int, job_id: str) -> None:
+        if not self._closed:
+            self._diagnostics.submit(self._read_recovery_detail, token, job_id, self.cfg)
+
+    def _read_recovery_detail(self, token, job_id, cfg) -> None:
+        try:
+            history = read_recovery_history(cfg["db_file"], destination_key(cfg), job_id)
+            logs = read_operation_logs(cfg["log_file"], job_id)
+        except Exception:
+            logger.exception("Desktop could not read recovery details")
+            history, logs = [], ["Não foi possível ler os detalhes armazenados."]
+        self.recovery_detail_ready.emit(token, history, logs)
+
+    def recover_selected(self, action: str, job_ids: tuple[str, ...], message_id: int | None = None) -> None:
+        self._submit(self._recover_selected, action, job_ids, message_id)
+
+    def _recover_selected(self, action, job_ids, message_id) -> None:
+        running = self._engine is not None and self._engine.is_running()
+        try:
+            if action == "reconcile":
+                if not running:
+                    self.recovery_finished.emit(0, len(job_ids), "Inicie o monitoramento para verificar a entrega no Telegram.")
+                    return
+                applied = sum(self._engine.request_reconciliation(job_id, message_id) for job_id in job_ids)
+            else:
+                applied = len(self._apply_recovery(action, job_ids, running))
+            self.recovery_finished.emit(applied, len(job_ids), "")
+        except Exception:
+            logger.exception("Desktop could not recover selected jobs")
+            self.recovery_finished.emit(0, len(job_ids), "Não foi possível registrar a ação. Consulte os logs.")
+
+    def _apply_recovery(self, action, job_ids, running):
+        if running:
+            return self._engine.retry_failed_batch(job_ids, action)
+        path = self.cfg["db_file"]
+        if not os.path.isfile(path):
+            return ()
+        with InstallationLock(path, self.cfg["telegram_session_name"]):
+            return SentFilesDB(path).retry_failed_batch(destination_key(self.cfg), job_ids, action)
 
     def retry_selected(self, job_ids: tuple[str, ...]) -> None:
         self._submit(self._retry_selected, job_ids)
 
     def _retry_selected(self, job_ids: tuple[str, ...]) -> None:
         try:
-            if self._engine is not None and self._engine.is_running():
-                applied = self._engine.retry_failed_batch(job_ids)
-            else:
-                path = self.cfg["db_file"]
-                if not os.path.isfile(path):
-                    applied = ()
-                else:
-                    with InstallationLock(path, self.cfg["telegram_session_name"]):
-                        applied = SentFilesDB(path).retry_failed_batch(destination_key(self.cfg), job_ids)
+            applied = self._apply_recovery("retry", job_ids, self._engine is not None and self._engine.is_running())
             self.batch_retry_finished.emit(len(applied), len(job_ids), "")
         except Exception:
             logger.exception("Desktop could not retry selected jobs")

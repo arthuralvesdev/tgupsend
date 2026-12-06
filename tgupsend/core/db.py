@@ -8,12 +8,14 @@ import os
 import sqlite3
 import stat
 import time
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from itertools import batched
 from pathlib import Path
 from uuid import uuid4
+
+from tgupsend.core.recovery import recovery_options
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +31,7 @@ class Job:
     mtime_ns: int
     digest: str | None
     message_id: int | None
+    encoding: str = "direct"
 
 
 QUEUE_PAGE_SIZE = 100
@@ -60,10 +63,12 @@ def _read_existing(path: str) -> Iterator[sqlite3.Connection | None]:
 
 
 def read_queue_page(path: str, destination: str, offset: int, text: str, folder: str, state: str):
-    """Return one page, filter total, and unfiltered counts in one read snapshot."""
+    """Return one page, filter total, and the queue snapshot."""
     with _read_existing(path) as conn:
-        if conn is None or not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'jobs'").fetchone():
-            return [], 0, {}
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")} if conn is not None else set()
+        if not columns:
+            return [], 0, {"counts": {}, "encoding_pending": 0, "upload_pending": 0}
+        encoding = "encoding" if "encoding" in columns else "'direct'"
         where = ["destination = ?"]
         args: list[str] = [destination]
         if state:
@@ -82,11 +87,10 @@ def read_queue_page(path: str, destination: str, offset: int, text: str, folder:
         clause = " AND ".join(where)
         total = conn.execute(f"SELECT count(*) FROM jobs WHERE {clause}", args).fetchone()[0]
         jobs = conn.execute(
-            f"SELECT {_JOB_COLUMNS} FROM jobs WHERE {clause} ORDER BY rowid DESC LIMIT ? OFFSET ?",
+            f"SELECT {_JOB_COLUMNS}, {encoding} FROM jobs WHERE {clause} ORDER BY rowid DESC LIMIT ? OFFSET ?",
             (*args, QUEUE_PAGE_SIZE, max(0, offset)),
         )
-        counts = dict(conn.execute("SELECT state, count(*) FROM jobs WHERE destination = ? GROUP BY state", (destination,)))
-        return [Job(*row) for row in jobs], total, counts
+        return [Job(*row) for row in jobs], total, _queue_snapshot(conn, destination, encoding)
 
 
 def read_queue_timing(path: str, destination: str) -> tuple[float, float | None]:
@@ -103,6 +107,63 @@ def read_queue_timing(path: str, destination: str) -> tuple[float, float | None]
         return (flood[0] if flood else 0.0), retry[0]
 
 
+def read_recovery_page(path: str, destination: str, category: str, offset: int, archive: bool):
+    with _read_existing(path) as conn:
+        if conn is None or not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'jobs'").fetchone():
+            return [], {}, 0
+        conn.row_factory = sqlite3.Row
+        has_events = conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'recovery_events'").fetchone()
+        join = """LEFT JOIN recovery_events AS e ON e.id = (
+                      SELECT id FROM recovery_events WHERE job_id = j.id AND kind = 'failure' ORDER BY id DESC LIMIT 1
+                  )""" if has_events else ""
+        fields = ("e.id AS failure_id, e.created, e.stage, e.category, e.error_type, e.message, j.encoding, "
+                  "(SELECT max(id) FROM recovery_events WHERE job_id = j.id) AS history_id"
+                  if has_events else
+                  "NULL AS failure_id, NULL AS created, NULL AS stage, NULL AS category, "
+                  "NULL AS error_type, NULL AS message, 'direct' AS encoding, NULL AS history_id")
+        active = "state IN ('retry', 'recoverable_failure', 'permanent_failure', 'ambiguous')"
+        failed = f"({active} AND (error IS NOT NULL OR state = 'ambiguous'))"
+        condition = f"({failed} OR e.id IS NOT NULL)" if has_events else failed
+        if not archive:
+            condition += f" AND {active}"
+        cte = f"""WITH issues AS (
+            SELECT j.id, j.path, j.folder, j.state, j.attempts, j.next_attempt, j.committed_parts,
+                   {fields}, j.error
+            FROM jobs AS j {join} WHERE j.destination = ? AND {condition}
+        )"""
+        cat = "CASE WHEN state = 'ambiguous' THEN 'unconfirmed' ELSE coalesce(category, 'unknown') END"
+        counts = dict(conn.execute(f"{cte} SELECT {cat}, count(*) FROM issues GROUP BY 1", (destination,)))
+        rows = [dict(row) for row in conn.execute(
+            f"""{cte} SELECT *, {cat} AS diagnosis FROM issues
+                WHERE (? = '' OR {cat} = ?) ORDER BY created DESC, path LIMIT ? OFFSET ?""",
+            (destination, category, category, QUEUE_PAGE_SIZE, offset),
+        )]
+        for row in rows:
+            state = "" if row["state"] == "retry" and row["error"] is None else row["state"]
+            row["options"] = recovery_options(state, row["stage"], row["diagnosis"],
+                                              row["encoding"], row["committed_parts"])
+        return rows, counts, counts.get(category, 0) if category else sum(counts.values())
+
+
+def read_recovery_history(path: str, destination: str, job_id: str) -> list[dict]:
+    with _read_existing(path) as conn:
+        if conn is None or not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'recovery_events'").fetchone():
+            return []
+        conn.row_factory = sqlite3.Row
+        return [dict(row) for row in conn.execute(
+            """SELECT e.* FROM recovery_events AS e JOIN jobs AS j ON j.id = e.job_id
+               WHERE j.destination = ? AND e.job_id = ? ORDER BY e.id""", (destination, job_id),
+        )]
+
+
+def _record(conn, job_id, kind, attempt, message, stage=None, category=None, error_type=None):
+    conn.execute(
+        """INSERT INTO recovery_events(job_id, kind, created, attempt, message, stage, category, error_type)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (job_id, kind, time.time(), attempt, message, stage, category, error_type),
+    )
+
+
 _JOB_COLUMNS = "id, path, folder, state, attempts, next_attempt, error, size, mtime_ns, digest, message_id"
 _STATES = QUEUE_STATES
 _ACTIVE = ("validating", "compressing", "validating_compression", "ready")
@@ -117,14 +178,32 @@ _TRANSITIONS = {
     "ambiguous": set(),
 }
 _PENDING = "state IN ('waiting', 'retry')"
+_UNFINISHED = "state NOT IN ('sent', 'cancelled')"
 _PROTECTED = "(state IN ('uploading', 'ambiguous') OR (committed_parts > 0 AND state <> 'sent'))"
 _CLAIMABLE = f"""
-    jobs.{_PENDING} AND NOT EXISTS (
+    jobs.{_PENDING} AND jobs.size >= 0 AND NOT EXISTS (
         SELECT 1 FROM jobs AS older
         WHERE older.destination = jobs.destination AND older.path = jobs.path AND older.rowid < jobs.rowid
           AND (older.state IN ('uploading', 'ambiguous') OR (older.committed_parts > 0 AND older.state <> 'sent'))
     )
 """
+
+
+def _queue_snapshot(conn, destination, encoding="encoding"):
+    counts: dict[str, int] = {}
+    encoding_pending = upload_pending = 0
+    for state, phase, count in conn.execute(
+        f"""SELECT state, CASE WHEN size < 0 THEN 'scan' ELSE {encoding} END AS phase, count(*)
+            FROM jobs WHERE destination = ? GROUP BY state, phase""",
+        (destination,),
+    ):
+        counts[state] = counts.get(state, 0) + count
+        if phase != "scan" and state in {"waiting", "retry", "paused"}:
+            if phase == "pending":
+                encoding_pending += count
+            else:
+                upload_pending += count
+    return {"counts": counts, "encoding_pending": encoding_pending, "upload_pending": upload_pending}
 
 
 class InstallationBusyError(RuntimeError):
@@ -259,12 +338,14 @@ class SentFilesDB:
                         state TEXT NOT NULL CHECK (state IN {_STATES!r}), attempts INTEGER NOT NULL DEFAULT 0,
                         next_attempt REAL NOT NULL, error TEXT, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
                         digest TEXT, message_id INTEGER, paused_from TEXT, committed_parts INTEGER NOT NULL DEFAULT 0,
+                        encoding TEXT NOT NULL DEFAULT 'direct',
                         UNIQUE (destination, path, size, mtime_ns)
                     )""",
                 f"""CREATE INDEX IF NOT EXISTS jobs_due ON jobs(destination, next_attempt) WHERE {_PENDING}""",
                 "CREATE INDEX IF NOT EXISTS jobs_by_state ON jobs(destination, state)",
                 "CREATE INDEX IF NOT EXISTS jobs_recent ON jobs(destination)",
                 "CREATE INDEX IF NOT EXISTS jobs_by_folder ON jobs(destination, folder, state)",
+                f"""CREATE INDEX IF NOT EXISTS jobs_unfinished ON jobs(destination) WHERE {_UNFINISHED}""",
                 """CREATE INDEX IF NOT EXISTS jobs_confirmed_digest ON jobs(destination, digest, message_id)
                    WHERE state = 'sent' AND message_id IS NOT NULL""",
                 """CREATE INDEX IF NOT EXISTS jobs_unsettled_digest ON jobs(destination, digest)
@@ -275,8 +356,29 @@ class SentFilesDB:
                            CHECK (state IN ('pending', 'uploading', 'sent')), message_id INTEGER,
                        PRIMARY KEY (job_id, part_index)
                    ) WITHOUT ROWID""",
+                """CREATE TABLE IF NOT EXISTS recovery_events (
+                       id INTEGER PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id),
+                       kind TEXT NOT NULL, created REAL NOT NULL, attempt INTEGER NOT NULL,
+                       message TEXT NOT NULL, stage TEXT, category TEXT, error_type TEXT
+                   )""",
+                "CREATE INDEX IF NOT EXISTS recovery_timeline ON recovery_events(job_id, id)",
+                """CREATE INDEX IF NOT EXISTS recovery_failures ON recovery_events(job_id, id)
+                   WHERE kind = 'failure'""",
             ):
                 conn.execute(statement)
+            if not any(row[1] == "encoding" for row in conn.execute("PRAGMA table_info(jobs)")):
+                conn.execute("ALTER TABLE jobs ADD COLUMN encoding TEXT NOT NULL DEFAULT 'direct'")
+                conn.execute("UPDATE jobs SET encoding = 'staged' WHERE id IN (SELECT job_id FROM job_parts)")
+            conn.execute(f"""CREATE INDEX IF NOT EXISTS jobs_encoding_due
+                              ON jobs(destination, encoding, next_attempt) WHERE {_PENDING}""")
+            conn.execute("""CREATE TRIGGER IF NOT EXISTS recovery_confirmed AFTER UPDATE OF state ON jobs
+                WHEN new.state = 'sent' AND old.state <> 'sent'
+                     AND EXISTS (SELECT 1 FROM recovery_events WHERE job_id = new.id)
+                BEGIN
+                    INSERT INTO recovery_events(job_id, kind, created, attempt, message)
+                    VALUES (new.id, 'sent', (julianday('now') - 2440587.5) * 86400, new.attempts,
+                            'Telegram receipt ' || new.message_id || ' confirmed.');
+                END""")
 
     def is_sent(self, path: str | os.PathLike[str], destination: str | None = None) -> bool:
         """Check a generation for a chat, or the exact history path without a chat."""
@@ -364,6 +466,7 @@ class SentFilesDB:
 
     def enqueue_jobs(
         self, paths: Iterable[str | os.PathLike[str]], destination: str, *, delay: float = 0,
+        needs_encoding: Callable[[str, int], bool] | None = None, stable_for: float = 0,
     ) -> list[Job]:
         """Schedule new generations in bounded write transactions without a history scan."""
         inserted_jobs = []
@@ -380,10 +483,12 @@ class SentFilesDB:
                     # not mark work for the current file as superseded by an old stat.
                     try:
                         info = os.stat(path)
-                    except OSError:
+                    except OSError as exc:
+                        self._scan_failure(conn, destination, path, exc)
                         continue
                     if not stat.S_ISREG(info.st_mode):
                         continue
+                    self._resolve_scan(conn, destination, path)
                     size, mtime_ns = info.st_size, info.st_mtime_ns
                     if destination == legacy_owner:
                         conn.execute(
@@ -400,15 +505,17 @@ class SentFilesDB:
                             continue
                     job_id = uuid4().hex
                     folder = os.path.dirname(path)
-                    due = now + delay
+                    due = max(now + delay, info.st_mtime + stable_for)
+                    encoding = "pending" if needs_encoding is not None and needs_encoding(path, size) else "direct"
                     inserted = conn.execute(
-                        """INSERT INTO jobs(id, destination, path, folder, state, next_attempt, size, mtime_ns)
-                           VALUES (?, ?, ?, ?, 'waiting', ?, ?, ?)
+                        """INSERT INTO jobs(id, destination, path, folder, state, next_attempt, size, mtime_ns, encoding)
+                           VALUES (?, ?, ?, ?, 'waiting', ?, ?, ?, ?)
                            ON CONFLICT(destination, path, size, mtime_ns) DO NOTHING""",
-                        (job_id, destination, path, folder, due, size, mtime_ns),
+                        (job_id, destination, path, folder, due, size, mtime_ns, encoding),
                     )
                     if inserted.rowcount:
-                        inserted_jobs.append(Job(job_id, path, folder, "waiting", 0, due, None, size, mtime_ns, None, None))
+                        inserted_jobs.append(Job(job_id, path, folder, "waiting", 0, due, None, size, mtime_ns,
+                                                 None, None, encoding))
                         conn.execute(
                             f"""UPDATE jobs SET state = 'cancelled', error = 'Superseded by a newer file generation'
                                 WHERE destination = ? AND path = ? AND rowid < ?
@@ -416,6 +523,56 @@ class SentFilesDB:
                             (destination, path, inserted.lastrowid),
                         )
         return inserted_jobs
+
+    @staticmethod
+    def _scan_failure(conn, destination: str, path: str, exc: OSError) -> None:
+        error_type = type(exc).__name__
+        message = exc.strerror or error_type
+        job = conn.execute(
+            "SELECT id, state, attempts, error FROM jobs WHERE destination=? AND path=? AND size=-1 AND mtime_ns=0",
+            (destination, path),
+        ).fetchone()
+        if job is None:
+            job_id, attempt = uuid4().hex, 1
+            conn.execute(
+                """INSERT INTO jobs(id,destination,path,folder,state,attempts,next_attempt,error,size,mtime_ns)
+                   VALUES(?,?,?,?,'permanent_failure',1,?,?,-1,0)""",
+                (job_id, destination, path, os.path.dirname(path), time.time(), message),
+            )
+        else:
+            if job["error"] == "Ignored by operator" or (job["state"] == "permanent_failure" and job["error"] == message):
+                return
+            job_id, attempt = job["id"], job["attempts"] + 1
+            conn.execute(
+                "UPDATE jobs SET state='permanent_failure',attempts=?,error=? WHERE id=?",
+                (attempt, message, job_id),
+            )
+        _record(conn, job_id, "failure", attempt, message, "scan", "access", error_type)
+
+    def record_scan_failure(self, destination: str, path: str, exc: OSError) -> None:
+        with self._connect(write=True) as conn:
+            self._scan_failure(conn, destination, path, exc)
+
+    @staticmethod
+    def _resolve_scan(conn, destination: str, path: str) -> None:
+        row = conn.execute(
+            """UPDATE jobs SET state='cancelled',error=NULL
+               WHERE destination=? AND path=? AND size=-1 AND state <> 'cancelled' RETURNING id,attempts""",
+            (destination, path),
+        ).fetchone()
+        if row is not None:
+            _record(conn, row["id"], "resolved", row["attempts"] + 1, "Source accessible to the scanner.")
+
+    def scan_incidents(self, destination: str, *, retry_only: bool = False) -> set[str]:
+        with self._connect() as conn:
+            state = "state = 'retry'" if retry_only else "state <> 'cancelled'"
+            return {row[0] for row in conn.execute(
+                f"SELECT path FROM jobs WHERE destination=? AND size=-1 AND {state}", (destination,),
+            )}
+
+    def resolve_scan_incident(self, destination: str, path: str) -> None:
+        with self._connect(write=True) as conn:
+            self._resolve_scan(conn, destination, path)
 
     def flood_until(self, destination: str) -> float:
         with self._connect() as conn:
@@ -438,15 +595,56 @@ class SentFilesDB:
             ).fetchone()
             return None if row is None else row[0]
 
-    def claim(self, destination: str) -> Job | None:
+    def next_upload_folder(self, destination: str, current: str | None) -> str | None:
+        """Keep the current folder until every queued file is confirmed or cancelled."""
+        with self._connect() as conn:
+            if current is not None and conn.execute(
+                f"SELECT 1 FROM jobs WHERE destination = ? AND folder = ? AND size >= 0 AND {_UNFINISHED} LIMIT 1",
+                (destination, current),
+            ).fetchone():
+                return current
+            row = conn.execute(
+                f"SELECT folder FROM jobs WHERE destination = ? AND size >= 0 AND {_UNFINISHED} ORDER BY rowid LIMIT 1",
+                (destination,),
+            ).fetchone()
+            return None if row is None else row[0]
+
+    def classify_encoding(self, destination: str, needs_encoding: Callable[[str, int], bool]) -> None:
+        """Reclassify saved, unstaged jobs once at startup using persisted source metadata."""
+        with self._connect() as conn:
+            conn.create_function("needs_encoding", 2, needs_encoding, deterministic=True)
+            conn.execute(
+                """UPDATE jobs SET encoding = CASE encoding WHEN 'pending' THEN 'direct' ELSE 'pending' END
+                   WHERE destination = ? AND encoding <> 'staged' AND state NOT IN ('sent', 'uploading', 'ambiguous')
+                     AND needs_encoding(path, size) <> (encoding = 'pending')""",
+                (destination,),
+            )
+
+    def claim(
+        self, destination: str, *, encoding: bool = False, folder: str | None = None, shuffle: bool = False,
+    ) -> Job | None:
+        params = [destination, time.time()]
+        claimable = f"({_CLAIMABLE})"
+        filters = " AND encoding = 'pending'" if encoding else " AND encoding <> 'pending'"
+        handoff = ""
+        if folder is not None:
+            # Rank the actual head of this folder, even if the encoder owns it.
+            claimable += " OR (encoding = 'pending' AND state IN ('validating', 'compressing', 'validating_compression'))"
+            filters = " AND folder = ?"
+            handoff = " AND encoding <> 'pending'"
+            params.append(folder)
+        order = "random()" if shuffle else "next_attempt, rowid"
         with self._connect() as conn:
             row = conn.execute(
-                f"""UPDATE jobs SET state = 'validating', attempts = attempts + 1
+                f"""UPDATE jobs SET state = 'validating',
+                        attempts = attempts + CASE WHEN encoding = 'staged' AND state = 'waiting'
+                                                    AND attempts > 0 THEN 0 ELSE 1 END
                     WHERE rowid = (
-                        SELECT rowid FROM jobs WHERE destination = ? AND {_CLAIMABLE} AND next_attempt <= ?
-                        ORDER BY next_attempt, rowid LIMIT 1
-                    ) RETURNING {_JOB_COLUMNS}""",
-                (destination, time.time()),
+                        SELECT rowid FROM jobs WHERE destination = ? AND next_attempt <= ? AND size >= 0
+                            AND ({claimable}){filters}
+                        ORDER BY {order} LIMIT 1
+                    ){handoff} RETURNING {_JOB_COLUMNS}, encoding""",
+                params,
             ).fetchone()
             return None if row is None else Job(*row)
 
@@ -465,11 +663,12 @@ class SentFilesDB:
     def update(
         self, job_id: str, state: str, *, error: str | None = None, next_attempt: float | None = None,
         digest: str | None = None, message_id: int | None = None,
+        diagnosis: tuple[str, str, str] | None = None,
     ) -> bool:
         if state not in _STATES:
             raise ValueError(f"Unknown job state: {state}")
         with self._connect(write=True) as conn:
-            row = conn.execute("SELECT state FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            row = conn.execute("SELECT state, attempts FROM jobs WHERE id = ?", (job_id,)).fetchone()
             if not row or state not in _TRANSITIONS.get(row[0], ()):
                 return False
             if (state == "uploading" or (row[0] in {"uploading", "ambiguous"} and state != "ambiguous")) and conn.execute(
@@ -483,6 +682,9 @@ class SentFilesDB:
                    digest = coalesce(?, digest), message_id = coalesce(?, message_id) WHERE id = ?""",
                 (state, error, next_attempt, digest, message_id, job_id),
             )
+            if error is not None and state in (*BULK_RETRY_STATES, "ambiguous"):
+                stage, category, error_type = diagnosis or ("unknown", "unknown", "Unclassified")
+                _record(conn, job_id, "failure", row["attempts"], error, stage, category, error_type)
             self._cancel_if_superseded(conn, job_id)
             return True
 
@@ -494,15 +696,19 @@ class SentFilesDB:
         if type(message_id) is not int or message_id <= 0:
             return False
         with self._connect(write=True) as conn:
-            row = conn.execute("SELECT id, destination, path, state, digest, message_id FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            row = conn.execute(
+                "SELECT id, destination, path, state, digest, message_id, committed_parts FROM jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
             if row is None:
                 return False
             if row["state"] == "sent":
                 return row["message_id"] == message_id
-            if conn.execute("SELECT 1 FROM job_parts WHERE job_id = ? LIMIT 1", (job_id,)).fetchone():
-                return False
-            if row["state"] not in {"uploading", "ambiguous"}:
-                if row["state"] not in {"validating", "ready"} or not conn.execute(
+            if row["state"] in {"uploading", "ambiguous"}:
+                if conn.execute("SELECT 1 FROM job_parts WHERE job_id = ? LIMIT 1", (job_id,)).fetchone():
+                    return False
+            else:
+                if row["committed_parts"] or row["state"] not in {"validating", "ready"} or not conn.execute(
                     """SELECT 1 FROM jobs WHERE destination = ? AND digest = ? AND state = 'sent'
                        AND message_id = ? LIMIT 1""",
                     (row["destination"], row["digest"], message_id),
@@ -511,18 +717,26 @@ class SentFilesDB:
             self._commit_receipt(conn, row, message_id)
             return True
 
-    def recover(self, destination: str) -> int:
+    def recover(self, destination: str, *, job_id: str | None = None) -> int:
         """Recover interrupted work without moving the due time of an existing retry."""
-        with self._connect() as conn:
+        selected = "" if job_id is None else " AND id = ?"
+        params = (destination,) if job_id is None else (destination, job_id)
+        with self._connect(write=True) as conn:
+            uncertain = conn.execute(
+                f"SELECT id,attempts FROM jobs WHERE destination=? AND state='uploading'{selected}", params,
+            ).fetchall()
+            for job in uncertain:
+                _record(conn, job["id"], "failure", job["attempts"], "Interrupted after the Telegram send checkpoint.",
+                        "upload", "unconfirmed", "InterruptedDelivery")
             return conn.execute(
                 f"""UPDATE jobs SET state = CASE state WHEN 'uploading' THEN 'ambiguous' ELSE 'waiting' END
-                    WHERE destination = ? AND state IN {(*_ACTIVE, 'uploading')!r}""",
-                (destination,),
+                    WHERE destination = ? AND state IN {(*_ACTIVE, 'uploading')!r}{selected}""",
+                params,
             ).rowcount
 
     def job(self, job_id: str) -> Job | None:
         with self._connect() as conn:
-            row = conn.execute(f"SELECT {_JOB_COLUMNS} FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            row = conn.execute(f"SELECT {_JOB_COLUMNS}, encoding FROM jobs WHERE id = ?", (job_id,)).fetchone()
             return None if row is None else Job(*row)
 
     def list_jobs(
@@ -534,7 +748,8 @@ class SentFilesDB:
         where = f" AND state IN ({','.join('?' for _ in selected)})" if selected else ""
         with self._connect() as conn:
             return [Job(*row) for row in conn.execute(
-                f"SELECT {_JOB_COLUMNS} FROM jobs WHERE destination = ?{where} ORDER BY rowid DESC LIMIT ? OFFSET ?",
+                f"""SELECT {_JOB_COLUMNS}, encoding FROM jobs WHERE destination = ?{where}
+                    ORDER BY rowid DESC LIMIT ? OFFSET ?""",
                 (destination, *selected, limit, offset),
             )]
 
@@ -553,61 +768,96 @@ class SentFilesDB:
         with self._connect() as conn:
             return dict(conn.execute("SELECT state, count(*) FROM jobs WHERE destination = ? GROUP BY state", (destination,)).fetchall())
 
-    def retry_job(self, job_id: str) -> bool:
+    def queue_snapshot(self, destination: str) -> dict:
         with self._connect() as conn:
-            return bool(conn.execute(
-                """UPDATE jobs SET state = 'retry', next_attempt = ?, error = NULL
+            return _queue_snapshot(conn, destination)
+
+    def retry_job(self, job_id: str) -> bool:
+        with self._connect(write=True) as conn:
+            row = conn.execute(
+                """UPDATE jobs SET state = 'retry', next_attempt = CASE
+                       WHEN EXISTS (SELECT 1 FROM recovery_events AS e WHERE e.id = (
+                           SELECT id FROM recovery_events WHERE job_id=jobs.id AND kind='failure' ORDER BY id DESC LIMIT 1
+                       ) AND e.category='rate_limit') THEN max(next_attempt, ?) ELSE ? END,
+                       error = NULL
                    WHERE id = ? AND state IN ('retry', 'recoverable_failure', 'permanent_failure', 'cancelled')
                    AND NOT EXISTS (
                        SELECT 1 FROM jobs AS newer WHERE newer.destination = jobs.destination
-                       AND newer.path = jobs.path AND newer.rowid > jobs.rowid
-                   )""",
-                (time.time(), job_id),
-            ).rowcount)
+                       AND newer.path = jobs.path AND newer.rowid > jobs.rowid AND newer.size >= 0
+                   ) RETURNING attempts""",
+                (time.time(), time.time(), job_id),
+            ).fetchone()
+            if row is None:
+                return False
+            _record(conn, job_id, "retry", row["attempts"], "Queued again from the main queue.")
+            return True
 
-    def retry_failed_batch(self, destination: str, job_ids: Iterable[str]) -> tuple[str, ...]:
-        """Requeue selected current, present, uncommitted failures without changing any other job."""
-        ids = tuple(dict.fromkeys(job_ids))
-        if not ids:
-            return ()
-        eligible = []
-        with self._connect() as conn:
-            for portion in batched(ids, QUEUE_PAGE_SIZE):
-                rows = conn.execute(
-                    f"""SELECT id, path, size, mtime_ns FROM jobs WHERE destination = ?
-                        AND id IN ({','.join('?' for _ in portion)})
-                        AND state IN ('retry', 'recoverable_failure', 'permanent_failure')
-                        AND committed_parts = 0""",
-                    (destination, *portion),
-                )
-                for job_id, path, size, mtime_ns in rows:
-                    try:
-                        info = os.stat(path, follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if stat.S_ISREG(info.st_mode) and (info.st_size, info.st_mtime_ns) == (size, mtime_ns):
-                        eligible.append(job_id)
-        if not eligible:
-            return ()
+    def retry_failed_batch(
+        self, destination: str, job_ids: Iterable[str], action: str = "retry",
+        needs_encoding: Callable[[str, int], bool] | None = None, *, excluded: set[str] | None = None,
+    ) -> tuple[str, ...]:
+        """Validate recovery against the current revision and update its lane atomically."""
         applied = []
-        with self._connect(write=True) as conn:
-            for portion in batched(eligible, QUEUE_PAGE_SIZE):
-                applied.extend(row[0] for row in conn.execute(
-                    f"""UPDATE jobs SET state = 'retry', next_attempt = ?, error = NULL
-                        WHERE destination = ? AND id IN ({','.join('?' for _ in portion)})
-                        AND state IN ('retry', 'recoverable_failure', 'permanent_failure')
-                        AND committed_parts = 0
-                        AND NOT EXISTS (
-                            SELECT 1 FROM jobs AS other WHERE other.destination = jobs.destination
-                            AND other.path = jobs.path AND (other.rowid > jobs.rowid OR
-                                (other.rowid < jobs.rowid AND (
-                                    other.state IN ('uploading', 'ambiguous') OR
-                                    (other.committed_parts > 0 AND other.state <> 'sent')
-                                )))
-                        ) RETURNING id""",
-                    (time.time(), destination, *portion),
-                ))
+        for portion in batched(dict.fromkeys(job_ids), QUEUE_PAGE_SIZE):
+            with self._connect(write=True) as conn:
+                jobs = conn.execute(
+                    f"""SELECT j.*, e.stage, e.category, EXISTS (
+                            SELECT 1 FROM jobs AS other WHERE other.destination=j.destination AND other.path=j.path
+                            AND other.size >= 0 AND (other.rowid > j.rowid OR
+                                (other.rowid < j.rowid AND
+                                 (other.state IN ('uploading','ambiguous') OR
+                                  (other.committed_parts > 0 AND other.state <> 'sent'))))
+                        ) AS blocked
+                        FROM jobs AS j LEFT JOIN recovery_events AS e ON e.id=(
+                            SELECT id FROM recovery_events WHERE job_id=j.id AND kind='failure' ORDER BY id DESC LIMIT 1
+                        ) WHERE j.destination=? AND j.id IN ({','.join('?' for _ in portion)})""",
+                    (destination, *portion),
+                ).fetchall()
+                for job in jobs:
+                    job_id, attempt = job["id"], job["attempts"]
+                    stage = job["stage"] or ("scan" if job["size"] == -1 else "unknown")
+                    state = "" if job["state"] == "retry" and job["error"] is None else job["state"]
+                    options = recovery_options(state, stage, job["category"], job["encoding"], job["committed_parts"])
+                    if action not in options or action == "reconcile" or job["blocked"] or (excluded and job_id in excluded):
+                        _record(conn, job_id, "skipped", attempt, f"{action}: no longer eligible or in progress.")
+                        continue
+                    if action != "ignore" and job["size"] >= 0 and not job["committed_parts"]:
+                        try:
+                            info = os.stat(job["path"], follow_symlinks=False)
+                            present = stat.S_ISREG(info.st_mode) and (info.st_size, info.st_mtime_ns) == (job["size"], job["mtime_ns"])
+                        except OSError:
+                            present = False
+                        if not present and not (action == "retry" and job["encoding"] == "staged"
+                                                and not os.path.lexists(job["path"])):
+                            _record(conn, job_id, "skipped", attempt, f"{action}: original missing or changed.")
+                            continue
+                    lane = job["encoding"]
+                    if action in {"reencode", "reprocess"}:
+                        compress = needs_encoding(job["path"], job["size"]) if needs_encoding else lane != "direct"
+                        lane = "pending" if action == "reencode" or compress else "direct"
+                        conn.execute("DELETE FROM job_parts WHERE job_id=?", (job_id,))
+                        conn.execute("UPDATE jobs SET digest=NULL WHERE id=?", (job_id,))
+                    state = "cancelled" if action == "ignore" else "retry"
+                    now = time.time()
+                    due = max(now, job["next_attempt"]) if job["category"] == "rate_limit" else now
+                    conn.execute("UPDATE jobs SET state=?,encoding=?,next_attempt=?,error=? WHERE id=?",
+                                 (state, lane, due, "Ignored by operator" if action == "ignore" else None, job_id))
+                    _record(conn, job_id, action, attempt, "Ignored without deleting the original." if action == "ignore"
+                            else "Queued for scan." if stage == "scan" else f"Queued for {lane} processing.")
+                    applied.append(job_id)
         return tuple(applied)
+
+    def record_recovery_check(self, job: Job, message: str) -> None:
+        with self._connect(write=True) as conn:
+            _record(conn, job.id, "reconcile", job.attempts, message, "upload")
+
+    def recent_failures(self, job_id: str) -> int:
+        with self._connect() as conn:
+            return conn.execute(
+                """SELECT count(*) FROM recovery_events WHERE job_id=? AND kind='failure' AND id > coalesce((
+                       SELECT max(id) FROM recovery_events WHERE job_id=? AND kind IN ('retry','reencode','reprocess')
+                   ), 0)""", (job_id, job_id),
+            ).fetchone()[0]
 
     def set_job_paused(self, job_id: str, paused: bool) -> bool:
         with self._connect() as conn:
@@ -674,6 +924,11 @@ class SentFilesDB:
             conn.executemany(
                 "INSERT INTO job_parts(job_id, part_index, path, size) VALUES (?, ?, ?, ?)",
                 ((job_id, index, path, size) for index, (path, size) in enumerate(normalized)),
+            )
+            conn.execute(
+                """UPDATE jobs SET state = CASE encoding WHEN 'pending' THEN 'waiting' ELSE state END,
+                                   encoding = 'staged', error = NULL WHERE id = ?""",
+                (job_id,),
             )
             return True
 

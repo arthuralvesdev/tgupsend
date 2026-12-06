@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import errno
 import logging
 import os
 import random
@@ -18,9 +19,10 @@ from watchdog.observers import Observer
 
 from tgupsend.core.client import DeliveryError, TelegramMTProtoBot
 from tgupsend.core.compressor import CompressionError, VideoCompressor
-from tgupsend.core.config import get_ignored_folders, get_watch_folders, register_log_secrets
+from tgupsend.core.config import get_ignored_folders, get_watch_folders, redact_log_text, register_log_secrets
 from tgupsend.core.db import InstallationLock, Job, SentFilesDB, destination_key
 from tgupsend.core.events import EventEmitter, EventType
+from tgupsend.core.recovery import operation_context
 
 logger = logging.getLogger("TelegramUploader")
 SUPPORTED = TelegramMTProtoBot.SUPPORTED_IMAGES | TelegramMTProtoBot.SUPPORTED_VIDEOS
@@ -59,9 +61,10 @@ def _aggregate(counts: dict[str, int]) -> str:
 
 
 class FileIssue(Exception):
-    def __init__(self, message: str, *, retry: bool = True):
+    def __init__(self, message: str, *, retry: bool = True, category: str = "access"):
         super().__init__(message)
         self.retry = retry
+        self.category = category
 
 
 def _stamp(info: os.stat_result) -> tuple[int, int, int, int]:
@@ -128,12 +131,22 @@ def run_initial_scan(uploader, watch_folder, tracker, stop_event=None) -> None:
     batch: list[str] = []
     total = pending = 0
     batch_notify = getattr(tracker, "notify_many", None)
+    scan_error = getattr(uploader, "_scan_error", None)
+    incidents = uploader.db.scan_incidents(uploader.destination) if scan_error is not None else set()
+
+    def onerror(exc):
+        logger.warning("Watch scan error (%s): %s", type(exc).__name__, exc.filename)
+        if scan_error is not None and exc.filename:
+            scan_error(str(exc.filename), exc)
+
     for root in roots:
-        if not os.path.isdir(root) or is_ignored_path(root, uploader.ignored_folders):
+        if is_ignored_path(root, uploader.ignored_folders):
             continue
-        for directory, dirs, files in os.walk(root, onerror=lambda exc: logger.warning("Watch scan error: %s", type(exc).__name__)):
+        for directory, dirs, files in os.walk(root, onerror=onerror):
             if stop_event is not None and stop_event.is_set():
                 return
+            if directory in incidents:
+                uploader.db.resolve_scan_incident(uploader.destination, directory)
             dirs[:] = [name for name in dirs if name.casefold() not in uploader.ignored_folders]
             for name in files:
                 if Path(name).suffix.lower() not in SUPPORTED:
@@ -163,6 +176,8 @@ class UploaderEngine:
         self.stop_event = ThreadEvent()
         self.pause_event = ThreadEvent()
         self._wake = ThreadEvent()
+        self._encode_wake = ThreadEvent()
+        self._initial_scan_done = ThreadEvent()
         self._scan_wake = ThreadEvent()
         register_log_secrets(cfg)
         self._full_scan = ThreadEvent()
@@ -170,8 +185,9 @@ class UploaderEngine:
         self._lifecycle = Lock()
         self._pending: dict[str, float] = {}
         self._reconcile_requested: dict[str, int | None] = {}
-        self._active: tuple[str, ThreadEvent] | None = None
+        self._active: set[tuple[str, ThreadEvent]] = set()
         self._worker: Thread | None = None
+        self._encoding_thread: Thread | None = None
         self._discovery: Thread | None = None
         self._connection: str | None = None
         self._flood_until = 0.0
@@ -192,6 +208,7 @@ class UploaderEngine:
         self.idle = max(self.quiet, float(cfg.get("folder_idle_seconds", 0)))
         self.interval = max(15, float(cfg.get("reconciliation_interval_seconds", 120)))
         self.delay = max(0.0, float(cfg.get("delay_between_uploads", 1)))
+        self.upload_order = cfg.get("upload_order", "random")
         self._install = InstallationLock(self.db_path, self.session)
         self.db: SentFilesDB | None = None
         self.bot: TelegramMTProtoBot | None = None
@@ -237,22 +254,29 @@ class UploaderEngine:
             try:
                 self.db.recover(self.destination)
                 self._flood_until = self.db.flood_until(self.destination)
+                self.db.classify_encoding(self.destination, self._needs_encoding)
+                VideoCompressor.cleanup_orphans()
+                self._clean_workspaces()
             except BaseException:
                 self._close()
                 raise
             self._connection = None
+            self._initial_scan_done.clear()
             self._full_scan.set()
             self._discovery = Thread(target=self._discover, name="tgupsend-discovery")
+            self._encoding_thread = Thread(target=self._run_encoder, name="tgupsend-encoding")
             self._worker = Thread(target=self._run, name="tgupsend-delivery")
             try:
                 self._discovery.start()
+                self._encoding_thread.start()
                 self._worker.start()
             except BaseException:
                 self.stop_event.set()
+                self._wake_workers()
                 self._scan_wake.set()
-                # Do not drop the lock while discovery can still access the database.
-                if self._discovery.is_alive():
-                    self._discovery.join()
+                for thread in (self._encoding_thread, self._discovery):
+                    if thread.is_alive():
+                        thread.join()
                 self._close()
                 raise
 
@@ -293,18 +317,46 @@ class UploaderEngine:
                 self._full_scan.set()
         self._scan_wake.set()
 
+    def _needs_encoding(self, path: str, size: int) -> bool:
+        return size > self.max_bytes and Path(path).suffix.lower() in TelegramMTProtoBot.SUPPORTED_VIDEOS
+
+    def _scan_error(self, path: str, exc: OSError) -> None:
+        self.db.record_scan_failure(self.destination, path, exc)
+
+    def _retry_scan_sources(self) -> None:
+        for path in self.db.scan_incidents(self.destination, retry_only=True):
+            if self.stop_event.is_set():
+                return
+            if not any(_under(path, root) for root in self.watch_folders) or is_ignored_path(path, self.ignored_folders):
+                self._scan_error(path, PermissionError(errno.EACCES, "Source is outside the monitored folders"))
+                continue
+            try:
+                info = os.stat(path, follow_symlinks=False)
+            except OSError as exc:
+                self._scan_error(path, exc)
+                continue
+            if stat.S_ISREG(info.st_mode) and Path(path).suffix.lower() in SUPPORTED:
+                self.notify_many([path])
+            else:
+                self._scan_error(path, OSError(errno.EIO, "Source could not be enumerated as supported media"))
+
+    def _wake_workers(self) -> None:
+        self._wake.set()
+        self._encode_wake.set()
+
     def notify_many(self, paths: list[str]) -> int:
-        jobs = self.db.enqueue_jobs(paths, self.destination, delay=self.quiet)
+        jobs = self.db.enqueue_jobs(paths, self.destination, stable_for=self.quiet, needs_encoding=self._needs_encoding)
         if jobs:
             for job in jobs:
                 self._job_event(job)
             for folder in {job.folder for job in jobs}:
                 self._publish_folder(folder)
-            self._wake.set()
+            self._wake_workers()
         return len(jobs)
 
     def _discover(self) -> None:
         next_scan = 0.0
+        next_counts = 0.0
         try:
             while not self.stop_event.is_set():
                 self._scan_wake.clear()
@@ -315,12 +367,18 @@ class UploaderEngine:
                         next_scan = now + self.interval
                         self._restart_observer()
                         run_initial_scan(self, self.watch_folders, self, self.stop_event)
+                        self._retry_scan_sources()
+                        self._initial_scan_done.set()
+                        self._wake_workers()
                     with self._sync:
                         due = [path for path, deadline in self._pending.items() if now >= deadline]
                         for path in due:
                             del self._pending[path]
                     if due:
                         self.notify_many(due)
+                    if now >= next_counts:
+                        self.emitter.emit(EventType.QUEUE_STATUS, **self.db.queue_snapshot(self.destination))
+                        next_counts = now + 1
                 except Exception as exc:
                     logger.error("Discovery failed; will rescan (%s)", type(exc).__name__)
                     next_scan = time.monotonic() + min(30, self.interval)
@@ -333,7 +391,7 @@ class UploaderEngine:
 
     def _job_event(self, job: Job) -> None:
         self.emitter.emit(EventType.JOB_CHANGED, id=job.id, path=job.path, filename=Path(job.path).name,
-                          state=job.state, attempts=job.attempts, size_bytes=job.size,
+                          state=job.state, encoding=job.encoding, attempts=job.attempts, size_bytes=job.size,
                           error=job.error, next_attempt=job.next_attempt)
 
     def _publish(self, job_id: str) -> None:
@@ -392,7 +450,7 @@ class UploaderEngine:
         if (os.path.islink(job.path) or _stamp(os.stat(job.path)) != _stamp(snapshot)
                 or _stamp(os.fstat(source.fileno())) != _stamp(snapshot)
                 or (snapshot.st_size, snapshot.st_mtime_ns) != (job.size, job.mtime_ns)):
-            raise FileIssue("Source changed; monitoring will discover its new revision")
+            raise FileIssue("Source changed; monitoring will discover its new revision", category="changed")
 
     @staticmethod
     def _digest(source, cancel: ThreadEvent) -> str:
@@ -420,7 +478,8 @@ class UploaderEngine:
               caption_suffix: str = "") -> int:
         size = os.path.getsize(path)
         if not 0 < size <= self.max_bytes:
-            raise FileIssue(f"File size {size} B exceeds the configured {self.max_bytes} B limit or is empty", retry=False)
+            raise FileIssue(f"File size {size} B exceeds the configured {self.max_bytes} B limit or is empty",
+                            retry=False, category="limit")
         self.emitter.emit(EventType.UPLOAD_STARTED, path=job.path, filename=Path(job.path).name,
                           file_type=kind, size_bytes=size)
         progress = self._progress(EventType.UPLOAD_PROGRESS, job)
@@ -444,43 +503,47 @@ class UploaderEngine:
         work = self._parts_directory(job)
         if any(path.is_symlink() or getattr(path, "is_junction", lambda: False)()
                for path in (work, work.parent, work.parent.parent)):
-            raise FileIssue("Refusing a linked media workspace", retry=False)
+            raise FileIssue("Refusing a linked media workspace", retry=False, category="storage")
         try:
             work.mkdir(parents=True)
         except FileExistsError:
             if not (work / ".tgupsend-owned").is_file():
-                raise FileIssue("Existing media workspace has no ownership marker", retry=False) from None
+                raise FileIssue("Existing media workspace has no ownership marker", retry=False, category="storage") from None
         else:
             (work / ".tgupsend-owned").touch(exist_ok=False)
         return work
 
-    def _save_artifacts(self, job: Job, work: Path, paths: list[str]) -> None:
+    def _save_artifacts(self, job: Job, work: Path, paths: list[str]) -> int:
         manifest = []
+        root = work.resolve()
         for part in paths:
             actual = Path(part).resolve(strict=True)
             size = actual.stat().st_size
-            if not actual.is_relative_to(work.resolve()) or not 0 < size <= self.max_bytes:
-                raise FileIssue("Generated media is outside its owned workspace or size limit", retry=False)
+            if not actual.is_relative_to(root) or not 0 < size <= self.max_bytes:
+                raise FileIssue("Generated media is outside its owned workspace or size limit", retry=False, category="limit")
             with actual.open("r+b") as stream:
                 os.fsync(stream.fileno())
             manifest.append((str(actual), size))
+            # Release scratch ownership before the sender can remove this workspace.
+            VideoCompressor.release_output(part, work_root=work)
         if not self.db.set_parts(job.id, manifest):
             raise InterruptedError
+        return sum(size for _, size in manifest)
 
-    def _send_parts(self, job: Job, verify, cancel: ThreadEvent) -> None:
+    def _send_parts(self, job: Job, parts, verify, cancel: ThreadEvent) -> None:
         self._state(job, "ready")
-        parts = self.db.parts(job.id)
+        expected = self._parts_directory(job).resolve()
         for index, path, size, state, _ in parts:
             if state == "sent":
                 continue
             if state != "pending":
                 raise DeliveryError("ambiguous", "Segment outcome needs reconciliation; no resend attempted")
-            expected = self._parts_directory(job).resolve()
             original = Path(path)
             if original.is_symlink() or not original.resolve().is_relative_to(expected):
-                raise FileIssue("Segment is outside its owned workspace", retry=False)
+                raise FileIssue("Segment is outside its owned workspace", retry=False, category="staging")
             if original.stat().st_size != size:
-                raise FileIssue("Staged segment changed; preserve the original and inspect the manifest", retry=False)
+                raise FileIssue("Staged segment changed; preserve the original and inspect the manifest",
+                                retry=False, category="staging")
 
             def begin(index=index):
                 verify()
@@ -520,41 +583,72 @@ class UploaderEngine:
                 logger.warning("Could not clean owned media workspace (%s)", type(exc).__name__,
                                extra={"operation_id": work.name})
 
-    def _process(self, job: Job, cancel: ThreadEvent) -> None:
+    def _deduplicate(self, job: Job, digest: str, *, check_uncertain: bool = True) -> bool:
+        duplicate = self.db.find_duplicate(self.destination, digest, job.id)
+        if duplicate is not None:
+            self._confirm(job, duplicate[1])
+            return True
+        if check_uncertain and self.db.has_unsettled_copy(self.destination, digest, job.id):
+            raise FileIssue("An identical file has an unconfirmed delivery; reconcile that operation first",
+                            category="unconfirmed")
+        return False
+
+    def _process(self, job: Job, cancel: ThreadEvent) -> tuple[str, int] | None:
         work = None
         artifacts = None
         committed = False
+        staged = False
+        stage = "validation"
+
+        def check_cancelled():
+            if self.stop_event.is_set() or cancel.is_set():
+                raise InterruptedError
+
         try:
             if not any(_under(job.path, root) for root in self.watch_folders):
                 raise FileIssue("Source no longer belongs to a watched folder", retry=False)
-            if self.db.parts(job.id):
+            check_cancelled()
+            if job.encoding == "staged":
+                stage = "upload"
+                parts = self.db.parts(job.id)
+                if not parts:
+                    raise FileIssue("Staged media manifest is missing", retry=False, category="staging")
+                uncommitted = parts and all(part[3] == "pending" for part in parts)
+
                 def verify_staged():
-                    if self.stop_event.is_set() or cancel.is_set():
-                        raise InterruptedError
-                self._send_parts(job, verify_staged, cancel)
+                    check_cancelled()
+                    # The manifest owns a validated snapshot. If the source still
+                    # exists, don't send a revision replaced before the first part.
+                    try:
+                        info = os.stat(job.path, follow_symlinks=False)
+                    except FileNotFoundError:
+                        return
+                    if not stat.S_ISREG(info.st_mode) or (info.st_size, info.st_mtime_ns) != (job.size, job.mtime_ns):
+                        raise FileIssue("Source changed; monitoring will discover its new revision", category="changed")
+
+                verify = verify_staged if uncommitted else check_cancelled
+                verify()
+                if uncommitted and job.digest and self._deduplicate(job, job.digest):
+                    self._clear_workspace(self._parts_directory(job))
+                    return None
+                self._send_parts(job, parts, verify, cancel)
                 return
-            if self.stop_event.is_set() or cancel.is_set():
-                raise InterruptedError
             self.emitter.emit(EventType.FILE_CHECKING, path=job.path, filename=Path(job.path).name,
                               attempt=job.attempts, size_mb=job.size / MIB)
             with _open_source(job.path) as source:
                 snapshot = self._check_source(job, source, cancel)
                 self.emitter.emit(EventType.FILE_STABLE, path=job.path, filename=Path(job.path).name)
-                kind = self.bot.file_type(job.path)
+                encoding = job.encoding == "pending"
+                kind = "video" if encoding else self.bot.file_type(job.path)
                 if kind == "image" and job.size > self.max_bytes:
-                    raise FileIssue(f"Image is above the {self.max_bytes} B upload limit", retry=False)
+                    raise FileIssue(f"Image is above the {self.max_bytes} B upload limit", retry=False, category="limit")
                 digest = job.digest or self._digest(source, cancel)
                 self._state(job, "validating", digest=digest)
-                duplicate = self.db.find_duplicate(self.destination, digest, job.id)
-                if duplicate is not None:
-                    self._confirm(job, duplicate[1])
+                if self._deduplicate(job, digest, check_uncertain=not encoding):
                     return
-                if self.db.has_unsettled_copy(self.destination, digest, job.id):
-                    raise FileIssue("An identical file has an unconfirmed delivery; reconcile that operation first")
 
                 def verify():
-                    if cancel.is_set() or self.stop_event.is_set():
-                        raise InterruptedError
+                    check_cancelled()
                     self._guard(job, source, snapshot)
 
                 def before_commit():
@@ -563,49 +657,49 @@ class UploaderEngine:
                     self._state(job, "uploading")
                     committed = True
 
+                if encoding:
+                    stage = "encoding"
+                    self._state(job, "compressing")
+                    encoder = self.cfg.get("encoder", "auto")
+                    self.emitter.emit(EventType.COMPRESSION_STARTED, path=job.path, filename=Path(job.path).name,
+                                      size_mb=job.size / MIB, target_mb=self.target_mb, encoder=encoder)
+                    progress = self._progress(EventType.COMPRESSION_PROGRESS, job)
+
+                    def report(pct, speed, eta, bar, **fields):
+                        progress(pct=pct, speed=speed, eta=eta, bar=bar, **fields)
+
+                    self._clear_workspace(self._parts_directory(job))
+                    work = self._work_directory(job)
+                    try:
+                        output = VideoCompressor.compress(
+                            job.path, target_mb=self.target_mb, max_bytes=self.max_bytes, encoder=encoder, work_root=work,
+                            stop_event=cancel, on_progress=report)
+                    except CompressionError as exc:
+                        if not self.cfg.get("split_oversize", False) or not getattr(exc, "can_split", False):
+                            raise
+                        artifacts = VideoCompressor.split(job.path, target_mb=self.target_mb,
+                                                         max_bytes=self.max_bytes, encoder=encoder,
+                                                         stop_event=cancel, on_progress=report, work_root=work)
+                    else:
+                        artifacts = [output] if output else None
+                    if not artifacts:
+                        raise InterruptedError
+                    self._state(job, "validating_compression")
+                    verify()
+                    size = self._save_artifacts(job, work, artifacts)
+                    staged = True
+                    return artifacts[0], size
                 if kind == "video":
-                    if job.size > self.max_bytes:
-                        self._state(job, "compressing")
-                        encoder = self.cfg.get("encoder", "auto")
-                        self.emitter.emit(EventType.COMPRESSION_STARTED, path=job.path, filename=Path(job.path).name,
-                                          size_mb=job.size / MIB, target_mb=self.target_mb, encoder=encoder)
-                        progress = self._progress(EventType.COMPRESSION_PROGRESS, job)
-                        work = self._work_directory(job)
-                        try:
-                            output = VideoCompressor.compress(
-                                job.path, target_mb=self.target_mb, max_bytes=self.max_bytes, encoder=encoder, work_root=work,
-                                stop_event=cancel, on_progress=lambda pct, speed, eta, bar, **fields: progress(
-                                    pct=pct, speed=speed, eta=eta, bar=bar, **fields))
-                        except CompressionError as exc:
-                            if not self.cfg.get("split_oversize", False) or not getattr(exc, "can_split", False):
-                                raise
-                            artifacts = VideoCompressor.split(job.path, target_mb=self.target_mb,
-                                                             max_bytes=self.max_bytes, encoder=encoder,
-                                                             stop_event=cancel, on_progress=None, work_root=work)
-                        else:
-                            artifacts = [output] if output else None
-                        if not artifacts:
-                            raise InterruptedError
-                        self._state(job, "validating_compression")
-                        self.emitter.emit(EventType.COMPRESSION_FINISHED, path=job.path, filename=Path(job.path).name,
-                                          compressed_path=artifacts[0],
-                                          final_mb=sum(os.path.getsize(p) for p in artifacts) / MIB)
-                        verify()
-                        self._save_artifacts(job, work, artifacts)
-                        for artifact in artifacts:
-                            VideoCompressor.release_output(artifact, work_root=work)
-                        artifacts = None
-                        self._send_parts(job, verify, cancel)
-                        return
-                    elif not VideoCompressor.validate_for_upload(job.path, stop_event=cancel, max_bytes=self.max_bytes):
+                    if not VideoCompressor.validate_for_upload(job.path, stop_event=cancel, max_bytes=self.max_bytes):
                         raise InterruptedError
                 elif kind == "image":
                     if not VideoCompressor.validate_image(job.path, stop_event=cancel, max_bytes=self.max_bytes):
                         raise InterruptedError
                 else:
-                    raise FileIssue("Unsupported media type", retry=False)
+                    raise FileIssue("Unsupported media type", retry=False, category="format")
                 verify()
                 self._state(job, "ready")
+                stage = "upload"
                 message_id = self._send(job, job.path, kind, cancel, job.id, before_commit)
                 self._confirm(job, message_id)
                 self._set_connection("connected")
@@ -613,55 +707,67 @@ class UploaderEngine:
             if exc.kind in {"auth", "retry"}:
                 self._set_connection("disconnected")
             self._defer_destination(exc.retry_after)
-            self._fail(job, str(exc), exc.kind, exc.retry_after)
+            self._fail(job, str(exc), exc.kind, exc.retry_after, diagnosis=("upload", exc.category, type(exc).__name__))
         except InterruptedError:
             current = self.db.job(job.id)
             if current.state not in {"cancelled", "paused", "sent", "superseded"}:
                 kind = "ambiguous" if committed or current.state == "uploading" else "cancelled"
-                self._fail(job, "Operation interrupted; original retained", kind)
+                self._fail(job, "Operation interrupted; original retained", kind,
+                           diagnosis=(stage, "interrupted", "InterruptedError"))
         except CompressionError as exc:
-            self._fail(job, str(exc), "retry" if exc.recoverable else "permanent")
+            self._fail(job, str(exc), "retry" if exc.recoverable else "permanent",
+                       diagnosis=(stage, exc.category, type(exc).__name__))
         except FileIssue as exc:
-            self._fail(job, str(exc), "retry" if exc.retry else "permanent")
+            self._fail(job, str(exc), "retry" if exc.retry else "permanent",
+                       diagnosis=(stage, exc.category, type(exc).__name__))
         except OSError as exc:
             current = self.db.job(job.id)
-            self._fail(job, f"Source or working disk unavailable ({type(exc).__name__}); check locks and free space",
-                       "ambiguous" if committed or current.state == "uploading" else "retry")
+            category = ("storage" if exc.errno == errno.ENOSPC else
+                        "staging" if job.encoding == "staged" else "access")
+            self._fail(job, exc.strerror or type(exc).__name__,
+                       "ambiguous" if committed or current.state == "uploading" else "retry",
+                       diagnosis=(stage, category, type(exc).__name__))
         except Exception as exc:
             logger.error("Job processing raised %s", type(exc).__name__, extra={"operation_id": job.id})
             current = self.db.job(job.id)
             self._fail(job, f"Unexpected processing failure ({type(exc).__name__}); consult diagnostics",
-                       "ambiguous" if committed or current.state == "uploading" else "unexpected")
+                       "ambiguous" if committed or current.state == "uploading" else "unexpected",
+                       diagnosis=(stage, "unknown", type(exc).__name__))
         finally:
-            if artifacts:
-                for artifact in artifacts:
+            if not staged and work is not None:
+                for artifact in artifacts or ():
                     VideoCompressor.release_output(artifact, work_root=work)
-            if work is not None and not self.db.parts(job.id):
                 self._clear_workspace(work)
+        return None
 
-    def _fail(self, job: Job, error: str, kind: str, retry_after: float | None = None) -> None:
+    def _fail(self, job: Job, error: str, kind: str, retry_after: float | None = None, *, diagnosis) -> None:
+        stage, category, error_type = diagnosis
+        error = redact_log_text(error)
         if kind == "ambiguous":
             state, due = "ambiguous", None
+            stage, category = "upload", "unconfirmed"
         elif kind in {"permanent", "auth"}:
             state, due = "permanent_failure", None
         elif kind == "cancelled":
             state, due = "retry", time.time()
-        elif job.attempts >= 8 and kind == "unexpected":
-            state, due = "recoverable_failure", None
+        elif self.db.recent_failures(job.id) >= 7:
+            state, due = "recoverable_failure", time.time() + retry_after if retry_after else None
         else:
             state = "retry"
             delay = min(1800, 5 * 2 ** min(job.attempts - 1, 9))
             due = time.time() + max(retry_after or 0, random.uniform(delay / 2, delay))
-        if not self.db.update(job.id, state, error=error, next_attempt=due):
+        if not self.db.update(job.id, state, error=error, next_attempt=due, diagnosis=(stage, category, error_type)):
             return  # The job was cancelled or superseded before dispatch.
         log = logger.warning if state in {"permanent_failure", "recoverable_failure", "ambiguous"} else logger.info
         log("Queue delivery outcome: %s", state, extra={"operation_id": job.id, "state": state,
             "error": error, "attempt": job.attempts, "next_attempt": due, "size_bytes": job.size})
         self._publish(job.id)
-        self.emitter.emit(EventType.UPLOAD_FAILED, path=job.path, filename=Path(job.path).name,
-                          error=error, next_attempt=due, state=state)
+        if job.encoding != "pending":
+            self.emitter.emit(EventType.UPLOAD_FAILED, path=job.path, filename=Path(job.path).name,
+                              error=error, next_attempt=due, state=state)
 
-    def _reconcile(self, job: Job, message_id: int | None = None) -> None:
+    def _reconcile(self, job: Job, message_id: int | None = None, *, manual: bool = False) -> None:
+        result = "No matching receipt found. Delivery remains unconfirmed; nothing was resent."
         def receipt(operation_id):
             return self.bot.reconcile(operation_id) if message_id is None else self.bot.reconcile(operation_id, message_id)
         try:
@@ -669,16 +775,23 @@ class UploaderEngine:
                 if state in {"uploading", "ambiguous"}:
                     msg = receipt(f"{job.id}-{index}")
                     if msg and self.db.confirm_part(job.id, index, msg):
+                        result = f"Verified Telegram receipt {msg} for part {index + 1}."
                         self._publish(job.id)
                         if self.db.job(job.id).state == "sent":
                             self._finish_parts(job)
                     return
             msg = receipt(job.id)
             if msg:
+                result = f"Verified Telegram receipt {msg}."
                 self._confirm(job, msg)
         except DeliveryError as exc:
             self._defer_destination(exc.retry_after)
+            result = redact_log_text(str(exc))
             logger.warning("Delivery remains unconfirmed (%s)", exc.kind, extra={"operation_id": job.id})
+        finally:
+            if manual:
+                self.db.record_recovery_check(job, result)
+                self._publish(job.id)
 
     def _defer_destination(self, retry_after: float | None) -> None:
         if retry_after:
@@ -695,16 +808,62 @@ class UploaderEngine:
             if not (work / ".tgupsend-owned").is_file():
                 continue
             job = self.db.job(work.name)
-            obsolete = job is None or job.state == "sent"
+            obsolete = job is None or job.state == "sent" or (
+                job.state == "cancelled" and job.error == "Superseded by a newer file generation"
+            )
             if obsolete or (work.stat().st_mtime < cutoff and not self.db.parts(work.name)):
                 self._clear_workspace(work)
 
+    def _activate(self, job: Job) -> ThreadEvent:
+        cancel = ThreadEvent()
+        with self._sync:
+            self._active.add((job.id, cancel))
+            if self.stop_event.is_set():
+                cancel.set()
+        return cancel
+
+    def _run_job(self, job: Job) -> tuple[str, int] | None:
+        cancel = self._activate(job)
+        context = operation_context.set(job.id)
+        try:
+            self._publish(job.id)
+            return self._process(job, cancel)
+        except Exception as exc:
+            logger.error("Queue worker recovered from %s", type(exc).__name__, extra={"operation_id": job.id})
+            self.db.recover(self.destination, job_id=job.id)
+            self.stop_event.wait(2)
+            return None
+        finally:
+            operation_context.reset(context)
+            with self._sync:
+                self._active.remove((job.id, cancel))
+
+    def _run_encoder(self) -> None:
+        while not self.stop_event.is_set():
+            self._encode_wake.clear()
+            if self._initial_scan_done.is_set() and not self.pause_event.is_set():
+                try:
+                    job = self.db.claim(self.destination, encoding=True)
+                    if job is not None:
+                        output = self._run_job(job)
+                        self._wake.set()
+                        if output is not None:
+                            self._publish(job.id)
+                            path, size = output
+                            self.emitter.emit(EventType.COMPRESSION_FINISHED, path=job.path,
+                                              filename=Path(job.path).name, compressed_path=path, final_mb=size / MIB)
+                        continue
+                except Exception as exc:
+                    logger.error("Encoding queue recovered from %s", type(exc).__name__)
+                    self.stop_event.wait(2)
+            self._encode_wake.wait(1)
+
     def _run(self) -> None:
-        next_counts = next_reconcile = next_connect = 0.0
+        next_reconcile = next_connect = 0.0
+        active_folder = None
+        shuffle = self.upload_order == "random"
         try:
             self.emitter.emit(EventType.STATUS_CHANGED, status="running")
-            VideoCompressor.cleanup_orphans()
-            self._clean_workspaces()
             jobs = self.list_jobs()
             for job in jobs:
                 self._job_event(job)
@@ -715,10 +874,6 @@ class UploaderEngine:
                 self._wake.clear()
                 now = time.monotonic()
                 try:
-                    if now >= next_counts:
-                        counts = self.db.queue_counts(self.destination)
-                        self.emitter.emit(EventType.QUEUE_STATUS, counts=counts)
-                        next_counts = now + 1
                     if not self.pause_event.is_set() and time.time() >= self._flood_until:
                         if now >= next_connect:
                             connected = self.bot.check_connection(stop_event=self.stop_event)
@@ -741,44 +896,44 @@ class UploaderEngine:
                                 jobs = self.db.list_jobs(self.destination, limit=1, offset=reconcile_offset,
                                                          states=("ambiguous",))
                                 reconcile_offset = reconcile_offset + 1 if jobs else 0
-                                candidates = [(job, None) for job in jobs]
-                            for job, message_id in candidates:
-                                if job is None or job.state != "ambiguous":
+                                candidates = [(candidate, None) for candidate in jobs]
+                            for candidate, message_id in candidates:
+                                if candidate is None or candidate.state != "ambiguous":
                                     continue
-                                if self.stop_event.is_set() or self.pause_event.is_set() or time.time() < self._flood_until:
-                                    if message_id is not None:
+                                if (self.stop_event.is_set() or self.pause_event.is_set()
+                                        or time.time() < self._flood_until):
+                                    if candidate.id in requested:
                                         with self._sync:
-                                            self._reconcile_requested.setdefault(job.id, message_id)
+                                            self._reconcile_requested.setdefault(candidate.id, message_id)
                                     continue
-                                self._reconcile(job, message_id)
+                                self._reconcile(candidate, message_id, manual=bool(requested))
                             next_reconcile = now + self.interval
-                        if not (self.stop_event.is_set() or self.pause_event.is_set()) and time.time() >= self._flood_until:
-                            job = self.db.claim(self.destination)
-                            if job:
-                                cancel = ThreadEvent()
-                                with self._sync:
-                                    self._active = (job.id, cancel)
-                                try:
-                                    self._publish(job.id)
-                                    self._process(job, cancel)
-                                finally:
-                                    with self._sync:
-                                        self._active = None
+                        if (self._initial_scan_done.is_set() and not self.stop_event.is_set()
+                                and not self.pause_event.is_set() and time.time() >= self._flood_until):
+                            if shuffle:
+                                job = self.db.claim(self.destination, shuffle=True)
+                            else:
+                                active_folder = self.db.next_upload_folder(self.destination, active_folder)
+                                job = self.db.claim(self.destination, folder=active_folder) if active_folder else None
+                            if job is not None:
+                                self._run_job(job)
                                 if self._connection != "connected":
                                     next_connect = min(next_connect, time.monotonic() + 1)
                                 self.stop_event.wait(self.delay)
                                 continue
                 except Exception as exc:
                     logger.error("Delivery loop recovered from %s", type(exc).__name__)
-                    if not self.stop_event.is_set():
-                        self.db.recover(self.destination)
                     self.stop_event.wait(2)
                 self._wake.wait(1)
         finally:
             self.stop_event.set()
+            with self._sync:
+                for _, cancel in self._active:
+                    cancel.set()
+            self._encode_wake.set()
             self._scan_wake.set()
-            if self._discovery is not None:
-                self._discovery.join()
+            self._encoding_thread.join()
+            self._discovery.join()
             self._close()
             self.emitter.emit(EventType.STATUS_CHANGED, status="stopped")
 
@@ -786,16 +941,25 @@ class UploaderEngine:
         return self.db.list_jobs(self.destination, limit=1000) if self.db is not None else []
 
     def retry_job(self, job_id: str) -> bool:
-        return self._control(self.db.retry_job, job_id) if self.db else False
+        if self.db is None:
+            return False
+        job = self.db.job(job_id)
+        if job and job.size < 0:
+            return bool(self.retry_failed_batch((job_id,)))
+        return self._control(self.db.retry_job, job_id)
 
-    def retry_failed_batch(self, job_ids: tuple[str, ...]) -> tuple[str, ...]:
+    def retry_failed_batch(self, job_ids: tuple[str, ...], action: str = "retry") -> tuple[str, ...]:
         if self.db is None:
             return ()
-        applied = self.db.retry_failed_batch(self.destination, job_ids)
+        with self._sync:
+            excluded = {job_id for job_id, _ in self._active}
+            applied = self.db.retry_failed_batch(self.destination, job_ids, action, self._needs_encoding, excluded=excluded)
         for job_id in applied:
             self._publish(job_id)
         if applied:
-            self._wake.set()
+            if action == "retry" and self.db.scan_incidents(self.destination, retry_only=True):
+                self._request_scan()
+            self._wake_workers()
         return applied
 
     def set_job_paused(self, job_id: str, paused: bool) -> bool:
@@ -805,8 +969,9 @@ class UploaderEngine:
         if self.db is None or not self._control(self.db.cancel_job, job_id):
             return False
         with self._sync:
-            if self._active and self._active[0] == job_id:
-                self._active[1].set()
+            for active_id, cancel in self._active:
+                if active_id == job_id:
+                    cancel.set()
         return True
 
     def _control(self, action, job_id: str, *args) -> bool:
@@ -814,7 +979,7 @@ class UploaderEngine:
         if job is None or not action(job_id, *args):
             return False
         self._publish(job_id)
-        self._wake.set()
+        self._wake_workers()
         return True
 
     def request_reconciliation(self, job_id: str, message_id: int | None = None) -> bool:
@@ -834,7 +999,7 @@ class UploaderEngine:
 
     def resume(self) -> None:
         self.pause_event.clear()
-        self._wake.set()
+        self._wake_workers()
         self.emitter.emit(EventType.STATUS_CHANGED, status="running")
 
     def _close(self) -> None:
@@ -848,11 +1013,13 @@ class UploaderEngine:
     def stop(self) -> None:
         self.stop_event.set()
         with self._sync:
-            if self._active:
-                self._active[1].set()
+            for _, cancel in self._active:
+                cancel.set()
         self._scan_wake.set()
-        self._wake.set()
-        if self._worker is not None and self._worker is not current_thread() and self._worker.ident is not None:
+        self._wake_workers()
+        caller = current_thread()
+        if (self._worker is not None and self._worker.ident is not None
+                and caller not in (self._worker, self._encoding_thread, self._discovery)):
             self._worker.join()
         elif self._worker is None or self._worker.ident is None:
             self._close()

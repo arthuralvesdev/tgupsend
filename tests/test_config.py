@@ -28,6 +28,7 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(float(loaded["target_size_mb"]), 1980)
         self.assertFalse(loaded["split_oversize"])
         self.assertEqual(loaded["reconciliation_interval_seconds"], 120)
+        self.assertEqual(loaded["theme"], "dark")
 
     def test_invalid_json_errors_identify_location_without_source_text(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -56,6 +57,15 @@ class TestConfig(unittest.TestCase):
             path.write_text('{"upload_workers": 0, "reconciliation_interval_seconds": "NaN"}', encoding="utf-8")
             with self.assertRaisesRegex(config.ConfigError, r"upload_workers.*reconciliation_interval_seconds"):
                 config.load_config(path)
+
+    def test_rejects_invalid_appearance_preference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            for value in ('"unknown"', "[]"):
+                with self.subTest(value=value):
+                    path.write_text(f'{{"theme": {value}}}', encoding="utf-8")
+                    with self.assertRaisesRegex(config.ConfigError, "Parameter 'theme'"):
+                        config.load_config(path)
 
     def test_failed_save_preserves_previous_config_and_removes_temporary_file(self):
         with tempfile.TemporaryDirectory() as tmp:

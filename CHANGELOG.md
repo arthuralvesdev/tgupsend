@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.6.0
+
+- Use the system UI font in the Studio desktop design instead of bundled font files.
+- Queue oversized videos during the startup scan and encode them continuously, independently of uploads and Telegram connectivity. Show separate pending counts and per-file encoding and upload states.
+- Choose sequential delivery by folder or random delivery across folders in Settings. The active order is shown in the status bar.
+- Switch between Light, Dark, and absolute-black Dark OLED in Settings. The theme applies immediately and is saved per profile without restarting monitoring.
+- Diagnose scan, validation, encoding and upload failures in Central de Erros, with per-file history, related logs, and guarded individual or batch actions.
+
 ## 3.5.0
 
 - Add a searchable offline queue with state and folder filters, paging, and guarded batch retries. Unconfirmed deliveries remain protected.

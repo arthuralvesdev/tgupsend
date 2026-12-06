@@ -227,6 +227,13 @@ class TestQueueStore(unittest.TestCase):
         self.assertTrue(db.start_part(job.id, 1))
         self.assertTrue(db.reset_part(job.id, 1))  # Transport verified nonacceptance.
         self.assertFalse(db.reset_part(job.id, 1))
+        self.assertTrue(db.update(job.id, "permanent_failure", error="Telegram rejected part 2",
+                                  diagnosis=("upload", "rejected", "DeliveryError")))
+        self.assertEqual(db.retry_failed_batch("chat-a", [job.id], "reprocess"), ())
+        self.assertEqual(db.retry_failed_batch("chat-a", [job.id]), (job.id,))
+        self.assertEqual(db.claim("chat-a").id, job.id)
+        self.assertTrue(db.update(job.id, "ready"))
+        self.assertFalse(db.start_part(job.id, 0))
         self.assertTrue(db.start_part(job.id, 1))
         self.assertTrue(db.confirm_part(job.id, 1, 52))
         self.assertEqual(db.parts(job.id), [(0, *manifest[0], "sent", 51), (1, *manifest[1], "sent", 52)])
@@ -239,10 +246,10 @@ class TestQueueStore(unittest.TestCase):
         paths = [self.media(f"other/{i}.png") for i in range(QUEUE_PAGE_SIZE + 2)]
         self.db.enqueue_many(paths, "chat-a")
         self.db.enqueue(self.media("unrelated.png"), "chat-b")
-        page, total, counts = read_queue_page(str(self.db_path), "chat-a", 0, "", "", "")
+        page, total, snapshot = read_queue_page(str(self.db_path), "chat-a", 0, "", "", "")
         self.assertEqual(len(page), QUEUE_PAGE_SIZE)
         self.assertEqual(total, QUEUE_PAGE_SIZE + 3)
-        self.assertEqual(counts["permanent_failure"], 1)
+        self.assertEqual(snapshot["counts"]["permanent_failure"], 1)
         page, total, _ = read_queue_page(str(self.db_path), "chat-a", QUEUE_PAGE_SIZE, "", "", "")
         self.assertEqual((len(page), page[-1].id, total), (3, older.id, QUEUE_PAGE_SIZE + 3))
         page, total, _ = read_queue_page(str(self.db_path), "chat-a", 0, "CLIP_100%", "ÁLBUM", "permanent_failure")
@@ -273,6 +280,38 @@ class TestQueueStore(unittest.TestCase):
         self.assertEqual(self.db.job(foreign.id).state, "permanent_failure")
         self.assertEqual(self.db.job(missing_job.id).state, "permanent_failure")
         self.assertEqual(self.db.job(changed_job.id).state, "permanent_failure")
+
+    def test_recovery_batch_preserves_uncertain_delivery_and_can_ignore_without_deleting(self):
+        unsafe = self.claim_file(self.media("uncertain.png"))
+        self.begin_send(unsafe)
+        self.assertTrue(self.db.update(unsafe.id, "ambiguous", error="No Telegram receipt",
+                                       diagnosis=("upload", "unconfirmed", "DeliveryError")))
+        bad = self.claim_file(self.media("corrupt.png"))
+        self.assertTrue(self.db.update(bad.id, "permanent_failure", error="Cannot decode",
+                                       diagnosis=("validation", "media", "InvalidMedia")))
+        self.assertEqual(self.db.retry_failed_batch("chat-a", [unsafe.id, bad.id], "ignore"), (bad.id,))
+        self.assertEqual(self.db.job(unsafe.id).state, "ambiguous")
+        self.assertEqual(self.db.job(bad.id).state, "cancelled")
+        self.assertTrue(Path(bad.path).is_file())
+        self.assertIsNone(self.db.claim("chat-a"))
+
+    def test_reprocess_clears_staging_and_digest_but_retry_preserves_them(self):
+        first = self.claim_file(self.media("encoded.mp4"))
+        part = self.media("parts/output.mp4", b"staged")
+        self.assertTrue(self.db.update(first.id, "validating", digest="initial-digest"))
+        self.assertTrue(self.db.set_parts(first.id, [(str(part), 6)]))
+        self.assertTrue(self.db.update(first.id, "permanent_failure", error="Bad staging",
+                                       diagnosis=("upload", "staging", "FileIssue")))
+        self.assertEqual(self.db.retry_failed_batch("chat-a", [first.id]), (first.id,))
+        self.assertEqual(self.db.claim("chat-a").id, first.id)
+        self.assertEqual(self.db.job(first.id).digest, "initial-digest")
+        self.assertTrue(self.db.parts(first.id))
+        self.assertTrue(self.db.update(first.id, "permanent_failure", error="Bad staging again",
+                                       diagnosis=("upload", "staging", "FileIssue")))
+        self.assertEqual(self.db.retry_failed_batch("chat-a", [first.id], "reprocess", lambda *_: False), (first.id,))
+        self.assertIsNone(self.db.job(first.id).digest)
+        self.assertEqual(self.db.parts(first.id), [])
+        self.assertTrue(Path(first.path).is_file())
 
     def test_lock_excludes_shared_database_or_session_across_processes(self):
         session = self.root / "sender"

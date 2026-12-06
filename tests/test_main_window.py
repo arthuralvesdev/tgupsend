@@ -6,10 +6,13 @@ import os
 import sys
 import tempfile
 import unittest
-from PySide6.QtCore import QCoreApplication, QEvent
+from unittest.mock import patch
+
+from PySide6.QtCore import QCoreApplication, QEvent, QTimer
+from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import QApplication
 
-from tgupsend.core.config import save_config, DEFAULT_CONFIG
+from tgupsend.core.config import DEFAULT_CONFIG, load_config, save_config
 from tgupsend.gui.main_window import MainWindow
 
 
@@ -42,6 +45,36 @@ class TestMainWindow(unittest.TestCase):
         self.assertEqual(self.window.bar_upload.value(), 0)
         self.assertEqual(self.window.bar_compression.value(), 0)
         self.assertTrue(self.window.btn_start.isEnabled())
+
+    def test_appearance_applies_and_persists_without_reloading_monitoring(self):
+        samples = []
+
+        def choose_themes():
+            dialog = app.activeModalWidget()
+            for name in ("Light", "Dark", "Dark OLED"):
+                dialog.combo_theme.setCurrentText(name)
+                samples.append((dialog.combo_theme.currentText(), app.palette().color(QPalette.Window).name()))
+            dialog.reject()
+
+        self.window.show()
+        with patch.object(self.window.worker, "reload_config") as reload_config:
+            QTimer.singleShot(0, choose_themes)
+            self.window.btn_settings.click()
+            reload_config.assert_not_called()
+
+        self.assertEqual([name for name, _ in samples], ["Light", "Dark", "Dark OLED"])
+        self.assertEqual(len({color for _, color in samples}), 3)
+        self.assertEqual(samples[-1][1], "#000000")
+        self.assertEqual(load_config(self.config_file)["theme"], "dark_oled")
+
+        reopened = MainWindow(config_path=self.config_file)
+        try:
+            self.assertEqual(reopened.cfg["theme"], "dark_oled")
+            self.assertEqual(reopened.palette().color(QPalette.Window).name(), "#000000")
+        finally:
+            reopened.force_quit()
+            reopened.worker.shutdown(wait=True)
+            reopened.deleteLater()
 
     def test_telemetry_signals_update_ui(self):
         # Test upload progress signal updates UI bar
