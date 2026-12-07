@@ -218,6 +218,8 @@ cp config.example.json config.json
 | `file_stable_seconds` | `float` | `10` | Tiempo mínimo sin modificaciones para considerar estable un archivo. |
 | `file_stable_checks` | `int` | `3` | Número de comprobaciones sucesivas de tamaño invariable. |
 | `delay_between_uploads` | `float` | `1` | Intervalo en segundos entre envíos sucesivos para evitar flood. |
+| `upload_order` | `string` | `"priority"` | Prioriza una carpeta sin esperar a la conversión; `"folder"` conserva el orden estricto y `"productive"` selecciona entre todos los archivos listos. El valor anterior `"random"` se convierte en `"productive"`. |
+| `excluded_paths` | `array` | `[]` | Archivos o árboles de directorios excluidos en la vista previa. No elimina los originales. |
 | `split_oversize` | `bool` | `false` | Permite partes reproducibles si un video no cabe en un solo archivo. |
 | `enable_notifications` | `bool` | `true` | Habilita notificaciones nativas del sistema operativo en la bandeja. |
 | `ignored_folders` | `array` | `["Screens"]` | Lista de nombres de carpetas excluidas automáticamente del escaneo. |
@@ -242,6 +244,8 @@ python -m tgupsend
 - 📊 **Telemetría en Tiempo Real:** Velocidad de subida (MB/s), barra de progreso, tiempo estimado y transcodificación de FFmpeg.
 - ⚙️ **Diálogo de Configuración:** Gestión visual de credenciales, selector de directorios y botón de prueba de conexión.
 - 🛎️ **Integración en la Bandeja del Sistema:** Minimiza limpiamente continuando el monitoreo; menú contextual para pausar, reanudar o restaurar.
+- **Gestión de la cola:** Cambia el orden sin interrumpir la subida actual, ajusta prioridades y pausa carpetas. El panel indica el motivo de la espera y estima la finalización con mediciones reales de subida y conversión.
+- **Vista previa de la biblioteca:** Revisa y excluye archivos o carpetas antes de iniciar el monitoreo.
 - 📜 **Historial de Actividad y Registros en Vivo:** Consulta directa a la base de datos SQLite y consola de logs coloreados en tiempo real.
 
 ---

@@ -32,13 +32,14 @@ from PySide6.QtWidgets import (
 )
 from telethon.sessions import MemorySession
 
-from tgupsend.core.config import DEFAULT_CONFIG, THEMES, get_configured_watch_folders, register_log_secrets, validate_config
+from tgupsend.core.config import (
+    DEFAULT_CONFIG, LANGUAGES, THEMES, UPLOAD_ORDERS, get_configured_watch_folders,
+    normalize_upload_order, register_log_secrets, validate_config,
+)
 from tgupsend.core.client import TelegramMTProtoBot
 from tgupsend.core.autostart import set_autostart, is_autostart_enabled
+from tgupsend.core.i18n import set_language, tr
 from tgupsend.gui.studio import CORAL, GREEN, PRIMARY, IconLabel, set_tone, ui_font
-
-UPLOAD_ORDER_LABELS = {"folder": "Sequencial por pasta", "random": "Aleatória"}
-THEME_LABELS = {"light": "Claro", "dark": "Escuro", "dark_oled": "Escuro OLED"}
 
 
 class SettingsDialog(QDialog):
@@ -46,6 +47,7 @@ class SettingsDialog(QDialog):
 
     config_saved = Signal(dict)
     theme_changed = Signal(str)
+    language_changed = Signal(str)
     _connection_test_finished = Signal(bool)
 
     def __init__(
@@ -54,10 +56,8 @@ class SettingsDialog(QDialog):
         parent: Optional[QWidget] = None,
         *,
         profile_dir: Optional[str] = None,
-        upload_order_locked: bool = False,
     ):
         super().__init__(parent)
-        self.setWindowTitle("tgupsend — Configurações")
         self.resize(1060, 760)
         self.setMinimumSize(540, 480)
         self.profile_dir = profile_dir if profile_dir is not None else os.getcwd()
@@ -66,15 +66,18 @@ class SettingsDialog(QDialog):
         if "watch_folder" in current_config and "watch_folders" not in current_config:
             self.cfg.pop("watch_folders", None)
         self.cfg.update(current_config)
+        self.cfg["upload_order"] = normalize_upload_order(self.cfg["upload_order"])
+        set_language(self.cfg.get("language"))
 
         self._initial_cfg = dict(self.cfg)
+        self._text_bindings: list[tuple[Any, str]] = []
         self._init_ui()
         self._load_values()
-        if upload_order_locked:
-            self.combo_upload_order.setEnabled(False)
-            self.combo_upload_order.setToolTip("Pare o monitoramento antes de alterar a ordem de envio.")
+        self._loaded_values = self.get_config_dict()
+        self.retranslate_ui()
         self._connection_test_finished.connect(self._on_connection_test_finished)
         self.combo_theme.currentIndexChanged.connect(lambda: self.theme_changed.emit(self.combo_theme.currentData()))
+        self.combo_language.currentIndexChanged.connect(lambda: self.language_changed.emit(self.combo_language.currentData()))
 
     def _init_ui(self) -> None:
         main_layout = QVBoxLayout(self)
@@ -83,24 +86,24 @@ class SettingsDialog(QDialog):
 
         title_column = QVBoxLayout()
         title_column.setSpacing(2)
-        heading = QLabel("Configurações")
-        heading.setObjectName("studioHeading")
-        caption = QLabel("Configure o Telegram MTProto, FFmpeg e as regras de envio.")
-        caption.setObjectName("studioMuted")
-        caption.setWordWrap(True)
-        title_column.addWidget(heading)
-        title_column.addWidget(caption)
+        self.lbl_heading = QLabel()
+        self.lbl_heading.setObjectName("studioHeading")
+        self.lbl_caption = QLabel()
+        self.lbl_caption.setObjectName("studioMuted")
+        self.lbl_caption.setWordWrap(True)
+        title_column.addWidget(self.lbl_heading)
+        title_column.addWidget(self.lbl_caption)
         self._page_header = QBoxLayout(QBoxLayout.LeftToRight)
         self._page_header.addLayout(title_column, 1)
         header = QHBoxLayout()
-        self.btn_back = QPushButton("←  Voltar para a Fila")
+        self.btn_back = QPushButton()
         self.btn_back.clicked.connect(self.reject)
         header.addWidget(self.btn_back)
         header.addStretch()
-        self.btn_discard = QPushButton("Descartar")
+        self.btn_discard = QPushButton()
         self.btn_discard.clicked.connect(self._discard_changes)
         header.addWidget(self.btn_discard)
-        self.btn_save = QPushButton("Salvar Configurações")
+        self.btn_save = QPushButton()
         self.btn_save.setProperty("primary", True)
         self.btn_save.clicked.connect(self._on_save)
         header.addWidget(self.btn_save)
@@ -118,28 +121,31 @@ class SettingsDialog(QDialog):
         cards = QVBoxLayout(content)
         cards.setContentsMargins(0, 0, 0, 0)
         cards.setSpacing(14)
-        appearance = self._make_card("Aparência", "As alterações de tema são aplicadas na hora e salvas neste perfil.", "settings")
+        self.tab_appearance = self._make_card("settings.appearance.title", "settings.appearance.subtitle", "settings")
         self.combo_theme = QComboBox()
-        for key, label in THEMES.items():
-            self.combo_theme.addItem(THEME_LABELS.get(key, label), key)
-        appearance.form.addRow("Tema:", self.combo_theme)
-        cards.addWidget(appearance)
+        for key in THEMES:
+            self.combo_theme.addItem(tr(f"theme.{key}"), key)
+        self._add_form_row(self.tab_appearance.form, "settings.appearance.theme", self.combo_theme)
+        self.combo_language = QComboBox()
+        for key, label in LANGUAGES.items():
+            self.combo_language.addItem(label, key)
+        self._add_form_row(self.tab_appearance.form, "settings.appearance.language", self.combo_language)
+        cards.addWidget(self.tab_appearance)
 
-
-        self.tab_telegram = self._make_card("Sessão Telegram MTProto", "Credenciais do bot e destino padrão de envio.", "send")
+        self.tab_telegram = self._make_card("settings.telegram.title", "settings.telegram.subtitle", "send")
         self._setup_telegram_tab()
         cards.addWidget(self.tab_telegram)
 
         self._policy_layout = QBoxLayout(QBoxLayout.LeftToRight)
         self._policy_layout.setSpacing(14)
-        self.tab_performance = self._make_card("Compressão de Vídeo (FFmpeg)", "Regras de transcodificação aplicadas antes do envio.", "movie", GREEN)
+        self.tab_performance = self._make_card("settings.performance.title", "settings.performance.subtitle", "movie", GREEN)
         self._setup_performance_tab()
         self._policy_layout.addWidget(self.tab_performance, 1)
-        self.tab_upload = self._make_card("Política de Envio e Tentativas", "Ordem de envio e estabilidade dos arquivos de origem.", "upload")
+        self.tab_upload = self._make_card("settings.upload.title", "settings.upload.subtitle", "upload")
         self._setup_upload_tab()
         self._policy_layout.addWidget(self.tab_upload, 1)
         cards.addLayout(self._policy_layout)
-        self.tab_storage = self._make_card("Dados e Manutenção", "Pastas monitoradas, armazenamento local e comportamento na bandeja.", "folder")
+        self.tab_storage = self._make_card("settings.storage.title", "settings.storage.subtitle", "folder")
         self._setup_storage_tab()
         self._setup_maintenance_tab()
         cards.addWidget(self.tab_storage)
@@ -153,7 +159,7 @@ class SettingsDialog(QDialog):
             self._policy_layout.setDirection(QBoxLayout.TopToBottom if self.width() < 960 else QBoxLayout.LeftToRight)
             self._page_header.setDirection(QBoxLayout.TopToBottom if self.width() < 880 else QBoxLayout.LeftToRight)
 
-    def _make_card(self, title: str, caption: str, symbol: str, color: str = PRIMARY) -> QFrame:
+    def _make_card(self, title_key: str, caption_key: str, symbol: str, color: str = PRIMARY) -> QFrame:
         card = QFrame()
         card.setObjectName("studioCard")
         layout = QVBoxLayout(card)
@@ -161,13 +167,15 @@ class SettingsDialog(QDialog):
         layout.setSpacing(12)
         title_row = QHBoxLayout()
         title_row.addWidget(IconLabel(symbol, color, 20))
-        heading = QLabel(title)
+        heading = QLabel()
         heading.setObjectName("studioTitle")
+        self._text_bindings.append((heading, title_key))
         title_row.addWidget(heading, 1)
         layout.addLayout(title_row)
-        muted = QLabel(caption)
+        muted = QLabel()
         muted.setObjectName("studioMuted")
         muted.setWordWrap(True)
+        self._text_bindings.append((muted, caption_key))
         layout.addWidget(muted)
         form = QFormLayout()
         form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
@@ -178,6 +186,11 @@ class SettingsDialog(QDialog):
         card.form = form
         return card
 
+    def _add_form_row(self, form: QFormLayout, label_key: str, field: Any) -> None:
+        label = QLabel()
+        self._text_bindings.append((label, label_key))
+        form.addRow(label, field)
+
     def _setup_telegram_tab(self) -> None:
         form = QGridLayout()
         form.setColumnStretch(0, 1)
@@ -186,8 +199,10 @@ class SettingsDialog(QDialog):
         form.setVerticalSpacing(8)
         self.tab_telegram.form.addRow(form)
 
-        def field(row, column, text, editor, layout=None):
-            label = QLabel(text)
+        def field(row, column, label_key, editor, layout=None, literal=False):
+            label = QLabel(label_key if literal else "")
+            if not literal:
+                self._text_bindings.append((label, label_key))
             label.setObjectName("studioLabel")
             label.setBuddy(editor)
             form.addWidget(label, row * 2, column)
@@ -197,31 +212,29 @@ class SettingsDialog(QDialog):
                 form.addLayout(layout, row * 2 + 1, column)
         self.input_bot_token = QLineEdit()
         self.input_bot_token.setEchoMode(QLineEdit.Password)
-        self.btn_toggle_token = QPushButton("Mostrar")
+        self.btn_toggle_token = QPushButton()
         self.btn_toggle_token.setFixedWidth(72)
         self.btn_toggle_token.clicked.connect(self._toggle_token_visibility)
         token_row = QHBoxLayout()
         token_row.addWidget(self.input_bot_token)
         token_row.addWidget(self.btn_toggle_token)
-        field(1, 0, "TOKEN DO BOT", self.input_bot_token, token_row)
+        field(1, 0, "settings.bot_token", self.input_bot_token, token_row)
         self.input_chat_id = QLineEdit()
         self.input_chat_id.setPlaceholderText("-1001234567890")
         self.input_chat_id.setFont(ui_font())
-        field(1, 1, "CHAT / CANAL PADRÃO", self.input_chat_id)
+        field(1, 1, "settings.chat_id", self.input_chat_id)
         self.input_api_id = QLineEdit()
-        self.input_api_id.setPlaceholderText("API ID numérico de my.telegram.org")
         self.input_api_id.setFont(ui_font())
-        field(0, 0, "API ID", self.input_api_id)
+        field(0, 0, "API ID", self.input_api_id, literal=True)
         self.input_api_hash = QLineEdit()
-        self.input_api_hash.setPlaceholderText("API Hash alfanumérico")
         self.input_api_hash.setEchoMode(QLineEdit.Password)
         self.input_api_hash.setFont(ui_font())
-        field(0, 1, "API HASH", self.input_api_hash)
+        field(0, 1, "API HASH", self.input_api_hash, literal=True)
         self.input_session_name = QLineEdit()
         self.input_session_name.setPlaceholderText("telegram_uploader")
-        field(2, 0, "NOME DA SESSÃO", self.input_session_name)
+        field(2, 0, "settings.session_name", self.input_session_name)
         test_row = QHBoxLayout()
-        self.btn_test_conn = QPushButton("Testar Conexão com o Telegram")
+        self.btn_test_conn = QPushButton()
         self.btn_test_conn.clicked.connect(self._on_test_connection)
         self.lbl_conn_result = QLabel("")
         test_row.addWidget(self.btn_test_conn)
@@ -233,27 +246,25 @@ class SettingsDialog(QDialog):
         layout = self.tab_storage.form
         folder_row = QHBoxLayout()
         self.input_watch_folder = QLineEdit()
-        self.input_watch_folder.setPlaceholderText("pasta1; pasta2 (relativas ao arquivo de configuração)")
-        self.btn_browse_folder = QPushButton("Adicionar Pasta...")
+        self.btn_browse_folder = QPushButton()
         self.btn_browse_folder.clicked.connect(self._on_browse_folder)
         folder_row.addWidget(self.input_watch_folder)
         folder_row.addWidget(self.btn_browse_folder)
-        layout.addRow("Pastas Monitoradas:", folder_row)
+        self._add_form_row(layout, "settings.monitored_folders", folder_row)
         self.input_db_file = QLineEdit()
-        layout.addRow("Banco de Dados SQLite:", self.input_db_file)
+        self._add_form_row(layout, "settings.db_file", self.input_db_file)
         self.input_ignored_folders = QLineEdit()
-        self.input_ignored_folders.setPlaceholderText("Screens, temp, .git, previews (separadas por vírgula)")
-        layout.addRow("Pastas Ignoradas:", self.input_ignored_folders)
+        self._add_form_row(layout, "settings.ignored_folders", self.input_ignored_folders)
 
     def _setup_performance_tab(self) -> None:
         layout = self.tab_performance.form
         self.combo_encoder = QComboBox()
         self.combo_encoder.addItems(["auto", "nvenc", "amf", "qsv", "cpu"])
-        layout.addRow("Codificador de Vídeo:", self.combo_encoder)
+        self._add_form_row(layout, "settings.encoder", self.combo_encoder)
         self.spin_max_mb = QSpinBox()
         self.spin_max_mb.setRange(1, 4000)
         self.spin_max_mb.setSuffix(" MiB")
-        layout.addRow("Limite Configurado (Inicia Compressão):", self.spin_max_mb)
+        self._add_form_row(layout, "settings.max_mb", self.spin_max_mb)
         self.lbl_size_limit = QLabel()
         self.lbl_size_limit.setWordWrap(True)
         self.lbl_size_limit.setObjectName("studioMuted")
@@ -261,71 +272,113 @@ class SettingsDialog(QDialog):
         self.spin_target_mb = QSpinBox()
         self.spin_target_mb.setRange(1, 3999)
         self.spin_target_mb.setSuffix(" MiB")
-        layout.addRow("Tamanho Alvo da Compressão:", self.spin_target_mb)
+        self._add_form_row(layout, "settings.target_mb", self.spin_target_mb)
         self.spin_max_mb.valueChanged.connect(self._update_size_hint)
         self.spin_target_mb.valueChanged.connect(self._update_size_hint)
         self._update_size_hint()
-        self.chk_split_oversize = QCheckBox("Dividir em partes reproduzíveis se a compressão não couber")
-        self.chk_split_oversize.setToolTip("Desativado por padrão; permite enviar múltiplas mensagens para um vídeo grande.")
-        layout.addRow("Vídeos Acima do Limite:", self.chk_split_oversize)
+        self.chk_split_oversize = QCheckBox()
+        self._add_form_row(layout, "settings.oversized_videos", self.chk_split_oversize)
 
     def _update_size_hint(self, *_ignored) -> None:
         telegram_cap = TelegramMTProtoBot.MAX_VIDEO_BYTES // 1024**2
         cap = min(self.spin_max_mb.value(), telegram_cap)
         valid = self.spin_target_mb.value() < cap
-        self.lbl_size_limit.setText(
-            f"Limite efetivo de envio: {cap} MiB (máximo do Telegram: {telegram_cap} MiB). "
-            "Vídeos acima do limite efetivo são comprimidos; o alvo deve ser menor que o limite."
-        )
+        self.lbl_size_limit.setText(tr("settings.cap_note", cap=cap, telegram_cap=telegram_cap))
         set_tone(self.lbl_size_limit, None if valid else CORAL)
 
     def _setup_upload_tab(self) -> None:
         layout = self.tab_upload.form
         self.combo_upload_order = QComboBox()
-        for mode, label in UPLOAD_ORDER_LABELS.items():
-            self.combo_upload_order.addItem(label, mode)
-        layout.addRow("Ordem de Envio:", self.combo_upload_order)
-        order_help = QLabel("Sequencial: conclui uma pasta antes da próxima. Aleatória: escolhe entre todos os arquivos prontos.")
-        order_help.setWordWrap(True)
-        order_help.setObjectName("studioMuted")
-        layout.addRow(order_help)
+        for mode in UPLOAD_ORDERS:
+            self.combo_upload_order.addItem(tr(f"upload_order.{mode}"), mode)
+        self._add_form_row(layout, "settings.upload_order", self.combo_upload_order)
+        self.lbl_order_help = QLabel()
+        self.lbl_order_help.setWordWrap(True)
+        self.lbl_order_help.setObjectName("studioMuted")
+        layout.addRow(self.lbl_order_help)
         self.spin_delay = QDoubleSpinBox()
         self.spin_delay.setRange(0.0, 30.0)
         self.spin_delay.setSingleStep(0.5)
         self.spin_delay.setSuffix(" s")
-        layout.addRow("Intervalo Entre Envios:", self.spin_delay)
+        self._add_form_row(layout, "settings.delay", self.spin_delay)
         self.spin_stable_secs = QDoubleSpinBox()
         self.spin_stable_secs.setRange(1.0, 300.0)
         self.spin_stable_secs.setSuffix(" s")
-        layout.addRow("Tempo de Estabilidade do Arquivo:", self.spin_stable_secs)
+        self._add_form_row(layout, "settings.stable_secs", self.spin_stable_secs)
         self.spin_stable_checks = QSpinBox()
         self.spin_stable_checks.setRange(1, 10)
-        layout.addRow("Verificações de Estabilidade:", self.spin_stable_checks)
+        self._add_form_row(layout, "settings.stable_checks", self.spin_stable_checks)
         self.spin_idle_secs = QDoubleSpinBox()
         self.spin_idle_secs.setRange(0.0, 300.0)
         self.spin_idle_secs.setSuffix(" s")
-        layout.addRow("Tempo Ocioso da Pasta:", self.spin_idle_secs)
+        self._add_form_row(layout, "settings.idle_secs", self.spin_idle_secs)
 
     def _setup_maintenance_tab(self) -> None:
         layout = self.tab_storage.form
-        self.chk_notifications = QCheckBox("Ativar notificações na área de trabalho")
-        layout.addRow("Notificações:", self.chk_notifications)
-        self.chk_autostart = QCheckBox("Iniciar automaticamente com o sistema")
-        layout.addRow("Inicialização Automática:", self.chk_autostart)
-        self.chk_start_minimized = QCheckBox("Iniciar minimizado na bandeja do sistema")
-        layout.addRow("Bandeja do Sistema:", self.chk_start_minimized)
+        self.chk_notifications = QCheckBox()
+        self._add_form_row(layout, "settings.notifications_row", self.chk_notifications)
+        self.chk_autostart = QCheckBox()
+        self._add_form_row(layout, "settings.autostart_row", self.chk_autostart)
+        self.chk_start_minimized = QCheckBox()
+        self._add_form_row(layout, "settings.start_minimized_row", self.chk_start_minimized)
+
+    def retranslate_ui(self) -> None:
+        """Refresh all dialog labels, buttons, placeholders, and combo labels for the active language."""
+        self.setWindowTitle(tr("settings.window_title"))
+        self.lbl_heading.setText(tr("settings.heading"))
+        self.lbl_caption.setText(tr("settings.caption"))
+        self.btn_back.setText(tr("settings.back_to_queue"))
+        self.btn_discard.setText(tr("settings.discard"))
+        self.btn_save.setText(tr("settings.save"))
+        for widget, key in self._text_bindings:
+            widget.setText(tr(key))
+        with QSignalBlocker(self.combo_theme):
+            for idx in range(self.combo_theme.count()):
+                key = self.combo_theme.itemData(idx)
+                self.combo_theme.setItemText(idx, tr(f"theme.{key}"))
+        with QSignalBlocker(self.combo_upload_order):
+            for idx in range(self.combo_upload_order.count()):
+                mode = self.combo_upload_order.itemData(idx)
+                self.combo_upload_order.setItemText(idx, tr(f"upload_order.{mode}"))
+        self.combo_upload_order.setAccessibleName(tr("main.upload_order.a11y"))
+        self.btn_toggle_token.setText(
+            tr("settings.hide") if self.input_bot_token.echoMode() == QLineEdit.Normal else tr("settings.show")
+        )
+        self.input_api_id.setPlaceholderText(tr("settings.api_id_placeholder"))
+        self.input_api_hash.setPlaceholderText(tr("settings.api_hash_placeholder"))
+        self.btn_test_conn.setText(tr("settings.test_conn"))
+        self.input_watch_folder.setPlaceholderText(tr("settings.watch_folder_placeholder"))
+        self.btn_browse_folder.setText(tr("settings.add_folder"))
+        self.input_ignored_folders.setPlaceholderText(tr("settings.ignored_placeholder"))
+        self.chk_split_oversize.setText(tr("settings.split_oversize"))
+        self.chk_split_oversize.setToolTip(tr("settings.split_oversize_tip"))
+        self.lbl_order_help.setText(tr("settings.order_help"))
+        self.chk_notifications.setText(tr("settings.notifications_chk"))
+        self.chk_autostart.setText(tr("settings.autostart_chk"))
+        self.chk_start_minimized.setText(tr("settings.start_minimized_chk"))
+        self._update_size_hint()
 
     def set_saved_theme(self, theme: str) -> None:
         self.cfg["theme"] = self._initial_cfg["theme"] = theme
         with QSignalBlocker(self.combo_theme):
             self.combo_theme.setCurrentIndex(self.combo_theme.findData(theme))
 
+    def set_saved_language(self, language: str) -> None:
+        self.cfg["language"] = self._initial_cfg["language"] = language
+        with QSignalBlocker(self.combo_language):
+            self.combo_language.setCurrentIndex(self.combo_language.findData(language))
+        self.retranslate_ui()
+
     def _discard_changes(self) -> None:
         self.cfg = dict(self._initial_cfg)
         self._load_values()
 
     def _load_values(self) -> None:
-        self.combo_theme.setCurrentIndex(self.combo_theme.findData(self.cfg["theme"]))
+        with QSignalBlocker(self.combo_theme):
+            self.combo_theme.setCurrentIndex(self.combo_theme.findData(self.cfg["theme"]))
+        with QSignalBlocker(self.combo_language):
+            idx = self.combo_language.findData(self.cfg.get("language", DEFAULT_CONFIG["language"]))
+            self.combo_language.setCurrentIndex(max(0, idx))
         self.input_bot_token.setText(str(self.cfg.get("bot_token", "")))
         self.input_chat_id.setText(str(self.cfg.get("chat_id", "")))
         self.input_api_id.setText(str(self.cfg.get("telegram_api_id", "")))
@@ -386,22 +439,23 @@ class SettingsDialog(QDialog):
             "enable_notifications": self.chk_notifications.isChecked(),
             "autostart_on_boot": self.chk_autostart.isChecked(),
             "start_minimized": self.chk_start_minimized.isChecked(),
+            "language": self.combo_language.currentData() or DEFAULT_CONFIG["language"],
         }
 
     def _toggle_token_visibility(self) -> None:
         if self.input_bot_token.echoMode() == QLineEdit.Password:
             self.input_bot_token.setEchoMode(QLineEdit.Normal)
-            self.btn_toggle_token.setText("Ocultar")
+            self.btn_toggle_token.setText(tr("settings.hide"))
         else:
             self.input_bot_token.setEchoMode(QLineEdit.Password)
-            self.btn_toggle_token.setText("Mostrar")
+            self.btn_toggle_token.setText(tr("settings.show"))
 
     def _on_browse_folder(self) -> None:
         existing = [p.strip() for p in self.input_watch_folder.text().split(";") if p.strip()]
         paths = [os.path.normcase(os.path.abspath(os.path.join(self.profile_dir, path))) for path in existing]
         start_dir = paths[0] if paths and os.path.isdir(paths[0]) else self.profile_dir
         selected = QFileDialog.getExistingDirectory(
-            self, "Selecionar Pasta para Monitorar", start_dir,
+            self, tr("settings.browse_title"), start_dir,
             QFileDialog.Option.ShowDirsOnly | QFileDialog.Option.DontUseNativeDialog,
         )
         if selected:
@@ -414,11 +468,11 @@ class SettingsDialog(QDialog):
         data = self.get_config_dict()
         errors = validate_config(data)
         if errors:
-            self.lbl_conn_result.setText("Configuração inválida")
-            QMessageBox.warning(self, "Configuração Inválida", "\n".join(errors))
+            self.lbl_conn_result.setText(tr("settings.invalid_config"))
+            QMessageBox.warning(self, tr("settings.invalid_config_title"), "\n".join(errors))
             return
 
-        self.lbl_conn_result.setText("Conectando...")
+        self.lbl_conn_result.setText(tr("settings.connecting"))
         self.btn_test_conn.setEnabled(False)
         register_log_secrets(data)
 
@@ -448,18 +502,20 @@ class SettingsDialog(QDialog):
 
     @Slot(bool)
     def _on_connection_test_finished(self, success: bool) -> None:
-        self.lbl_conn_result.setText("Conectado com sucesso." if success else "Falha na conexão.")
+        self.lbl_conn_result.setText(tr("settings.conn_success") if success else tr("settings.conn_failed"))
         set_tone(self.lbl_conn_result, GREEN if success else CORAL)
         self.btn_test_conn.setEnabled(True)
 
     def _on_save(self) -> None:
-        cfg = self.get_config_dict()
+        values = self.get_config_dict()
+        # Keep untouched values as loaded so a mode-only edit need not restart monitoring.
+        cfg = self.cfg | {key: value for key, value in values.items() if value != self._loaded_values[key]}
         errors = validate_config(cfg)
         if errors:
             QMessageBox.warning(
                 self,
-                "Configuração Incompleta",
-                "Corrija os seguintes itens:\n\n" + "\n".join(f"• {e}" for e in errors),
+                tr("settings.incomplete_title"),
+                tr("settings.incomplete_body", items="\n".join(f"• {e}" for e in errors)),
             )
             return
 

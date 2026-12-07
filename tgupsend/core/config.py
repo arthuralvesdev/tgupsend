@@ -32,6 +32,31 @@ class ConfigError(ValueError):
 
 
 THEMES = {"light": "Light", "dark": "Dark", "dark_oled": "Dark OLED"}
+LANGUAGES = {"pt_BR": "Português (Brasil)", "en": "English"}
+UPLOAD_ORDERS = ("priority", "folder", "productive")
+
+
+def normalize_upload_order(value: str) -> str:
+    return "productive" if value == "random" else value
+
+
+class PathExclusions:
+    """Match an exact excluded file or directory, or any of its descendants."""
+
+    def __init__(self, paths=()):
+        self.paths = {os.path.normcase(os.path.abspath(path)) for path in paths}
+
+    def __contains__(self, path: str) -> bool:
+        if not self.paths:
+            return False
+        path = os.path.normcase(os.path.abspath(path))
+        while True:
+            if path in self.paths:
+                return True
+            parent = os.path.dirname(path)
+            if parent == path:
+                return False
+            path = parent
 
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -52,13 +77,15 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "file_stable_seconds": 10,
     "file_stable_checks": 3,
     "delay_between_uploads": 1,
-    "upload_order": "random",
+    "upload_order": "priority",
+    "excluded_paths": [],
     "upload_workers": 4,
     "enable_notifications": True,
     "ignored_folders": ["Screens"],
     "autostart_on_boot": False,
     "start_minimized": False,
     "theme": "dark",
+    "language": "pt_BR",
 }
 
 
@@ -106,6 +133,8 @@ def resolve_profile_paths(config_file: str | os.PathLike[str] | None, cfg: Dict[
         runtime[key] = os.path.abspath(os.path.join(directory, os.fsdecode(path) or DEFAULT_CONFIG[key]))
     paths = get_configured_watch_folders(cfg)
     runtime["watch_folders"] = [os.path.abspath(os.path.join(directory, path)) for path in paths]
+    runtime["excluded_paths"] = [os.path.abspath(os.path.join(directory, path))
+                                 for path in cfg.get("excluded_paths", ())]
     runtime["watch_folder"] = runtime["watch_folders"][0]
     return runtime
 
@@ -233,11 +262,17 @@ def _limit_errors(cfg: Dict[str, Any]) -> List[str]:
             )
     if not isinstance(cfg.get("split_oversize", DEFAULT_CONFIG["split_oversize"]), bool):
         errors.append("Parameter 'split_oversize' must be true or false.")
-    if cfg.get("upload_order", DEFAULT_CONFIG["upload_order"]) not in ("random", "folder"):
-        errors.append("Parameter 'upload_order' must be 'random' or 'folder'.")
+    if normalize_upload_order(cfg.get("upload_order", DEFAULT_CONFIG["upload_order"])) not in UPLOAD_ORDERS:
+        errors.append("Parameter 'upload_order' must be 'priority', 'folder', or 'productive'.")
+    exclusions = cfg.get("excluded_paths", [])
+    if not isinstance(exclusions, list) or any(not isinstance(path, str) or not path for path in exclusions):
+        errors.append("Parameter 'excluded_paths' must be a list of nonempty paths.")
     theme = cfg.get("theme", DEFAULT_CONFIG["theme"])
     if not isinstance(theme, str) or theme not in THEMES:
         errors.append("Parameter 'theme' must be 'light', 'dark', or 'dark_oled'.")
+    language = cfg.get("language", DEFAULT_CONFIG["language"])
+    if not isinstance(language, str) or language not in LANGUAGES:
+        errors.append("Parameter 'language' must be 'pt_BR' or 'en'.")
     return errors
 
 
@@ -293,6 +328,7 @@ def load_config(path: str | os.PathLike[str] = "config.json", create_default_if_
     errors = _limit_errors(merged)
     if errors:
         raise ConfigError(f"Invalid settings in configuration '{redact_log_text(display_path)}': {' '.join(errors)}")
+    merged["upload_order"] = normalize_upload_order(merged["upload_order"])
     return merged
 
 
@@ -306,7 +342,7 @@ def save_config(cfg: Dict[str, Any], path: str | os.PathLike[str] = "config.json
     temporary_path = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", newline="\n", delete=False,
+            mode="w", encoding="utf-8", errors="backslashreplace", newline="\n", delete=False,
             dir=os.path.dirname(destination), prefix=".tgupsend-config-", suffix=".tmp",
         ) as stream:
             temporary_path = stream.name

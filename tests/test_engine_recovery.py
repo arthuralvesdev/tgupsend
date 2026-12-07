@@ -7,8 +7,7 @@ import tempfile
 import time
 import unittest
 import zlib
-from contextlib import closing, contextmanager
-from itertools import count
+from contextlib import closing
 from pathlib import Path
 from threading import Condition, Event
 from unittest.mock import Mock, patch
@@ -192,6 +191,9 @@ class EngineRecoveryTests(unittest.TestCase):
         second, await_second, _ = self.engine()
         second.start()
         await_second(EventType.JOB_CHANGED, path=waiting, id=pending.id, state="waiting")
+        await_second(EventType.DELIVERY_STATUS, reason="queue_paused")
+        self.deliver.assert_called_once()
+        second.resume()
         await_second(EventType.JOB_CHANGED, path=waiting, id=pending.id, state="sent")
         await_second(EventType.JOB_CHANGED, path=cancelled, id=active.get("id"), state="cancelled")
         second.stop()
@@ -295,28 +297,123 @@ class EngineRecoveryTests(unittest.TestCase):
         self.assertEqual([Path(call.args[0]).name for call in self.deliver.call_args_list],
                          ["part-0.mp4", "part-1.mp4", "part-2.mp4"])
 
-    def test_random_can_interleave_folders_instead_of_using_insertion_order(self):
+    def test_productive_mode_uses_deterministic_due_order_across_folders(self):
         first = self.media("a/first.png", pixel_png(26))
         second = self.media("b/second.png", pixel_png(27))
         third = self.media("a/third.png", pixel_png(28))
-        engine, await_event, _ = self.engine(upload_order="random")
-        self.assertTrue(engine.connect())
-        connect = engine.db._connect
-        # Give each successive candidate a lower draw, making the shuffle reproducible.
-        scores = count(0, -1)
-
-        @contextmanager
-        def with_fixed_draw(**kwargs):
-            with connect(**kwargs) as conn:
-                conn.create_function("random", 0, lambda: next(scores))
-                yield conn
-
-        self.enterContext(patch.object(engine.db, "_connect", with_fixed_draw))
-        self.assertEqual(engine.notify_many([first, second, third]), 3)
-        engine.start()
-        await_event(EventType.UPLOAD_FINISHED, path=first)
+        engine, await_event, _ = self.engine(upload_order="productive")
+        self.stage(engine, first, second, third)
+        await_event(EventType.UPLOAD_FINISHED, path=third)
         engine.stop()
-        self.assertEqual([call.args[0] for call in self.deliver.call_args_list], [third, second, first])
+        self.assertEqual([call.args[0] for call in self.deliver.call_args_list], [first, second, third])
+
+    def test_live_mode_change_and_folder_pause_apply_after_current_upload(self):
+        first = self.media("a/first.png", pixel_png(26))
+        newer = self.media("a/newer.png", pixel_png(27))
+        other = self.media("b/other.png", pixel_png(28))
+        entered = Event()
+        release = Event()
+
+        def send(path, **kwargs):
+            if path == first:
+                entered.set()
+                self.assertTrue(release.wait(DEADLINE))
+                self.assertFalse(kwargs["stop_event"].is_set())
+            return self.receipt(path, **kwargs)
+
+        self.deliver.side_effect = send
+        engine, await_event, _ = self.engine(upload_order="folder")
+        self.addCleanup(release.set)
+        self.stage(engine, first, newer, other)
+        self.assertTrue(entered.wait(DEADLINE))
+        self.assertTrue(engine.set_folder_paused(str(Path(first).parent), True))
+        self.assertTrue(engine.set_upload_order("productive"))
+        self.deliver.assert_called_once()
+        release.set()
+        await_event(EventType.UPLOAD_FINISHED, path=other)
+        await_event(EventType.DELIVERY_STATUS, reason="folder_paused", path=newer)
+        self.assertTrue(engine.set_folder_paused(str(Path(first).parent), False))
+        await_event(EventType.UPLOAD_FINISHED, path=newer)
+        engine.stop()
+        self.assertEqual([call.args[0] for call in self.deliver.call_args_list], [first, other, newer])
+
+    def test_priority_folder_uses_ready_work_and_returns_when_encoding_finishes(self):
+        video = self.media("a/large.mp4", b"input" * 300)
+        same = self.media("a/same.png", pixel_png(41))
+        other = self.media("b/other.png", pixel_png(42))
+        later = self.media("c/later.png", pixel_png(43))
+        encoding, finish, uploading, finish_upload = (Event() for _ in range(4))
+
+        def compress(_path, *, work_root, **kwargs):
+            encoding.set()
+            self.assertTrue(finish.wait(DEADLINE))
+            output = Path(work_root) / "encoded.mp4"
+            output.write_bytes(b"encoded")
+            return str(output)
+
+        def send(path, **kwargs):
+            if path == other:
+                uploading.set()
+                self.assertTrue(finish_upload.wait(DEADLINE))
+            return self.receipt(path, **kwargs)
+
+        self.enterContext(patch.object(VideoCompressor, "compress", side_effect=compress))
+        self.enterContext(patch.object(VideoCompressor, "get_video_metadata", return_value=None))
+        self.enterContext(patch.object(VideoCompressor, "create_thumbnail", return_value=None))
+        self.deliver.side_effect = send
+        engine, await_event, _ = self.engine(max_file_size_mb=1024 / MIB)
+        self.addCleanup(finish.set)
+        self.addCleanup(finish_upload.set)
+        self.stage(engine, video, same, other, later)
+        self.assertTrue(encoding.wait(DEADLINE))
+        await_event(EventType.UPLOAD_FINISHED, path=same)
+        self.assertTrue(uploading.wait(DEADLINE))
+        await_event(EventType.DELIVERY_STATUS, reason="uploading", path=other, fallback=True)
+        finish.set()
+        await_event(EventType.COMPRESSION_FINISHED, path=video)
+        finish_upload.set()
+        await_event(EventType.UPLOAD_FINISHED, path=later)
+        engine.stop()
+        self.assertEqual([Path(call.args[0]).name for call in self.deliver.call_args_list],
+                         ["same.png", "other.png", "encoded.mp4", "later.png"])
+
+    def test_flood_wait_blocks_delivery_and_recovers_after_temporary_disconnect(self):
+        a = self.media("a.png", pixel_png(44))
+        b = self.media("b.png", pixel_png(45))
+        global_wait = 0.5
+
+        def send(path, **kwargs):
+            if self.deliver.call_count == 1:
+                raise DeliveryError("retry", "Flood wait", retry_after=global_wait)
+            return self.receipt(path, **kwargs)
+
+        self.deliver.side_effect = send
+        self.enterContext(patch("tgupsend.core.engine.random.uniform", return_value=0))
+        engine, await_event, _ = self.engine(upload_order="productive")
+        self.stage(engine, a, b)
+        wait = await_event(EventType.DELIVERY_STATUS, reason="flood")
+        self.assertAlmostEqual(engine.db.flood_until(engine.destination), wait.get("deadline"), places=3)
+        self.deliver.assert_called_once()
+        await_event(EventType.DELIVERY_STATUS, reason="reconnecting")
+        sent = await_event(EventType.UPLOAD_FINISHED, path=b)
+        self.assertGreaterEqual(sent.timestamp, wait.get("deadline"))
+        await_event(EventType.UPLOAD_FINISHED, path=a)
+        engine.stop()
+
+    def test_preview_exclusion_holds_existing_jobs_without_deleting_sources(self):
+        included = self.media("yes/upload.png", pixel_png(46))
+        excluded = self.media("no/keep.png", pixel_png(47))
+        first, _, _ = self.engine()
+        self.assertTrue(first.connect())
+        self.assertEqual(first.notify_many([excluded, included]), 2)
+        first.stop()
+        second, await_event, _ = self.engine(excluded_paths=[str(Path(excluded).parent)])
+        second.start()
+        await_event(EventType.UPLOAD_FINISHED, path=included)
+        await_event(EventType.QUEUE_STATUS, paused=1)
+        second.stop()
+        self.assertTrue(Path(excluded).is_file())
+        self.deliver.assert_called_once()
 
     def test_sequential_finishes_current_folder_in_queue_order_before_next_folder(self):
         first = self.media("a/z.png", pixel_png(21))

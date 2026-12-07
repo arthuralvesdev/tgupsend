@@ -218,6 +218,8 @@ cp config.example.json config.json
 | `file_stable_seconds` | `float` | `10` | Minimum file age without modification before considering it ready. |
 | `file_stable_checks` | `int` | `3` | Number of consecutive readings verifying file size invariance. |
 | `delay_between_uploads` | `float` | `1` | Delay in seconds between successive uploads to prevent rate limiting. |
+| `upload_order` | `string` | `"priority"` | Prefer the current folder without waiting for encoding, use strict order (`"folder"`), or dispatch across all ready folders (`"productive"`). Legacy `"random"` maps to `"productive"`. |
+| `excluded_paths` | `array` | `[]` | Files or entire directory trees excluded by the library preview. Originals are not removed. |
 | `split_oversize` | `bool` | `false` | Allow separate playable parts when one video cannot fit. |
 | `enable_notifications` | `bool` | `true` | Enables native system desktop notifications via tray icon. |
 | `ignored_folders` | `array` | `["Screens"]` | List of folder names automatically ignored during scanning. |
@@ -242,6 +244,8 @@ python -m tgupsend
 - 📊 **Real-Time Telemetry:** Live upload speed (MB/s), visual progress bar, ETA, and active FFmpeg video transcoding details.
 - ⚙️ **Settings Dialog:** Visual form to manage Telegram credentials, folder picker dialog, and instant connection test button.
 - 🛎️ **System Tray Integration:** Minimizes cleanly to tray while continuing background monitoring; right-click menu to pause, resume, or restore.
+- **Queue management:** Change modes while monitoring, prioritize or pause jobs and folders, and see why delivery is waiting. Strict order never skips the next file. The flexible modes use one of every eight ordinary selections for the oldest eligible work.
+- **Library Preview and workflow ETA:** Review and exclude files before starting. Estimates use recent measurements and account for concurrent conversion and upload. When timing or delivery is uncertain, the dashboard does not show a completion time.
 - 📜 **Activity History & Live Logs:** View historical uploads queried directly from SQLite, along with a live streaming colorized log console.
 
 ---

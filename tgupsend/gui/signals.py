@@ -35,6 +35,7 @@ class EngineSignals(QObject):
     job_changed = Signal(dict)
     folder_status = Signal(dict)
     queue_status = Signal(dict)
+    delivery_status = Signal(dict)
 
     # File lifecycle
     file_detected = Signal(str, str)  # path, filename
@@ -188,5 +189,7 @@ class QtEventBridge:
                 self.signals.folder_status.emit(d)
             elif t == EventType.QUEUE_STATUS:
                 self.signals.queue_status.emit(d)
+            elif t == EventType.DELIVERY_STATUS:
+                self.signals.delivery_status.emit(d)
         except Exception as e:
             logger.debug(f"QtEventBridge emit failed: {e}")

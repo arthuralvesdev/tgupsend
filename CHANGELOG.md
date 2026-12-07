@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.7.0
+
+- Keep uploads moving during encoding with folder priority or deterministic selection across folders. Preserve strict folder ordering as an option.
+- Change ordering live. Persist queue and folder pauses, job priorities and next-file overrides without interrupting active uploads.
+- Show actual delivery waits, current queue totals and measured pipeline ETAs. Preview a library and exclude items before starting without deleting the originals.
+- Switch the desktop interface between Brazilian Portuguese and English without restarting.
+
 ## 3.6.0
 
 - Use the system UI font in the Studio desktop design instead of bundled font files.

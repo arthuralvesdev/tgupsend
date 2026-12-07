@@ -1,0 +1,151 @@
+"""Queue policy, restart and indexed dispatch regressions against SQLite."""
+
+import tempfile
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+
+from tgupsend.core.config import PathExclusions
+from tgupsend.core.db import SentFilesDB
+
+DESTINATION = "dest"
+
+
+class QueueSchedulerTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.db = SentFilesDB(self.root / "queue.db")
+
+    def add(self, folder, *names):
+        directory = self.root / folder
+        directory.mkdir(exist_ok=True)
+        paths = [directory / name for name in names]
+        for path in paths:
+            path.write_bytes(b"source")
+        return self.db.enqueue_jobs(paths, DESTINATION, needs_encoding=lambda path, _: path.endswith(".mp4"))
+
+    def delivery(self, mode):
+        return self.db.claim_delivery(DESTINATION, mode)
+
+    def finish(self, job):
+        self.assertTrue(self.db.update(job.id, "ready"))
+        self.assertTrue(self.db.update(job.id, "uploading"))
+        self.assertTrue(self.db.confirm(job.id, int(job.id[:6], 16) + 1))
+
+    def test_strict_folder_head_and_order_survive_reopen(self):
+        first, = self.add("a", "one.jpg")
+        other, = self.add("b", "other.jpg")
+        video, later = self.add("a", "two.mp4", "three.jpg")
+        self.assertEqual(self.delivery("folder").job.id, first.id)
+        self.finish(first)
+        self.assertTrue(self.db.set_job_priority(DESTINATION, other.id, 10))
+        self.db = SentFilesDB(self.db.db_file)
+        waiting = self.delivery("folder")
+        self.assertEqual((waiting.reason, waiting.path), ("encoding", video.path))
+        claim = self.db.claim(DESTINATION, encoding=True)
+        self.assertEqual(claim.id, video.id)
+        self.assertTrue(self.db.set_parts(video.id, [(video.path, video.size)]))
+        self.assertEqual(self.delivery("folder").job.id, video.id)
+        self.assertTrue(self.db.update(video.id, "ready"))
+        self.assertTrue(self.db.start_part(video.id, 0))
+        self.assertTrue(self.db.confirm_part(video.id, 0, 15))
+        self.assertEqual(self.delivery("folder").job.id, later.id)
+        self.finish(later)
+        self.assertEqual(self.delivery("folder").job.id, other.id)
+
+    def test_send_next_preserves_conversion_eligibility_and_does_not_override_pause(self):
+        first, pending = self.add("a", "first.jpg", "pending.mp4")
+        next_video, = self.add("b", "soon.mp4")
+        self.assertTrue(self.db.set_job_priority(DESTINATION, next_video.id, 10))
+        self.db.set_folder_paused(DESTINATION, next_video.folder, True)
+        self.db = SentFilesDB(self.db.db_file)
+        self.assertEqual(self.db.claim(DESTINATION, encoding=True).id, pending.id)
+        self.assertEqual(self.delivery("productive").job.id, first.id)
+        self.finish(first)
+        self.db.set_folder_paused(DESTINATION, next_video.folder, False)
+        self.assertEqual(self.db.claim(DESTINATION, encoding=True).id, next_video.id)
+        self.assertTrue(self.db.set_parts(next_video.id, [(next_video.path, next_video.size)]))
+        self.assertEqual(self.delivery("productive").job.id, next_video.id)
+        self.assertEqual(self.db.job(next_video.id).priority, 0)
+
+    def test_concurrent_conversion_handoffs_are_claimed_exactly_once(self):
+        videos = self.add("a", "one.mp4", "two.mp4")
+        gate = Barrier(len(videos))
+
+        def stage(_: int):
+            database = SentFilesDB(self.db.db_file)
+            job = database.claim(DESTINATION, encoding=True)
+            gate.wait(timeout=4)
+            return database.set_parts(job.id, [(job.path, job.size)])
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(list(pool.map(stage, range(2))), [True, True])
+            claimed = list(pool.map(self.delivery, ["priority", "productive", "priority", "productive"]))
+        self.assertCountEqual([result.job.id for result in claimed if result.job], [job.id for job in videos])
+
+    def test_fairness_survives_reopen_and_explicit_next_is_one_shot(self):
+        old, manual = self.add("old", "old.jpg", "manual.jpg")
+        preferred = self.add("preferred", *(f"photo-{i}.jpg" for i in range(9)))
+        self.db.prioritize_folder(DESTINATION, preferred[0].folder)
+        for expected in preferred[:7]:
+            self.assertEqual(self.delivery("priority").job.id, expected.id)
+            self.finish(expected)
+        self.db = SentFilesDB(self.db.db_file)
+        self.assertTrue(self.db.set_job_priority(DESTINATION, manual.id, 10))
+        self.assertEqual(self.delivery("priority").job.id, manual.id)
+        self.finish(manual)
+        self.assertEqual(self.delivery("priority").job.id, old.id)
+        self.finish(old)
+        self.assertEqual(self.delivery("priority").job.id, preferred[7].id)
+
+    def test_restart_recovers_pauses_exclusions_and_flood_deadline(self):
+        first, = self.add("one", "no.jpg")
+        second, = self.add("two", "yes.jpg")
+        self.db.set_queue_paused(DESTINATION, True)
+        self.db.prepare_selection(DESTINATION, PathExclusions([first.folder]))
+        deadline = time.time() + 42
+        self.db.defer_destination(DESTINATION, deadline)
+        self.db = SentFilesDB(self.db.db_file)
+        self.assertEqual(self.delivery("productive").reason, "queue_paused")
+        self.assertEqual(self.db.flood_until(DESTINATION), deadline)
+        self.db.set_queue_paused(DESTINATION, False)
+        self.assertEqual(self.delivery("productive").job.id, second.id)
+        self.finish(second)
+        self.assertIsNone(self.delivery("productive").job)
+        self.db.prepare_selection(DESTINATION, PathExclusions())
+        self.assertEqual(self.delivery("productive").job.id, first.id)
+
+    def test_indexed_dispatch_and_paging_at_required_queue_sizes(self):
+        from tgupsend.core.db import QUEUE_PAGE_SIZE, read_queue_page
+
+        due = time.time() - 1
+        for size in (1_000, 10_000, 50_000):
+            with self.subTest(size=size):
+                target = f"load-{size}"
+                with self.db._connect(write=True) as conn:
+                    conn.executemany("""INSERT INTO jobs(id,destination,path,folder,state,next_attempt,size,mtime_ns,encoding)
+                        VALUES (?,?,?,?,'waiting',?,2000,1,?)""", (
+                        (f"{target}-{i}", target, f"/folder-{i % 16}/{i}.mp4", f"/folder-{i % 16}", due,
+                         "pending" if i % 2 == 0 else "direct") for i in range(size)
+                    ))
+                page, count, metrics = read_queue_page(self.db.db_file, target, 50, "", "", "")
+                self.assertEqual((len(page), count, metrics["ready"], metrics["encoding_waiting"]),
+                                 (QUEUE_PAGE_SIZE, size, size // 2, size // 2))
+                served = [self.db.claim_delivery(target, "productive").job.id for _ in range(32)]
+                self.assertEqual(served, [f"{target}-{i}" for i in range(1, 64, 2)])
+
+    def test_continuous_work_cycles_do_not_starve_old_files_or_repeat_receipts(self):
+        pending = self.add("archive", *(f"{i}.jpg" for i in range(24)))
+        priority = self.root / "active"
+        self.db.prioritize_folder(DESTINATION, str(priority))
+        seen = set()
+        for i in range(24 * 8):
+            self.add("active", f"new-{i}.jpg")
+            job = self.delivery("priority").job
+            self.assertNotIn(job.id, seen)
+            seen.add(job.id)
+            self.finish(job)
+        self.assertTrue({job.id for job in pending} <= seen)
+        self.assertEqual(self.db.queue_snapshot(DESTINATION)["sent"], 24 * 8)

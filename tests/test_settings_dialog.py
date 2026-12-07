@@ -2,12 +2,12 @@
 Unit tests for SettingsDialog.
 """
 
-import os
 import sys
 import unittest
 from unittest.mock import patch
 from PySide6.QtWidgets import QApplication
 
+from tgupsend.core.i18n import get_language, set_language
 from tgupsend.gui.settings_dialog import SettingsDialog
 
 
@@ -17,6 +17,7 @@ app = QApplication.instance() or QApplication(sys.argv)
 class TestSettingsDialog(unittest.TestCase):
 
     def setUp(self):
+        self.addCleanup(set_language, get_language())
         self.sample_cfg = {
             "bot_token": "123456:SAMPLE",
             "chat_id": "-100123456789",
@@ -51,18 +52,23 @@ class TestSettingsDialog(unittest.TestCase):
         self.assertFalse(data["autostart_on_boot"])
         self.assertFalse(data["start_minimized"])
 
-    def test_upload_order_selection_survives_save_and_reopen(self):
-        self.dialog.show()
-        self.dialog.combo_upload_order.setCurrentText("Sequencial por pasta")
+    def test_upload_order_round_trips_across_languages_by_id(self):
+        self.dialog.combo_upload_order.setCurrentIndex(self.dialog.combo_upload_order.findData("productive"))
         saved = []
         self.dialog.config_saved.connect(saved.append)
         with patch("tgupsend.gui.settings_dialog.set_autostart"):
             self.dialog.btn_save.click()
-        self.assertEqual(saved[0]["upload_order"], "folder")
-        running = SettingsDialog(saved[0], upload_order_locked=True)
-        self.addCleanup(running.close)
-        self.assertEqual(running.combo_upload_order.currentText(), "Sequencial por pasta")
-        self.assertFalse(running.combo_upload_order.isEnabled())
+        self.assertEqual(saved[0]["upload_order"], "productive")
+        reopened = SettingsDialog(saved[0] | {"language": "en"})
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.combo_upload_order.currentData(), "productive")
+        self.assertEqual(reopened.combo_upload_order.currentText(), "Productive")
+        self.assertTrue(reopened.combo_upload_order.isEnabled())
+
+    def test_legacy_random_maps_to_productive(self):
+        dialog = SettingsDialog(self.sample_cfg | {"upload_order": "random"})
+        self.addCleanup(dialog.close)
+        self.assertEqual(dialog.get_config_dict()["upload_order"], "productive")
 
     def test_dialog_field_mutation(self):
         self.dialog.input_watch_folder.setText("/tmp/new_folder")

@@ -18,6 +18,7 @@ from tgupsend.core.db import (
 )
 from tgupsend.core.engine import UploaderEngine
 from tgupsend.core.events import EventEmitter
+from tgupsend.core.i18n import tr
 from tgupsend.gui.signals import EngineSignals, QtEventBridge
 from tgupsend.gui.health import collect_health
 from tgupsend.gui.history import read_history_page
@@ -32,6 +33,8 @@ class EngineWorker(QObject):
     shutdown_finished = Signal()
     view_reset = Signal()
     job_control_finished = Signal(object, str, bool)  # id, action, applied
+    folder_control_finished = Signal(str, str, bool)  # folder, action, applied
+    upload_order_finished = Signal(str, bool)
     history_updated = Signal(int, list, int, int, int, str)
     queue_page_ready = Signal(int, list, int, dict, str)
     batch_retry_finished = Signal(int, int, str)
@@ -108,12 +111,43 @@ class EngineWorker(QObject):
 
         self._submit(self._run_lifecycle, "pause" if paused else "resume", update)
 
+    def set_upload_order(self, mode: str) -> None:
+        self._submit(self._set_upload_order, mode)
+
+    def _set_upload_order(self, mode: str) -> None:
+        applied = False
+        try:
+            if self._engine is None or self._engine.set_upload_order(mode):
+                self.cfg["upload_order"] = mode
+                applied = True
+        except Exception:
+            logger.exception("Desktop could not change the upload order")
+        finally:
+            self.upload_order_finished.emit(mode, applied)
+
+    def control_folder(self, folder: str, action: str) -> None:
+        self._submit(self._control_folder, folder, action)
+
+    def _control_folder(self, folder: str, action: str) -> None:
+        applied = False
+        try:
+            if self._engine is not None:
+                if action in ("pause", "resume"):
+                    applied = self._engine.set_folder_paused(folder, action == "pause")
+                elif action == "prioritize":
+                    applied = self._engine.prioritize_folder(folder)
+                elif action == "reset":
+                    applied = self._engine.reset_folder_priority()
+        except Exception:
+            logger.exception("Desktop could not %s folder %s", action, folder)
+        finally:
+            self.folder_control_finished.emit(folder, action, applied)
+
     def reload_config(self, cfg: dict[str, Any]) -> None:
         self._submit(self._run_lifecycle, "reload", lambda: self._reload(dict(cfg)))
 
     def _reload(self, cfg: dict[str, Any]) -> None:
         was_running = self._engine is not None and self._engine.is_running()
-        was_paused = was_running and self._engine.is_paused()
         self._stop()
         self._engine = None
         self.cfg = cfg
@@ -123,13 +157,11 @@ class EngineWorker(QObject):
         # The GUI requests views after the lifecycle result, using the new profile.
         if was_running:
             self._start()
-            if was_paused:
-                self._engine.pause()
 
-    def control_job(self, job_id: str, action: str, message_id: Optional[int] = None) -> None:
-        self._submit(self._control_job, job_id, action, message_id)
+    def control_job(self, job_id: str, action: str, value: Optional[int] = None) -> None:
+        self._submit(self._control_job, job_id, action, value)
 
-    def _control_job(self, job_id: str, action: str, message_id: Optional[int]) -> None:
+    def _control_job(self, job_id: str, action: str, value: Optional[int]) -> None:
         applied = False
         try:
             if self._engine is not None:
@@ -140,7 +172,9 @@ class EngineWorker(QObject):
                 elif action == "cancel":
                     applied = self._engine.cancel_job(job_id)
                 elif action == "reconcile":
-                    applied = self._engine.request_reconciliation(job_id, message_id)
+                    applied = self._engine.request_reconciliation(job_id, value)
+                elif action == "priority":
+                    applied = self._engine.set_job_priority(job_id, value)
         except Exception:
             logger.exception("Desktop could not %s job %s", action, job_id)
         finally:
@@ -153,16 +187,18 @@ class EngineWorker(QObject):
         try:
             records, total, snapshot = read_queue_page(
                 self.cfg["db_file"], destination_key(self.cfg), offset, text, folder, state,
+                include_snapshot=self._engine is None or not self._engine.is_running(),
             )
             rows = [
                 dict(id=job.id, path=job.path, state=job.state, encoding=job.encoding, attempts=job.attempts,
-                     size_bytes=job.size, error=job.error, next_attempt=job.next_attempt)
+                     size_bytes=job.size, error=job.error, next_attempt=job.next_attempt,
+                     folder=job.folder, priority=job.priority)
                 for job in records
             ]
             self.queue_page_ready.emit(token, rows, total, snapshot, "")
         except Exception:
             logger.exception("Desktop could not read the queue page")
-            self.queue_page_ready.emit(token, [], 0, {}, "Não foi possível ler a fila. Veja os Logs ao Vivo.")
+            self.queue_page_ready.emit(token, [], 0, {}, tr("worker.queue_read_error"))
 
     def refresh_recovery(self, token: int, category: str, offset: int, archive: bool) -> None:
         self._submit(self._read_recovery, token, category, offset, archive)
@@ -175,7 +211,7 @@ class EngineWorker(QObject):
             self.recovery_page_ready.emit(token, rows, counts, total, "")
         except Exception:
             logger.exception("Desktop could not read recovery issues")
-            self.recovery_page_ready.emit(token, [], {}, 0, "Não foi possível ler a Central de Erros. Consulte os logs.")
+            self.recovery_page_ready.emit(token, [], {}, 0, tr("worker.recovery_read_error"))
 
     def recovery_detail(self, token: int, job_id: str) -> None:
         if not self._closed:
@@ -187,7 +223,7 @@ class EngineWorker(QObject):
             logs = read_operation_logs(cfg["log_file"], job_id)
         except Exception:
             logger.exception("Desktop could not read recovery details")
-            history, logs = [], ["Não foi possível ler os detalhes armazenados."]
+            history, logs = [], [tr("worker.recovery_detail_error")]
         self.recovery_detail_ready.emit(token, history, logs)
 
     def recover_selected(self, action: str, job_ids: tuple[str, ...], message_id: int | None = None) -> None:
@@ -198,7 +234,7 @@ class EngineWorker(QObject):
         try:
             if action == "reconcile":
                 if not running:
-                    self.recovery_finished.emit(0, len(job_ids), "Inicie o monitoramento para verificar a entrega no Telegram.")
+                    self.recovery_finished.emit(0, len(job_ids), tr("worker.start_before_reconcile"))
                     return
                 applied = sum(self._engine.request_reconciliation(job_id, message_id) for job_id in job_ids)
             else:
@@ -206,7 +242,7 @@ class EngineWorker(QObject):
             self.recovery_finished.emit(applied, len(job_ids), "")
         except Exception:
             logger.exception("Desktop could not recover selected jobs")
-            self.recovery_finished.emit(0, len(job_ids), "Não foi possível registrar a ação. Consulte os logs.")
+            self.recovery_finished.emit(0, len(job_ids), tr("worker.recovery_action_error"))
 
     def _apply_recovery(self, action, job_ids, running):
         if running:
@@ -226,7 +262,7 @@ class EngineWorker(QObject):
             self.batch_retry_finished.emit(len(applied), len(job_ids), "")
         except Exception:
             logger.exception("Desktop could not retry selected jobs")
-            self.batch_retry_finished.emit(0, len(job_ids), "Não foi possível reenviar os itens. Verifique o perfil e os Logs ao Vivo.")
+            self.batch_retry_finished.emit(0, len(job_ids), tr("worker.batch_retry_error"))
 
     def refresh_history(self, token: int, offset: int, text: str, folder: str, start: str, end: str) -> None:
         self._submit(self._read_history, token, offset, text, folder, start, end)
@@ -239,14 +275,14 @@ class EngineWorker(QObject):
         try:
             if clear and os.path.isfile(path):
                 if self._engine is not None and self._engine.is_running():
-                    raise RuntimeError("Pare o monitoramento antes de limpar o histórico")
+                    raise RuntimeError(tr("worker.stop_before_clear_history"))
                 with InstallationLock(path, self.cfg["telegram_session_name"]):
                     SentFilesDB(path).clear()
             records, total, count = read_history_page(path, self.cfg, offset, text, folder, start, end)
             self.history_updated.emit(token, records, total, count, offset, "")
         except Exception:
             logger.exception("Desktop could not update sent history")
-            self.history_updated.emit(token, [], 0, -1, offset, "Não foi possível ler ou atualizar o histórico. Veja os Logs ao Vivo.")
+            self.history_updated.emit(token, [], 0, -1, offset, tr("worker.history_error"))
 
     def refresh_health(self, live: dict) -> None:
         if not self._closed:

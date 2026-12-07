@@ -30,6 +30,7 @@ class EventType(str, Enum):
     FOLDER_STATUS = "folder_status"
     JOB_CHANGED = "job_changed"
     QUEUE_STATUS = "queue_status"
+    DELIVERY_STATUS = "delivery_status"
 
     # File lifecycle
     FILE_DETECTED = "file_detected"
