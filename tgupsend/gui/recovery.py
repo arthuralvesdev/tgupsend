@@ -12,18 +12,10 @@ from PySide6.QtWidgets import (
 
 from tgupsend.core.config import redact_log_text
 from tgupsend.core.db import QUEUE_PAGE_SIZE
-from tgupsend.core.recovery import DIAGNOSES
+from tgupsend.core.i18n import get_diagnoses, tr
 from tgupsend.gui.studio import AMBER, CORAL, GREEN, set_tone, theme_color
 
-_ACTIONS = {"retry": "Tentar novamente", "reencode": "Reencodar", "reprocess": "Reprocessar",
-            "ignore": "Ignorar", "reconcile": "Verificar entrega"}
-_STAGES = {"scan": "Scan", "validation": "Validação", "encoding": "Encoding", "upload": "Envio"}
-_STATUS = {"retry": "Nova tentativa", "recoverable_failure": "Intervenção necessária",
-           "permanent_failure": "Falha permanente", "ambiguous": "Entrega incerta", "cancelled": "Encerrado",
-           "sent": "Enviado", "waiting": "Na fila"}
-_EVENT_NAMES = {"failure": "Falha", "retry": "Nova tentativa", "reencode": "Reencodar", "reprocess": "Reprocessar",
-                "ignore": "Ignorado", "resolved": "Resolvido no scan", "sent": "Enviado", "reconcile": "Verificação",
-                "skipped": "Ação não aplicada"}
+_ACTION_KEYS = ("retry", "reencode", "reprocess", "ignore", "reconcile")
 _STATUS_TONE = {"retry": AMBER, "recoverable_failure": AMBER, "permanent_failure": CORAL,
                 "ambiguous": CORAL, "sent": GREEN}
 
@@ -39,7 +31,27 @@ class _StatusDelegate(QStyledItemDelegate):
 
 
 def _stamp(value):
-    return datetime.fromtimestamp(value).strftime("%d/%m/%Y %H:%M:%S") if value else "Não registrado"
+    return datetime.fromtimestamp(value).strftime("%d/%m/%Y %H:%M:%S") if value else tr("common.not_recorded")
+
+
+def _stage_label(stage: str, default_key: str = "recovery.stage.unrecorded") -> str:
+    return tr(f"recovery.stage.{stage}") if stage in ("scan", "validation", "encoding", "upload") else tr(default_key)
+
+
+def _status_label(state: str) -> str:
+    return (
+        tr(f"recovery.status.{state}")
+        if state in ("retry", "recoverable_failure", "permanent_failure", "ambiguous", "cancelled", "sent", "waiting")
+        else state
+    )
+
+
+def _event_label(kind: str) -> str:
+    return (
+        tr(f"recovery.event.{kind}")
+        if kind in ("failure", "retry", "reencode", "reprocess", "ignore", "resolved", "sent", "reconcile", "skipped")
+        else kind
+    )
 
 
 class RecoveryPanel(QWidget):
@@ -47,21 +59,22 @@ class RecoveryPanel(QWidget):
         super().__init__(parent)
         self.worker = worker
         self._rows = []
+        self._counts = {}
+        self._last_detail = None
         self._offset = self._total = self._token = self._detail_token = 0
         self._reading = self._working = False
         self._timer = QTimer(self, singleShot=True, interval=200)
         self._timer.timeout.connect(self._read)
 
         layout = QVBoxLayout(self)
-        self.summary = QLabel("Central de Erros")
+        self.summary = QLabel(tr("recovery.title"))
         self.summary.setObjectName("studioTitle")
         layout.addWidget(self.summary)
         filter_row = QHBoxLayout()
         self.category = QComboBox()
-        self.category.setAccessibleName("Categoria da falha")
-        self.category.addItem("Todas as categorias", "")
-        self.archive = QCheckBox("Incluir histórico")
-        self.select_all = QPushButton("Selecionar página")
+        self.category.addItem(tr("recovery.all_categories"), "")
+        self.archive = QCheckBox()
+        self.select_all = QPushButton()
         filter_row.addWidget(self.category, 1)
         filter_row.addWidget(self.archive)
         filter_row.addWidget(self.select_all)
@@ -69,7 +82,6 @@ class RecoveryPanel(QWidget):
 
         self.table = QTableWidget(0, 6)
         self.table.setItemDelegateForColumn(5, _StatusDelegate(self.table))
-        self.table.setHorizontalHeaderLabels(["Arquivo", "Pasta", "Etapa", "Categoria", "Falha em", "Status"])
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -81,8 +93,8 @@ class RecoveryPanel(QWidget):
             self.table.setColumnWidth(index, width)
         layout.addWidget(self.table, 1)
         paging = QHBoxLayout()
-        self.previous = QPushButton("Anterior")
-        self.next = QPushButton("Próxima")
+        self.previous = QPushButton()
+        self.next = QPushButton()
         self.page = QLabel()
         paging.addWidget(self.previous)
         paging.addWidget(self.next)
@@ -91,18 +103,16 @@ class RecoveryPanel(QWidget):
         layout.addLayout(paging)
 
         self.detail = QPlainTextEdit(readOnly=True)
-        self.detail.setAccessibleName("Detalhes e histórico da falha")
-        self.detail.setPlaceholderText("Selecione um arquivo para ver diagnóstico, histórico e logs.")
         self.detail.setMinimumHeight(125)
         actions = QGridLayout()
         self.buttons = {}
-        for index, (action, label) in enumerate(_ACTIONS.items()):
-            button = QPushButton(label)
+        for index, action in enumerate(_ACTION_KEYS):
+            button = QPushButton()
             button.clicked.connect(lambda _, selected=action: self._recover(selected))
             self.buttons[action] = button
             actions.addWidget(button, *divmod(index, 3))
         layout.addLayout(actions)
-        self.copy = QPushButton("Copiar detalhes")
+        self.copy = QPushButton()
         self.copy.clicked.connect(lambda: QApplication.clipboard().setText(self.detail.toPlainText()))
         actions.addWidget(self.copy, 1, 2)
         self.feedback = QLabel()
@@ -119,7 +129,73 @@ class RecoveryPanel(QWidget):
         worker.recovery_page_ready.connect(self._show_page)
         worker.recovery_detail_ready.connect(self._show_detail)
         worker.recovery_finished.connect(self._finished)
+        self.retranslate_ui()
         self._controls()
+
+    def retranslate_ui(self):
+        """Refresh headings, table headers, filters, buttons, and visible rows for the active language."""
+        self.category.setAccessibleName(tr("recovery.category_a11y"))
+        self.archive.setText(tr("recovery.include_archive"))
+        self.select_all.setText(tr("recovery.select_page"))
+        self.table.setHorizontalHeaderLabels([
+            tr("recovery.col.file"), tr("recovery.col.folder"), tr("recovery.col.stage"),
+            tr("recovery.col.category"), tr("recovery.col.failed_at"), tr("recovery.col.status"),
+        ])
+        self.previous.setText(tr("common.previous"))
+        self.next.setText(tr("common.next"))
+        self.detail.setAccessibleName(tr("recovery.detail_a11y"))
+        self.detail.setPlaceholderText(tr("recovery.detail_placeholder"))
+        for action, button in self.buttons.items():
+            button.setText(tr(f"recovery.action.{action}"))
+        self.copy.setText(tr("recovery.copy_details"))
+        self._populate_categories()
+        self._render_rows()
+        if self._last_detail is not None:
+            self._show_detail(*self._last_detail)
+        self._controls()
+
+    def _populate_categories(self):
+        diagnoses = get_diagnoses()
+        total_count = sum(self._counts.values())
+        self.summary.setText(tr("recovery.summary", count=total_count) if self._counts or self._rows else tr("recovery.title"))
+        with QSignalBlocker(self.category):
+            category = self.category.currentData() or ""
+            self.category.clear()
+            if self._counts:
+                self.category.addItem(tr("recovery.all_categories_count", count=total_count), "")
+                for key, (label, _) in diagnoses.items():
+                    if key in self._counts or key == category:
+                        self.category.addItem(f"{label} ({self._counts.get(key, 0)})", key)
+            else:
+                self.category.addItem(tr("recovery.all_categories"), "")
+            self.category.setCurrentIndex(max(0, self.category.findData(category)))
+
+    def _render_rows(self):
+        diagnoses = get_diagnoses()
+        if self._rows or self._total:
+            self.page.setText(tr(
+                "recovery.page_range",
+                lo=self._offset + 1 if self._rows else 0,
+                hi=self._offset + len(self._rows),
+                total=self._total,
+            ))
+        ids = {item["id"] for item in self._selected()}
+        with QSignalBlocker(self.table):
+            self.table.clearSelection()
+            self.table.setRowCount(len(self._rows))
+            for index, row in enumerate(self._rows):
+                values = (os.path.basename(row["path"]) or row["path"], row["folder"],
+                          _stage_label(row["stage"]), diagnoses[row["diagnosis"]][0],
+                          _stamp(row["created"]), _status_label(row["state"]))
+                for col, value in enumerate(values):
+                    cell = QTableWidgetItem(value)
+                    cell.setToolTip(value)
+                    if col == 5:
+                        cell.setData(Qt.UserRole, row["state"])
+                    self.table.setItem(index, col, cell)
+                if row["id"] in ids:
+                    self.table.selectionModel().select(self.table.model().index(index, 0),
+                                                       QItemSelectionModel.Select | QItemSelectionModel.Rows)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -159,35 +235,17 @@ class RecoveryPanel(QWidget):
             self.refresh()
             return
         self._total = total
-        self.summary.setText(f"Central de Erros · {sum(counts.values())} arquivo(s)")
-        with QSignalBlocker(self.category):
-            category = self.category.currentData()
-            self.category.clear()
-            self.category.addItem(f"Todas as categorias ({sum(counts.values())})", "")
-            for key in DIAGNOSES:
-                if key in counts or key == category:
-                    self.category.addItem(f"{DIAGNOSES[key][0]} ({counts.get(key, 0)})", key)
-            self.category.setCurrentIndex(max(0, self.category.findData(category)))
-        self.page.setText(f"{self._offset + 1 if rows else 0}–{self._offset + len(rows)} de {total}")
+        self._counts = counts
+        self._populate_categories()
+        self.page.setText(tr(
+            "recovery.page_range",
+            lo=self._offset + 1 if rows else 0,
+            hi=self._offset + len(rows),
+            total=total,
+        ))
         if rows != self._rows:
-            ids = {item["id"] for item in self._selected()}
             self._rows = rows
-            with QSignalBlocker(self.table):
-                self.table.clearSelection()
-                self.table.setRowCount(len(rows))
-                for index, row in enumerate(rows):
-                    values = (os.path.basename(row["path"]) or row["path"], row["folder"],
-                              _STAGES.get(row["stage"], "Não registrada"), DIAGNOSES[row["diagnosis"]][0],
-                              _stamp(row["created"]), _STATUS.get(row["state"], row["state"]))
-                    for col, value in enumerate(values):
-                        cell = QTableWidgetItem(value)
-                        cell.setToolTip(value)
-                        if col == 5:
-                            cell.setData(Qt.UserRole, row["state"])
-                        self.table.setItem(index, col, cell)
-                    if row["id"] in ids:
-                        self.table.selectionModel().select(self.table.model().index(index, 0),
-                                                           QItemSelectionModel.Select | QItemSelectionModel.Rows)
+            self._render_rows()
             self._selection()
         self._controls()
 
@@ -199,7 +257,7 @@ class RecoveryPanel(QWidget):
         for action, button in self.buttons.items():
             eligible = sum(action in row["options"] for row in selected)
             button.setEnabled(not self._working and bool(eligible) and (action != "reconcile" or len(selected) == 1))
-            button.setToolTip(f"{eligible} de {len(selected)} selecionado(s) compatíveis")
+            button.setToolTip(tr("recovery.eligible_tooltip", eligible=eligible, total=len(selected)))
         self.previous.setEnabled(self._offset > 0)
         self.next.setEnabled(self._offset + QUEUE_PAGE_SIZE < self._total)
         self.copy.setEnabled(bool(self.detail.toPlainText()))
@@ -207,6 +265,7 @@ class RecoveryPanel(QWidget):
     def _selection(self):
         self._detail_token += 1
         rows = self._selected()
+        self._last_detail = None
         self.detail.clear()
         if len(rows) == 1:
             row = rows[0]
@@ -219,23 +278,38 @@ class RecoveryPanel(QWidget):
         rows = self._selected()
         if token != self._detail_token or len(rows) != 1:
             return
+        self._last_detail = (token, history, logs)
         row = rows[0]
-        label, advice = DIAGNOSES[row["diagnosis"]]
-        text = [row["path"], f"Operação: {row['id']} · Tentativas: {row['attempts']}",
-                f"{_STAGES.get(row['stage'], 'Etapa não registrada')} · {label} · {row['error_type'] or 'Tipo não registrado'}",
-                f"{_stamp(row['created'])} · {_STATUS.get(row['state'], row['state'])}",
-                row["message"] or row["error"] or "Não há recibo confirmado.", f"\nSugestão: {advice}"]
+        label, advice = get_diagnoses()[row["diagnosis"]]
+        text = [
+            row["path"],
+            tr("recovery.detail.operation", id=row["id"], attempts=row["attempts"]),
+            f"{_stage_label(row['stage'], 'recovery.stage.unrecorded_long')} · {label} · {row['error_type'] or tr('recovery.detail.type_unrecorded')}",
+            f"{_stamp(row['created'])} · {_status_label(row['state'])}",
+            row["message"] or row["error"] or tr("recovery.detail.no_receipt"),
+            tr("recovery.detail.suggestion", advice=advice),
+        ]
         if (row["state"] == "retry" or row["diagnosis"] == "rate_limit") and row["next_attempt"]:
-            text.append(f"Próxima tentativa: {_stamp(row['next_attempt'])}")
+            text.append(tr("recovery.detail.next_attempt", stamp=_stamp(row["next_attempt"])))
         if row["committed_parts"]:
-            text.append(f"Partes confirmadas: {row['committed_parts']}. O manifesto não pode ser descartado.")
-        text.append("\nHistórico de falhas e ações:")
-        text.extend(f"{_stamp(item['created'])} · tentativa {item['attempt']} · {_EVENT_NAMES.get(item['kind'], item['kind'])} · "
-                    f"{_STAGES.get(item['stage'], '—')} · {item['error_type'] or '—'} · {item['message']}" for item in history)
+            text.append(tr("recovery.detail.committed_parts", parts=row["committed_parts"]))
+        text.append(tr("recovery.detail.history_header"))
+        text.extend(
+            tr(
+                "recovery.detail.history_line",
+                stamp=_stamp(item["created"]),
+                attempt=item["attempt"],
+                event=_event_label(item["kind"]),
+                stage=_stage_label(item["stage"]) if item["stage"] else "—",
+                error_type=item["error_type"] or "—",
+                message=item["message"],
+            )
+            for item in history
+        )
         if not history:
-            text.append("Nenhum evento histórico disponível.")
-        text.append("\nLogs correlacionados disponíveis:")
-        text.extend(logs or ["Nenhuma entrada encontrada nos logs retidos."])
+            text.append(tr("recovery.detail.no_history"))
+        text.append(tr("recovery.detail.logs_header"))
+        text.extend(logs or [tr("recovery.detail.no_logs")])
         self.detail.setPlainText(redact_log_text("\n".join(text)))
         self._controls()
 
@@ -246,16 +320,16 @@ class RecoveryPanel(QWidget):
             return
         message_id = None
         if action == "ignore":
-            if QMessageBox.question(self, "Ignorar arquivos", "Ignorar as falhas compatíveis sem apagar os originais?") != QMessageBox.Yes:
+            if QMessageBox.question(self, tr("recovery.ignore_title"), tr("recovery.ignore_prompt")) != QMessageBox.Yes:
                 return
         elif action == "reconcile":
-            value, ok = QInputDialog.getText(self, "Verificar entrega", "ID da mensagem (opcional):")
+            value, ok = QInputDialog.getText(self, tr("recovery.reconcile_title"), tr("recovery.reconcile_prompt"))
             if not ok:
                 return
             if value.strip():
                 value = value.strip()
                 if len(value) > 10 or not value.isascii() or not value.isdecimal() or not 0 < int(value) < 2**31:
-                    QMessageBox.warning(self, "ID inválido", "Informe um ID positivo de mensagem do Telegram.")
+                    QMessageBox.warning(self, tr("recovery.invalid_id_title"), tr("recovery.invalid_id_message"))
                     return
                 message_id = int(value)
         self._working = True
@@ -265,7 +339,7 @@ class RecoveryPanel(QWidget):
     @Slot(int, int, str)
     def _finished(self, applied, requested, error):
         self._working = False
-        self.feedback.setText(error or f"Ação registrada para {applied} de {requested} arquivo(s).")
+        self.feedback.setText(error or tr("recovery.action_recorded", applied=applied, requested=requested))
         set_tone(self.feedback, CORAL if error else GREEN if applied == requested else AMBER)
         self._controls()
         self._selection()

@@ -6,11 +6,13 @@ import errno
 import logging
 import os
 import random
+import shutil
 import stat
 import tempfile
 import time
-import shutil
+from collections import deque
 from contextlib import contextmanager
+from itertools import islice
 from pathlib import Path
 from threading import Event as ThreadEvent, Lock, Thread, current_thread
 
@@ -19,9 +21,13 @@ from watchdog.observers import Observer
 
 from tgupsend.core.client import DeliveryError, TelegramMTProtoBot
 from tgupsend.core.compressor import CompressionError, VideoCompressor
-from tgupsend.core.config import get_ignored_folders, get_watch_folders, redact_log_text, register_log_secrets
-from tgupsend.core.db import InstallationLock, Job, SentFilesDB, destination_key
+from tgupsend.core.config import (
+    UPLOAD_ORDERS, PathExclusions, get_ignored_folders, get_watch_folders, normalize_upload_order,
+    redact_log_text, register_log_secrets,
+)
+from tgupsend.core.db import DeliveryChoice, InstallationLock, Job, SentFilesDB, destination_key, read_rate_samples
 from tgupsend.core.events import EventEmitter, EventType
+from tgupsend.core.queue_eta import QueueEstimator
 from tgupsend.core.recovery import operation_context
 
 logger = logging.getLogger("TelegramUploader")
@@ -131,6 +137,7 @@ def run_initial_scan(uploader, watch_folder, tracker, stop_event=None) -> None:
     batch: list[str] = []
     total = pending = 0
     batch_notify = getattr(tracker, "notify_many", None)
+    excluded = getattr(uploader, "excluded_paths", ())
     scan_error = getattr(uploader, "_scan_error", None)
     incidents = uploader.db.scan_incidents(uploader.destination) if scan_error is not None else set()
 
@@ -140,19 +147,22 @@ def run_initial_scan(uploader, watch_folder, tracker, stop_event=None) -> None:
             scan_error(str(exc.filename), exc)
 
     for root in roots:
-        if is_ignored_path(root, uploader.ignored_folders):
+        if is_ignored_path(root, uploader.ignored_folders) or root in excluded:
             continue
         for directory, dirs, files in os.walk(root, onerror=onerror):
             if stop_event is not None and stop_event.is_set():
                 return
             if directory in incidents:
                 uploader.db.resolve_scan_incident(uploader.destination, directory)
-            dirs[:] = [name for name in dirs if name.casefold() not in uploader.ignored_folders]
+            dirs[:] = [name for name in dirs if name.casefold() not in uploader.ignored_folders
+                       and os.path.join(directory, name) not in excluded]
             for name in files:
+                if stop_event is not None and stop_event.is_set():
+                    return
                 if Path(name).suffix.lower() not in SUPPORTED:
                     continue
                 path = os.path.join(directory, name)
-                if os.path.islink(path):
+                if path in excluded or os.path.islink(path):
                     continue
                 total += 1
                 if batch_notify is None:
@@ -179,10 +189,19 @@ class UploaderEngine:
         self._encode_wake = ThreadEvent()
         self._initial_scan_done = ThreadEvent()
         self._scan_wake = ThreadEvent()
+        self._counts_dirty = ThreadEvent()
+        self._metrics_lock = Lock()
+        self._estimator = QueueEstimator()
+        self._pending_rates = deque(maxlen=64)
+        self._upload_remaining: tuple[int, int] | None = None
+        self._delivery_choice = DeliveryChoice()
+        self._delivery_view: tuple | None = None
         register_log_secrets(cfg)
         self._full_scan = ThreadEvent()
         self._sync = Lock()
         self._lifecycle = Lock()
+        self._dirty_folders: dict[str, None] = {}
+        self._new_jobs = False
         self._pending: dict[str, float] = {}
         self._reconcile_requested: dict[str, int | None] = {}
         self._active: set[tuple[str, ThreadEvent]] = set()
@@ -208,7 +227,8 @@ class UploaderEngine:
         self.idle = max(self.quiet, float(cfg.get("folder_idle_seconds", 0)))
         self.interval = max(15, float(cfg.get("reconciliation_interval_seconds", 120)))
         self.delay = max(0.0, float(cfg.get("delay_between_uploads", 1)))
-        self.upload_order = cfg.get("upload_order", "random")
+        self.upload_order = normalize_upload_order(cfg.get("upload_order", "priority"))
+        self.excluded_paths = PathExclusions(cfg.get("excluded_paths", ()))
         self._install = InstallationLock(self.db_path, self.session)
         self.db: SentFilesDB | None = None
         self.bot: TelegramMTProtoBot | None = None
@@ -253,6 +273,12 @@ class UploaderEngine:
             self.pause_event.clear()
             try:
                 self.db.recover(self.destination)
+                self.db.prepare_selection(self.destination, self.excluded_paths)
+                if self.db.queue_paused(self.destination):
+                    self.pause_event.set()
+                self._estimator = QueueEstimator()
+                for lane, source, payload, elapsed in read_rate_samples(self.db_path, self.destination):
+                    self._record_rate(lane, source, payload, elapsed, persist=False)
                 self._flood_until = self.db.flood_until(self.destination)
                 self.db.classify_encoding(self.destination, self._needs_encoding)
                 VideoCompressor.cleanup_orphans()
@@ -262,6 +288,9 @@ class UploaderEngine:
                 raise
             self._connection = None
             self._initial_scan_done.clear()
+            self._delivery_choice = DeliveryChoice()
+            self._delivery_view = None
+            self._counts_dirty.set()
             self._full_scan.set()
             self._discovery = Thread(target=self._discover, name="tgupsend-discovery")
             self._encoding_thread = Thread(target=self._run_encoder, name="tgupsend-encoding")
@@ -308,7 +337,8 @@ class UploaderEngine:
         self._scan_wake.set()
 
     def notify(self, path: str) -> None:
-        if Path(path).suffix.lower() not in SUPPORTED or is_ignored_path(path, self.ignored_folders):
+        if (Path(path).suffix.lower() not in SUPPORTED or is_ignored_path(path, self.ignored_folders)
+                or path in self.excluded_paths):
             return
         with self._sync:
             if len(self._pending) < 4096:
@@ -322,6 +352,7 @@ class UploaderEngine:
 
     def _scan_error(self, path: str, exc: OSError) -> None:
         self.db.record_scan_failure(self.destination, path, exc)
+        self._dirty_counts()
 
     def _retry_scan_sources(self) -> None:
         for path in self.db.scan_incidents(self.destination, retry_only=True):
@@ -345,22 +376,27 @@ class UploaderEngine:
         self._encode_wake.set()
 
     def notify_many(self, paths: list[str]) -> int:
+        if self.excluded_paths.paths:
+            paths = [path for path in paths if path not in self.excluded_paths]
         jobs = self.db.enqueue_jobs(paths, self.destination, stable_for=self.quiet, needs_encoding=self._needs_encoding)
         if jobs:
-            for job in jobs:
-                self._job_event(job)
-            for folder in {job.folder for job in jobs}:
-                self._publish_folder(folder)
+            with self._sync:
+                self._new_jobs = True
+            self._mark_folders(job.folder for job in jobs)
+            self._dirty_counts()
             self._wake_workers()
         return len(jobs)
 
     def _discover(self) -> None:
         next_scan = 0.0
         next_counts = 0.0
+        next_folders = 0.0
         try:
             while not self.stop_event.is_set():
                 self._scan_wake.clear()
                 now = time.monotonic()
+                if self.stop_event.is_set():
+                    break
                 try:
                     if now >= next_scan or self._full_scan.is_set():
                         self._full_scan.clear()
@@ -368,38 +404,119 @@ class UploaderEngine:
                         self._restart_observer()
                         run_initial_scan(self, self.watch_folders, self, self.stop_event)
                         self._retry_scan_sources()
+                        self._counts_dirty.set()
                         self._initial_scan_done.set()
                         self._wake_workers()
                     with self._sync:
                         due = [path for path, deadline in self._pending.items() if now >= deadline]
                         for path in due:
                             del self._pending[path]
+                        notification_deadline = min(self._pending.values(), default=next_scan)
                     if due:
                         self.notify_many(due)
-                    if now >= next_counts:
-                        self.emitter.emit(EventType.QUEUE_STATUS, **self.db.queue_snapshot(self.destination))
-                        next_counts = now + 1
+                    if self._counts_dirty.is_set() and now >= next_counts:
+                        self._counts_dirty.clear()
+                        self._flush_rates()
+                        self._emit_queue_snapshot()
+                        next_counts = time.monotonic() + 1
+                    if now >= next_folders:
+                        with self._sync:
+                            folders = tuple(islice(self._dirty_folders, 128))
+                            for folder in folders:
+                                del self._dirty_folders[folder]
+                        for folder in folders:
+                            self._publish_folder(folder)
+                        if folders:
+                            next_folders = time.monotonic() + 0.5
                 except Exception as exc:
                     logger.error("Discovery failed; will rescan (%s)", type(exc).__name__)
-                    next_scan = time.monotonic() + min(30, self.interval)
-                self._scan_wake.wait(1)
+                    notification_deadline = next_scan = time.monotonic() + min(30, self.interval)
+                deadline = min(next_scan, notification_deadline)
+                if self._counts_dirty.is_set():
+                    deadline = min(deadline, next_counts)
+                with self._sync:
+                    if self._dirty_folders:
+                        deadline = min(deadline, next_folders)
+                self._scan_wake.wait(max(0.0, deadline - time.monotonic()))
         finally:
             if self.observer is not None:
                 self.observer.stop()
                 self.observer.join()
                 self.observer = None
 
+    def _dirty_counts(self) -> None:
+        self._counts_dirty.set()
+        self._scan_wake.set()
+
+    def _mark_folders(self, folders) -> None:
+        with self._sync:
+            self._dirty_folders.update(dict.fromkeys(folders))
+        self._scan_wake.set()
+
+    def _emit_queue_snapshot(self) -> None:
+        with self._sync:
+            new_jobs = self._new_jobs
+            self._new_jobs = False
+        snapshot = self.db.queue_snapshot(self.destination)
+        reason = self._delivery_view[0] if self._delivery_view else None
+        stalled = (self.pause_event.is_set() or reason in {"folder_paused", "blocked", "reconnecting", "connection"}
+                   or snapshot["paused"] > 0 or snapshot["failed"] > 0 or snapshot["deferred_uploads"] > 0)
+        with self._metrics_lock:
+            work = snapshot | {"ready": snapshot["ready"] + snapshot["ready_active"]}
+            if self._upload_remaining:
+                sent, _ = self._upload_remaining
+                work["ready_bytes"] = max(0, work["ready_bytes"] - sent)
+                snapshot["sent_bytes"] += sent
+                snapshot["remaining_bytes"] = max(0, snapshot["remaining_bytes"] - sent)
+            estimates = self._estimator.estimate(
+                work, flood_seconds=max(0, self._flood_until - time.time()), stalled=stalled, delay=self.delay,
+            )
+        self.emitter.emit(EventType.QUEUE_STATUS, **snapshot, **estimates, new_jobs=new_jobs)
+
+    def _record_rate(self, lane, source, payload, elapsed, *, persist=True):
+        with self._metrics_lock:
+            if lane == "upload":
+                self._estimator.record_upload(payload, elapsed)
+            else:
+                self._estimator.record_encoding(source, payload, elapsed)
+            if persist and elapsed > 0:
+                self._pending_rates.append((lane, source, payload, elapsed))
+        self._dirty_counts()
+
+    def _flush_rates(self) -> None:
+        with self._metrics_lock:
+            samples = tuple(self._pending_rates)
+            self._pending_rates.clear()
+        if samples:
+            try:
+                self.db.record_rates(self.destination, samples)
+            except Exception as exc:
+                logger.warning("Could not persist queue rates (%s)", type(exc).__name__)
+
+    def _delivery_status(self, reason: str, path=None, deadline=None, *, next_path=None) -> None:
+        choice = self._delivery_choice
+        if next_path is None and reason in {"preparing", "uploading"} and self._delivery_view:
+            next_path = self._delivery_view[-1]
+        view = (reason, path, deadline, choice.preferred_folder, choice.fallback, next_path)
+        if view == self._delivery_view:
+            return
+        self._delivery_view = view
+        self.emitter.emit(EventType.DELIVERY_STATUS, reason=reason, path=path, deadline=deadline,
+                          preferred_folder=choice.preferred_folder, fallback=choice.fallback, next_path=next_path)
+        self._dirty_counts()
+
     def _job_event(self, job: Job) -> None:
         self.emitter.emit(EventType.JOB_CHANGED, id=job.id, path=job.path, filename=Path(job.path).name,
                           state=job.state, encoding=job.encoding, attempts=job.attempts, size_bytes=job.size,
-                          error=job.error, next_attempt=job.next_attempt)
+                          error=job.error, next_attempt=job.next_attempt, folder=job.folder, priority=job.priority)
 
     def _publish(self, job_id: str) -> None:
         job = self.db.job(job_id)
         if job is None:
             return
         self._job_event(job)
-        self._publish_folder(job.folder)
+        self._mark_folders((job.folder,))
+        self._dirty_counts()
 
     def _publish_folder(self, folder: str) -> None:
         counts = self.db.folder_status(self.destination, folder)
@@ -410,18 +527,24 @@ class UploaderEngine:
             try:
                 with os.scandir(folder) as entries:
                     eligible = (entry.path for entry in entries if entry.is_file(follow_symlinks=False)
-                                and Path(entry.name).suffix.lower() in SUPPORTED)
+                                and Path(entry.name).suffix.lower() in SUPPORTED
+                                and entry.path not in self.excluded_paths)
                     if not self.db.all_folder_sent(self.destination, eligible):
                         status = "waiting"
             except OSError:
                 status = "waiting"
-        self.emitter.emit(EventType.FOLDER_STATUS, folder=folder, name=Path(folder).name, status=status, counts=counts)
-        if status == "completed":
+        paused, preferred, manual = self.db.folder_policy(self.destination, folder, self.upload_order)
+        self.emitter.emit(EventType.FOLDER_STATUS, folder=folder, name=Path(folder).name,
+                          status="paused" if paused else status, counts=counts, paused=paused,
+                          preferred=preferred, manual_preferred=manual)
+        if status == "completed" and not paused:
             self.emitter.emit(EventType.FOLDER_FINISHED, folder=folder, name=Path(folder).name)
 
     def _state(self, job: Job, state: str, **kwargs) -> None:
         if not self.db.update(job.id, state, **kwargs):
             raise InterruptedError("Job state changed before the transition")
+        if job.encoding != "pending" and state == "ready":
+            self._delivery_status("preparing", job.path)
         logger.info("Queue transition", extra={"operation_id": job.id, "state": state, "attempt": job.attempts,
                                                "size_bytes": job.size, "error": kwargs.get("error")})
         self._publish(job.id)
@@ -480,21 +603,37 @@ class UploaderEngine:
         if not 0 < size <= self.max_bytes:
             raise FileIssue(f"File size {size} B exceeds the configured {self.max_bytes} B limit or is empty",
                             retry=False, category="limit")
-        self.emitter.emit(EventType.UPLOAD_STARTED, path=job.path, filename=Path(job.path).name,
-                          file_type=kind, size_bytes=size)
         progress = self._progress(EventType.UPLOAD_PROGRESS, job)
-        args = dict(caption=Path(job.path).name + caption_suffix, operation_id=operation_id, before_commit=before_commit,
-                    stop_event=cancel, on_progress=lambda sent, total, speed, pct, bar: progress(
-                        sent_bytes=sent, total_bytes=total, speed_mb=speed, pct=pct, bar=bar,
-                        eta=(total - sent) / (speed * MIB) if speed > 0 else None))
+        plain_args = dict(caption=Path(job.path).name + caption_suffix, operation_id=operation_id,
+                          before_commit=before_commit, stop_event=cancel)
+
+        def on_progress(sent, total, speed, pct, bar):
+            with self._metrics_lock:
+                self._upload_remaining = (sent, total)
+            progress(sent_bytes=sent, total_bytes=total, speed_mb=speed, pct=pct, bar=bar,
+                     eta=(total - sent) / (speed * MIB) if speed > 0 else None)
+            self._dirty_counts()
+
+        def transfer(send, **kwargs):
+            self._delivery_status("uploading", job.path)
+            self.emitter.emit(EventType.UPLOAD_STARTED, path=job.path, filename=Path(job.path).name,
+                              file_type=kind, size_bytes=size)
+            began = time.monotonic()
+            try:
+                receipt = send(path, on_progress=on_progress, **plain_args, **kwargs)
+            finally:
+                with self._metrics_lock:
+                    self._upload_remaining = None
+            self._record_rate("upload", size, size, time.monotonic() - began)
+            return receipt
+
         if kind != "video":
             as_photo = size <= self.bot.MAX_PHOTO_BYTES and Path(path).suffix.casefold() != ".webp"
-            send = self.bot.send_photo if as_photo else self.bot.send_document
-            return send(path, **args)
+            return transfer(self.bot.send_photo if as_photo else self.bot.send_document)
         meta = VideoCompressor.get_video_metadata(path)
         with tempfile.TemporaryDirectory(prefix="tgupsend-thumb-") as thumb_dir:
             thumb = VideoCompressor.create_thumbnail(path, thumb_dir, stop_event=cancel)
-            return self.bot.send_video(path, video_meta=meta, thumb_path=thumb, **args)
+            return transfer(self.bot.send_video, video_meta=meta, thumb_path=thumb)
 
     def _parts_directory(self, job: Job) -> Path:
         return self._parts_root / job.id
@@ -797,6 +936,8 @@ class UploaderEngine:
         if retry_after:
             self._flood_until = max(self._flood_until, time.time() + retry_after)
             self.db.defer_destination(self.destination, self._flood_until)
+            self.emitter.emit(EventType.FLOOD_WAIT, seconds=round(retry_after), deadline=self._flood_until)
+            self._dirty_counts()
 
     def _clean_workspaces(self) -> None:
         if not self._parts_root.is_dir() or self._parts_root.is_symlink():
@@ -808,9 +949,7 @@ class UploaderEngine:
             if not (work / ".tgupsend-owned").is_file():
                 continue
             job = self.db.job(work.name)
-            obsolete = job is None or job.state == "sent" or (
-                job.state == "cancelled" and job.error == "Superseded by a newer file generation"
-            )
+            obsolete = job is None or job.state in {"sent", "cancelled"}
             if obsolete or (work.stat().st_mtime < cutoff and not self.db.parts(work.name)):
                 self._clear_workspace(work)
 
@@ -839,92 +978,131 @@ class UploaderEngine:
                 self._active.remove((job.id, cancel))
 
     def _run_encoder(self) -> None:
+        streak = 0
         while not self.stop_event.is_set():
             self._encode_wake.clear()
+            if self.stop_event.is_set():
+                break
+            timeout = None
             if self._initial_scan_done.is_set() and not self.pause_event.is_set():
                 try:
-                    job = self.db.claim(self.destination, encoding=True)
+                    job = self.db.claim(self.destination, encoding=True, oldest=streak == 7)
                     if job is not None:
-                        output = self._run_job(job)
+                        streak = (streak + 1) % 8
                         self._wake.set()
+                        began = time.monotonic()
+                        output = self._run_job(job)
                         if output is not None:
                             self._publish(job.id)
                             path, size = output
+                            self._record_rate("encoding", job.size, size, time.monotonic() - began)
                             self.emitter.emit(EventType.COMPRESSION_FINISHED, path=job.path,
                                               filename=Path(job.path).name, compressed_path=path, final_mb=size / MIB)
+                        self._wake.set()
                         continue
+                    deadline = self.db.next_encoding_due(self.destination)
+                    if deadline is not None:
+                        timeout = max(0, deadline - time.time())
                 except Exception as exc:
                     logger.error("Encoding queue recovered from %s", type(exc).__name__)
-                    self.stop_event.wait(2)
-            self._encode_wake.wait(1)
+                    timeout = 2
+            self._encode_wake.wait(timeout)
 
     def _run(self) -> None:
-        next_reconcile = next_connect = 0.0
-        active_folder = None
-        shuffle = self.upload_order == "random"
+        next_reconcile = next_connect = available = 0.0
+        connection_failures = 0
         try:
-            self.emitter.emit(EventType.STATUS_CHANGED, status="running")
+            self.emitter.emit(EventType.STATUS_CHANGED, status="paused" if self.pause_event.is_set() else "running")
             jobs = self.list_jobs()
             for job in jobs:
                 self._job_event(job)
-            for folder in {job.folder for job in jobs}:
-                self._publish_folder(folder)
+            self._mark_folders(self.db.list_folders(self.destination))
             reconcile_offset = 0
             while not self.stop_event.is_set():
                 self._wake.clear()
+                if self.stop_event.is_set():
+                    break
                 now = time.monotonic()
                 try:
-                    if not self.pause_event.is_set() and time.time() >= self._flood_until:
-                        if now >= next_connect:
-                            connected = self.bot.check_connection(stop_event=self.stop_event)
-                            problem = getattr(self.bot, "connection_error", None)
-                            self._set_connection("connected" if connected else "disconnected",
-                                                 str(problem) if problem else "")
-                            if problem:
-                                self._defer_destination(problem.retry_after)
-                            next_connect = now + (300 if connected or (problem and problem.kind in {"auth", "permanent"}) else 30)
+                    if self.pause_event.is_set():
+                        self._delivery_status("queue_paused")
+                        self._wake.wait()
+                        continue
+                    if self._flood_until > time.time():
+                        self._delivery_status("flood", deadline=self._flood_until)
+                        self._wake.wait(max(0, self._flood_until - time.time()))
+                        continue
+                    if now >= next_connect:
                         if self._connection != "connected":
-                            self._wake.wait(1)
-                            continue
-                        with self._sync:
-                            requested = self._reconcile_requested.copy()
-                            self._reconcile_requested.clear()
-                        if requested or now >= next_reconcile:
-                            if requested:
-                                candidates = [(self.db.job(job_id), msg) for job_id, msg in requested.items()]
-                            else:
-                                jobs = self.db.list_jobs(self.destination, limit=1, offset=reconcile_offset,
-                                                         states=("ambiguous",))
-                                reconcile_offset = reconcile_offset + 1 if jobs else 0
-                                candidates = [(candidate, None) for candidate in jobs]
-                            for candidate, message_id in candidates:
-                                if candidate is None or candidate.state != "ambiguous":
-                                    continue
-                                if (self.stop_event.is_set() or self.pause_event.is_set()
-                                        or time.time() < self._flood_until):
-                                    if candidate.id in requested:
-                                        with self._sync:
-                                            self._reconcile_requested.setdefault(candidate.id, message_id)
-                                    continue
-                                self._reconcile(candidate, message_id, manual=bool(requested))
-                            next_reconcile = now + self.interval
-                        if (self._initial_scan_done.is_set() and not self.stop_event.is_set()
-                                and not self.pause_event.is_set() and time.time() >= self._flood_until):
-                            if shuffle:
-                                job = self.db.claim(self.destination, shuffle=True)
-                            else:
-                                active_folder = self.db.next_upload_folder(self.destination, active_folder)
-                                job = self.db.claim(self.destination, folder=active_folder) if active_folder else None
-                            if job is not None:
-                                self._run_job(job)
-                                if self._connection != "connected":
-                                    next_connect = min(next_connect, time.monotonic() + 1)
-                                self.stop_event.wait(self.delay)
+                            self._delivery_status("reconnecting" if self._connection else "connection")
+                        connected = self.bot.check_connection(stop_event=self.stop_event)
+                        problem = getattr(self.bot, "connection_error", None)
+                        self._set_connection("connected" if connected else "disconnected", str(problem) if problem else "")
+                        if problem:
+                            self._defer_destination(problem.retry_after)
+                            if self._flood_until > time.time():
                                 continue
+                        connection_failures = 0 if connected else connection_failures + 1
+                        if connected or (problem and problem.kind in {"auth", "permanent"}):
+                            reconnect_delay = 300
+                        else:
+                            cap = min(300, 2 ** min(connection_failures + 1, 9))
+                            reconnect_delay = random.uniform(cap / 2, cap)
+                        next_connect = time.monotonic() + reconnect_delay
+                    if self._connection != "connected":
+                        self._delivery_status("reconnecting", deadline=time.time() + max(0, next_connect - time.monotonic()))
+                        self._wake.wait(max(0, next_connect - time.monotonic()))
+                        continue
+                    with self._sync:
+                        requested = self._reconcile_requested.copy()
+                        self._reconcile_requested.clear()
+                    if requested or now >= next_reconcile:
+                        if requested:
+                            candidates = [(self.db.job(job_id), msg) for job_id, msg in requested.items()]
+                        else:
+                            jobs = self.db.list_jobs(self.destination, limit=1, offset=reconcile_offset, states=("ambiguous",))
+                            reconcile_offset = reconcile_offset + 1 if jobs else 0
+                            candidates = [(candidate, None) for candidate in jobs]
+                        for candidate, message_id in candidates:
+                            if candidate is None or candidate.state != "ambiguous":
+                                continue
+                            if self.stop_event.is_set() or self.pause_event.is_set() or time.time() < self._flood_until:
+                                if candidate.id in requested:
+                                    with self._sync:
+                                        self._reconcile_requested.setdefault(candidate.id, message_id)
+                                continue
+                            self._delivery_status("checking", candidate.path)
+                            self._reconcile(candidate, message_id, manual=bool(requested))
+                        next_reconcile = now + self.interval
+                    if self.stop_event.is_set() or self.pause_event.is_set() or time.time() < self._flood_until:
+                        continue
+                    deadline = min(next_connect, next_reconcile)
+                    if not self._initial_scan_done.is_set():
+                        self._delivery_status("scanning")
+                    elif time.monotonic() < available:
+                        deadline = min(deadline, available)
+                        self._delivery_status("availability", deadline=time.time() + max(0, available - time.monotonic()))
+                    else:
+                        with self._sync:
+                            old_preference = self._delivery_choice.preferred_folder
+                            self._delivery_choice = choice = self.db.claim_delivery(self.destination, self.upload_order)
+                        if old_preference != choice.preferred_folder:
+                            self._mark_folders(folder for folder in (old_preference, choice.preferred_folder) if folder)
+                        if job := choice.job:
+                            forecast = self.db.claim_delivery(self.destination, self.upload_order, peek=True, excluding=job.id)
+                            self._delivery_status("checking", job.path, next_path=forecast.path)
+                            self._run_job(job)
+                            if self._connection != "connected":
+                                next_connect = min(next_connect, time.monotonic() + 1)
+                            available = time.monotonic() + self.delay
+                            continue
+                        self._delivery_status(choice.reason, choice.path, choice.deadline, next_path=choice.path)
+                        if choice.deadline is not None:
+                            deadline = min(deadline, time.monotonic() + max(0, choice.deadline - time.time()))
+                    self._wake.wait(max(0, deadline - time.monotonic()))
                 except Exception as exc:
                     logger.error("Delivery loop recovered from %s", type(exc).__name__)
                     self.stop_event.wait(2)
-                self._wake.wait(1)
         finally:
             self.stop_event.set()
             with self._sync:
@@ -934,6 +1112,9 @@ class UploaderEngine:
             self._scan_wake.set()
             self._encoding_thread.join()
             self._discovery.join()
+            self._flush_rates()
+            self._delivery_choice = DeliveryChoice()
+            self._delivery_status("stopped")
             self._close()
             self.emitter.emit(EventType.STATUS_CHANGED, status="stopped")
 
@@ -993,13 +1174,69 @@ class UploaderEngine:
         self._wake.set()
         return True
 
+    def set_upload_order(self, mode: str) -> bool:
+        if mode not in UPLOAD_ORDERS:
+            return False
+        with self._sync:
+            self.upload_order = mode
+        if self._delivery_choice.preferred_folder:
+            self._mark_folders((self._delivery_choice.preferred_folder,))
+        self._wake_workers()
+        return True
+
+    def set_job_priority(self, job_id: str, priority: int) -> bool:
+        if self.db is None or type(priority) is not int or not -1 <= priority <= 10:
+            return False
+        if not self.db.set_job_priority(self.destination, job_id, priority):
+            return False
+        self._publish(job_id)
+        self._wake_workers()
+        return True
+
+    def set_folder_paused(self, folder: str, paused: bool) -> bool:
+        folder = os.path.abspath(folder)
+        if self.db is None or not any(_under(folder, root) for root in self.watch_folders):
+            return False
+        self.db.set_folder_paused(self.destination, folder, paused)
+        self._publish_folder(folder)
+        self._dirty_counts()
+        self._wake_workers()
+        return True
+
+    def prioritize_folder(self, folder: str) -> bool:
+        folder = os.path.abspath(folder)
+        if self.db is None or not any(_under(folder, root) for root in self.watch_folders):
+            return False
+        old = self.db.prioritize_folder(self.destination, folder)
+        self._publish_folder(folder)
+        if old and old != folder:
+            self._publish_folder(old)
+        self._wake_workers()
+        return True
+
+    def reset_folder_priority(self) -> bool:
+        if self.db is None:
+            return False
+        old = self.db.prioritize_folder(self.destination, None)
+        if old:
+            self._publish_folder(old)
+        self._wake_workers()
+        return True
+
     def pause(self) -> None:
+        if self.db:
+            self.db.set_queue_paused(self.destination, True)
         self.pause_event.set()
+        self._wake_workers()
+        self._dirty_counts()
         self.emitter.emit(EventType.STATUS_CHANGED, status="paused")
 
     def resume(self) -> None:
+        if self.db:
+            self.db.set_queue_paused(self.destination, False)
         self.pause_event.clear()
         self._wake_workers()
+        self._dirty_counts()
         self.emitter.emit(EventType.STATUS_CHANGED, status="running")
 
     def _close(self) -> None:

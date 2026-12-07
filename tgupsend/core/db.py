@@ -32,6 +32,17 @@ class Job:
     digest: str | None
     message_id: int | None
     encoding: str = "direct"
+    priority: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class DeliveryChoice:
+    job: Job | None = None
+    reason: str = "empty"
+    path: str | None = None
+    deadline: float | None = None
+    preferred_folder: str | None = None
+    fallback: bool = False
 
 
 QUEUE_PAGE_SIZE = 100
@@ -62,13 +73,15 @@ def _read_existing(path: str) -> Iterator[sqlite3.Connection | None]:
         conn.close()
 
 
-def read_queue_page(path: str, destination: str, offset: int, text: str, folder: str, state: str):
+def read_queue_page(path: str, destination: str, offset: int, text: str, folder: str, state: str, *,
+                    include_snapshot: bool = True):
     """Return one page, filter total, and the queue snapshot."""
     with _read_existing(path) as conn:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")} if conn is not None else set()
         if not columns:
-            return [], 0, {"counts": {}, "encoding_pending": 0, "upload_pending": 0}
+            return [], 0, _empty_snapshot()
         encoding = "encoding" if "encoding" in columns else "'direct'"
+        priority = "priority" if "priority" in columns else "0"
         where = ["destination = ?"]
         args: list[str] = [destination]
         if state:
@@ -87,10 +100,19 @@ def read_queue_page(path: str, destination: str, offset: int, text: str, folder:
         clause = " AND ".join(where)
         total = conn.execute(f"SELECT count(*) FROM jobs WHERE {clause}", args).fetchone()[0]
         jobs = conn.execute(
-            f"SELECT {_JOB_COLUMNS}, {encoding} FROM jobs WHERE {clause} ORDER BY rowid DESC LIMIT ? OFFSET ?",
+            f"SELECT {_JOB_COLUMNS}, {encoding}, {priority} FROM jobs WHERE {clause} ORDER BY rowid DESC LIMIT ? OFFSET ?",
             (*args, QUEUE_PAGE_SIZE, max(0, offset)),
         )
-        return [Job(*row) for row in jobs], total, _queue_snapshot(conn, destination, encoding)
+        snapshot = _queue_snapshot(conn, destination, encoding, columns=columns) if include_snapshot else {}
+        return [Job(*row) for row in jobs], total, snapshot
+
+
+def read_rate_samples(path: str, destination: str) -> list[tuple[str, int, int, float]]:
+    with _read_existing(path) as conn:
+        if conn is None or not conn.execute("SELECT 1 FROM sqlite_master WHERE name='queue_rates'").fetchone():
+            return []
+        return conn.execute("""SELECT lane,source_bytes,payload_bytes,elapsed FROM queue_rates
+                            WHERE destination=? ORDER BY id""", (destination,)).fetchall()
 
 
 def read_queue_timing(path: str, destination: str) -> tuple[float, float | None]:
@@ -99,9 +121,11 @@ def read_queue_timing(path: str, destination: str) -> tuple[float, float | None]
         if conn is None or not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'queue_meta'").fetchone():
             return 0.0, None
         flood = conn.execute("SELECT flood_until FROM queue_meta WHERE destination = ?", (destination,)).fetchone()
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
+        filters = f"AND excluded=0 AND {_FOLDER_RUNNING}" if "excluded" in columns else ""
         retry = conn.execute(
             f"""SELECT min(next_attempt) FROM jobs WHERE destination = ? AND {_CLAIMABLE}
-                AND state = 'retry'""",
+                AND state = 'retry' {filters}""",
             (destination,),
         ).fetchone()
         return (flood[0] if flood else 0.0), retry[0]
@@ -188,22 +212,70 @@ _CLAIMABLE = f"""
     )
 """
 
+_FOLDER_RUNNING = """NOT EXISTS (
+    SELECT 1 FROM queue_paused_folders f WHERE f.destination=jobs.destination AND f.folder=jobs.folder
+)"""
+_DELIVERY = f"({_CLAIMABLE}) AND encoding <> 'pending' AND excluded=0 AND {_FOLDER_RUNNING}"
+_ENCODE = f"({_CLAIMABLE}) AND encoding = 'pending' AND excluded=0 AND {_FOLDER_RUNNING}"
+_STRICT_OPEN = f"{_UNFINISHED} AND size >= 0 AND excluded=0"
+_FAILED_STATES = ("recoverable_failure", "permanent_failure", "ambiguous")
+_PREFERENCE_OPEN = """size>=0 AND excluded=0 AND state IN
+    ('waiting','retry','validating','compressing','validating_compression','ready','uploading')"""
 
-def _queue_snapshot(conn, destination, encoding="encoding"):
-    counts: dict[str, int] = {}
-    encoding_pending = upload_pending = 0
-    for state, phase, count in conn.execute(
-        f"""SELECT state, CASE WHEN size < 0 THEN 'scan' ELSE {encoding} END AS phase, count(*)
-            FROM jobs WHERE destination = ? GROUP BY state, phase""",
-        (destination,),
+
+def _empty_snapshot():
+    return dict(counts={}, encoding_pending=0, upload_pending=0, total=0, sent=0, ready=0, encoding_waiting=0,
+                encoding_active=0, failed=0, paused=0, total_bytes=0, sent_bytes=0, remaining_bytes=0,
+                ready_bytes=0, ready_active=0, encoding_bytes=0, deferred_uploads=0)
+
+def _queue_snapshot(conn, destination, encoding="encoding", *, columns=None):
+    snapshot = _empty_snapshot()
+    excludes = "(excluded OR NOT " + _FOLDER_RUNNING + ")" if columns is None or "excluded" in columns else "0"
+    payload = "coalesce(payload_bytes,size)" if columns is None or "payload_bytes" in columns else "size"
+    now = time.time()
+    committed = "sent_part_bytes" if columns is None or "sent_part_bytes" in columns else "0"
+    for state, phase, paused, due, count, original, volume, part_bytes in conn.execute(
+        f"""SELECT state, CASE WHEN size < 0 THEN 'scan' ELSE {encoding} END AS phase,
+            CASE WHEN state IN ('waiting','retry','paused') THEN state='paused' OR {excludes} ELSE 0 END AS paused,
+            CASE WHEN state IN ('waiting','retry') THEN next_attempt <= ? AND ({_CLAIMABLE}) ELSE 1 END AS due,
+            count(*), sum(max(0,size)), sum(max(0,{payload})), sum({committed})
+            FROM jobs WHERE destination = ? GROUP BY state, phase, paused, due""",
+        (now, destination),
     ):
-        counts[state] = counts.get(state, 0) + count
-        if phase != "scan" and state in {"waiting", "retry", "paused"}:
-            if phase == "pending":
-                encoding_pending += count
-            else:
-                upload_pending += count
-    return {"counts": counts, "encoding_pending": encoding_pending, "upload_pending": upload_pending}
+        snapshot["counts"][state] = snapshot["counts"].get(state, 0) + count
+        if state in _FAILED_STATES:
+            snapshot["failed"] += count
+        if phase == "scan" or state == "cancelled":
+            continue
+        snapshot["total"] += count
+        snapshot["total_bytes"] += volume
+        if state == "sent":
+            snapshot["sent"] += count
+            snapshot["sent_bytes"] += volume
+        else:
+            snapshot["remaining_bytes"] += volume - part_bytes
+            snapshot["sent_bytes"] += part_bytes
+        if paused:
+            snapshot["paused"] += count
+        if state in ("waiting", "retry", "paused"):
+            snapshot["encoding_pending" if phase == "pending" else "upload_pending"] += count
+        if not paused and phase == "pending":
+            if state in _ACTIVE:
+                snapshot["encoding_active"] += count
+                snapshot["encoding_bytes"] += original
+            elif state in ("waiting", "retry"):
+                snapshot["encoding_waiting"] += count
+                snapshot["encoding_bytes"] += original
+        if not paused and phase != "pending":
+            if due and state in ("waiting", "retry"):
+                snapshot["ready"] += count
+                snapshot["ready_bytes"] += volume - part_bytes
+            elif state in ("waiting", "retry"):
+                snapshot["deferred_uploads"] += count
+            elif state in (*_ACTIVE, "uploading"):
+                snapshot["ready_active"] += count
+                snapshot["ready_bytes"] += volume - part_bytes
+    return snapshot
 
 
 class InstallationBusyError(RuntimeError):
@@ -333,6 +405,20 @@ class SentFilesDB:
                 """CREATE TABLE IF NOT EXISTS queue_meta (
                        destination TEXT PRIMARY KEY, flood_until REAL NOT NULL
                    )""",
+                """CREATE TABLE IF NOT EXISTS queue_schedule (
+                       destination TEXT PRIMARY KEY, strict_folder TEXT, preferred_folder TEXT,
+                       manual_folder TEXT, paused INTEGER NOT NULL DEFAULT 0,
+                       priority_streak INTEGER NOT NULL DEFAULT 0
+                   )""",
+                """CREATE TABLE IF NOT EXISTS queue_paused_folders (
+                       destination TEXT NOT NULL, folder TEXT NOT NULL,
+                       PRIMARY KEY (destination, folder)
+                   ) WITHOUT ROWID""",
+                """CREATE TABLE IF NOT EXISTS queue_rates (
+                    id INTEGER PRIMARY KEY, destination TEXT NOT NULL, lane TEXT NOT NULL,
+                    source_bytes INTEGER NOT NULL, payload_bytes INTEGER NOT NULL, elapsed REAL NOT NULL
+                )""",
+                "CREATE INDEX IF NOT EXISTS queue_rates_recent ON queue_rates(destination,lane,id)",
                 f"""CREATE TABLE IF NOT EXISTS jobs (
                         id TEXT PRIMARY KEY, destination TEXT NOT NULL, path TEXT NOT NULL, folder TEXT NOT NULL,
                         state TEXT NOT NULL CHECK (state IN {_STATES!r}), attempts INTEGER NOT NULL DEFAULT 0,
@@ -344,6 +430,8 @@ class SentFilesDB:
                 f"""CREATE INDEX IF NOT EXISTS jobs_due ON jobs(destination, next_attempt) WHERE {_PENDING}""",
                 "CREATE INDEX IF NOT EXISTS jobs_by_state ON jobs(destination, state)",
                 "CREATE INDEX IF NOT EXISTS jobs_recent ON jobs(destination)",
+                # Equality on a path followed by a rowid range (older/newer revision).
+                "CREATE INDEX IF NOT EXISTS jobs_generation_path ON jobs(destination,path)",
                 "CREATE INDEX IF NOT EXISTS jobs_by_folder ON jobs(destination, folder, state)",
                 f"""CREATE INDEX IF NOT EXISTS jobs_unfinished ON jobs(destination) WHERE {_UNFINISHED}""",
                 """CREATE INDEX IF NOT EXISTS jobs_confirmed_digest ON jobs(destination, digest, message_id)
@@ -366,11 +454,39 @@ class SentFilesDB:
                    WHERE kind = 'failure'""",
             ):
                 conn.execute(statement)
-            if not any(row[1] == "encoding" for row in conn.execute("PRAGMA table_info(jobs)")):
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
+            if "encoding" not in columns:
                 conn.execute("ALTER TABLE jobs ADD COLUMN encoding TEXT NOT NULL DEFAULT 'direct'")
                 conn.execute("UPDATE jobs SET encoding = 'staged' WHERE id IN (SELECT job_id FROM job_parts)")
+            if "priority" not in columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+            if "excluded" not in columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN excluded INTEGER NOT NULL DEFAULT 0")
+            if "payload_bytes" not in columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN payload_bytes INTEGER")
+                conn.execute("""UPDATE jobs SET payload_bytes = (
+                    SELECT sum(size) FROM job_parts WHERE job_id=jobs.id
+                ) WHERE encoding='staged'""")
+            if "sent_part_bytes" not in columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN sent_part_bytes INTEGER NOT NULL DEFAULT 0")
+                conn.execute("""UPDATE jobs SET sent_part_bytes=coalesce((
+                    SELECT sum(size) FROM job_parts WHERE job_id=jobs.id AND state='sent'
+                ),0) WHERE committed_parts>0""")
             conn.execute(f"""CREATE INDEX IF NOT EXISTS jobs_encoding_due
                               ON jobs(destination, encoding, next_attempt) WHERE {_PENDING}""")
+            for lane, phase in (("upload", "encoding <> 'pending'"), ("convert", "encoding = 'pending'")):
+                where = f"{_PENDING} AND {phase} AND excluded=0 AND size>=0"
+                conn.execute(f"""CREATE INDEX IF NOT EXISTS jobs_{lane}_priority
+                    ON jobs(destination,priority DESC,next_attempt) WHERE {where}""")
+                conn.execute(f"""CREATE INDEX IF NOT EXISTS jobs_{lane}_ready
+                    ON jobs(destination,next_attempt) WHERE {where}""")
+            conn.execute(f"""CREATE INDEX IF NOT EXISTS jobs_upload_folder_priority
+                ON jobs(destination,folder,priority DESC,next_attempt)
+                WHERE {_PENDING} AND encoding <> 'pending' AND excluded=0 AND size>=0""")
+            conn.execute(f"""CREATE INDEX IF NOT EXISTS jobs_strict_folder ON jobs(destination,folder)
+                WHERE {_STRICT_OPEN}""")
+            conn.execute(f"""CREATE INDEX IF NOT EXISTS jobs_preference_open ON jobs(destination)
+                WHERE {_PREFERENCE_OPEN}""")
             conn.execute("""CREATE TRIGGER IF NOT EXISTS recovery_confirmed AFTER UPDATE OF state ON jobs
                 WHEN new.state = 'sent' AND old.state <> 'sent'
                      AND EXISTS (SELECT 1 FROM recovery_events WHERE job_id = new.id)
@@ -589,25 +705,77 @@ class SentFilesDB:
 
     def next_due(self, destination: str) -> float | None:
         with self._connect() as conn:
-            row = conn.execute(
-                f"SELECT next_attempt FROM jobs WHERE destination = ? AND {_CLAIMABLE} ORDER BY next_attempt LIMIT 1",
-                (destination,),
-            ).fetchone()
-            return None if row is None else row[0]
+            return conn.execute(f"""SELECT min(next_attempt) FROM jobs WHERE destination=?
+                AND ({_CLAIMABLE}) AND excluded=0 AND {_FOLDER_RUNNING}""", (destination,)).fetchone()[0]
 
-    def next_upload_folder(self, destination: str, current: str | None) -> str | None:
-        """Keep the current folder until every queued file is confirmed or cancelled."""
+    def prepare_selection(self, destination: str, excluded) -> None:
+        """Refresh eligibility without changing any job, part or receipt state."""
+        with self._connect(write=True) as conn:
+            conn.execute("INSERT OR IGNORE INTO queue_schedule(destination) VALUES (?)", (destination,))
+            conn.create_function("excluded_path", 1, lambda path: path in excluded, deterministic=True)
+            conn.execute(f"""UPDATE jobs SET excluded=excluded_path(path)
+                WHERE destination=? AND {_UNFINISHED} AND excluded<>excluded_path(path)""", (destination,))
+
+    def queue_paused(self, destination: str) -> bool:
         with self._connect() as conn:
-            if current is not None and conn.execute(
-                f"SELECT 1 FROM jobs WHERE destination = ? AND folder = ? AND size >= 0 AND {_UNFINISHED} LIMIT 1",
-                (destination, current),
-            ).fetchone():
-                return current
-            row = conn.execute(
-                f"SELECT folder FROM jobs WHERE destination = ? AND size >= 0 AND {_UNFINISHED} ORDER BY rowid LIMIT 1",
-                (destination,),
-            ).fetchone()
-            return None if row is None else row[0]
+            row = conn.execute("SELECT paused FROM queue_schedule WHERE destination=?", (destination,)).fetchone()
+            return bool(row and row["paused"])
+
+    def set_queue_paused(self, destination: str, paused: bool) -> None:
+        with self._connect() as conn:
+            conn.execute("""INSERT INTO queue_schedule(destination,paused) VALUES (?,?)
+                ON CONFLICT(destination) DO UPDATE SET paused=excluded.paused""", (destination, paused))
+
+    def set_folder_paused(self, destination: str, folder: str, paused: bool) -> None:
+        with self._connect() as conn:
+            if paused:
+                conn.execute("INSERT OR IGNORE INTO queue_paused_folders VALUES (?,?)", (destination, folder))
+            else:
+                conn.execute("DELETE FROM queue_paused_folders WHERE destination=? AND folder=?", (destination, folder))
+
+    def prioritize_folder(self, destination: str, folder: str | None) -> str | None:
+        with self._connect(write=True) as conn:
+            old = conn.execute("SELECT manual_folder FROM queue_schedule WHERE destination=?", (destination,)).fetchone()
+            conn.execute("""INSERT INTO queue_schedule(destination,manual_folder) VALUES (?,?)
+                ON CONFLICT(destination) DO UPDATE SET manual_folder=excluded.manual_folder,preferred_folder=NULL""",
+                (destination, folder))
+            return old["manual_folder"] if old else None
+
+    def folder_policy(self, destination: str, folder: str, mode: str) -> tuple[bool, bool, bool]:
+        with self._connect() as conn:
+            policy = conn.execute("SELECT * FROM queue_schedule WHERE destination=?", (destination,)).fetchone()
+            preferred = (policy["strict_folder"] if mode == "folder" else
+                         policy["manual_folder"] or policy["preferred_folder"] if mode == "priority" else
+                         policy["manual_folder"]) if policy else None
+            return self._folder_paused(conn, destination, folder), preferred == folder, bool(
+                policy and policy["manual_folder"] == folder
+            )
+
+    @staticmethod
+    def _folder_paused(conn, destination, folder):
+        return conn.execute("SELECT 1 FROM queue_paused_folders WHERE destination=? AND folder=?",
+                            (destination, folder)).fetchone() is not None
+
+    def set_job_priority(self, destination: str, job_id: str, priority: int) -> bool:
+        with self._connect(write=True) as conn:
+            if not conn.execute(f"""UPDATE jobs SET priority=? WHERE destination=? AND id=? AND size>=0
+                                AND excluded=0 AND (state='paused' OR {_PENDING})""",
+                                (priority, destination, job_id)).rowcount:
+                return False
+            if priority == 10:
+                conn.execute("UPDATE jobs SET priority=0 WHERE destination=? AND priority=10 AND id<>?",
+                             (destination, job_id))
+            return True
+
+    def record_rates(self, destination: str, samples: Sequence[tuple[str, int, int, float]]) -> None:
+        with self._connect(write=True) as conn:
+            conn.executemany("INSERT INTO queue_rates(destination,lane,source_bytes,payload_bytes,elapsed) VALUES (?,?,?,?,?)",
+                             ((destination, *sample) for sample in samples))
+            for lane in {sample[0] for sample in samples}:
+                ids = destination, lane
+                conn.execute("""DELETE FROM queue_rates WHERE destination=? AND lane=? AND id <= (
+                    SELECT id FROM queue_rates WHERE destination=? AND lane=? ORDER BY id DESC LIMIT 1 OFFSET 16
+                )""", (*ids, *ids))
 
     def classify_encoding(self, destination: str, needs_encoding: Callable[[str, int], bool]) -> None:
         """Reclassify saved, unstaged jobs once at startup using persisted source metadata."""
@@ -620,33 +788,171 @@ class SentFilesDB:
                 (destination,),
             )
 
-    def claim(
-        self, destination: str, *, encoding: bool = False, folder: str | None = None, shuffle: bool = False,
-    ) -> Job | None:
-        params = [destination, time.time()]
-        claimable = f"({_CLAIMABLE})"
-        filters = " AND encoding = 'pending'" if encoding else " AND encoding <> 'pending'"
-        handoff = ""
+    @staticmethod
+    def _take(conn, row, *, encoding=False):
+        job = conn.execute(f"""UPDATE jobs SET state='validating',
+                priority=CASE WHEN priority=10 AND NOT ? THEN 0 ELSE priority END,
+                attempts=attempts+CASE WHEN encoding='staged' AND state='waiting' AND attempts>0 THEN 0 ELSE 1 END
+                WHERE rowid=? RETURNING {_JOB_COLUMNS},encoding,priority""", (encoding, row["rowid"])).fetchone()
+        return Job(*job)
+
+    @staticmethod
+    def _candidate(conn, destination, lane, now, *, folder=None, oldest=False, manual_only=False):
+        filters = []
+        params = [destination, now]
         if folder is not None:
-            # Rank the actual head of this folder, even if the encoder owns it.
-            claimable += " OR (encoding = 'pending' AND state IN ('validating', 'compressing', 'validating_compression'))"
-            filters = " AND folder = ?"
-            handoff = " AND encoding <> 'pending'"
+            filters.append("AND folder=?")
             params.append(folder)
-        order = "random()" if shuffle else "next_attempt, rowid"
+        if manual_only:
+            filters.append("AND priority>0")
+        stage = "upload" if lane == _DELIVERY else "convert"
+        if oldest:
+            order = "next_attempt,rowid"
+            index = f"jobs_{stage}_ready"
+        elif folder is not None:
+            order = "priority DESC,next_attempt,rowid"
+            index = "jobs_upload_folder_priority"
+        else:
+            order = "priority DESC,next_attempt,rowid"
+            index = f"jobs_{stage}_priority"
+        return conn.execute(f"""SELECT rowid,path,folder FROM jobs INDEXED BY {index}
+                        WHERE destination=? AND next_attempt<=?
+                        AND {lane} {' '.join(filters)} ORDER BY {order} LIMIT 1""", params).fetchone()
+
+    def claim(self, destination: str, *, encoding: bool = False, oldest: bool = False) -> Job | None:
+        with self._connect(write=True) as conn:
+            pause = conn.execute("SELECT paused FROM queue_schedule WHERE destination=?", (destination,)).fetchone()
+            if pause and pause["paused"]:
+                return None
+            row = self._candidate(conn, destination, _ENCODE if encoding else _DELIVERY, time.time(), oldest=oldest)
+            return self._take(conn, row, encoding=encoding) if row else None
+
+    def next_encoding_due(self, destination: str) -> float | None:
         with self._connect() as conn:
-            row = conn.execute(
-                f"""UPDATE jobs SET state = 'validating',
-                        attempts = attempts + CASE WHEN encoding = 'staged' AND state = 'waiting'
-                                                    AND attempts > 0 THEN 0 ELSE 1 END
-                    WHERE rowid = (
-                        SELECT rowid FROM jobs WHERE destination = ? AND next_attempt <= ? AND size >= 0
-                            AND ({claimable}){filters}
-                        ORDER BY {order} LIMIT 1
-                    ){handoff} RETURNING {_JOB_COLUMNS}, encoding""",
-                params,
-            ).fetchone()
-            return None if row is None else Job(*row)
+            row = conn.execute(f"""SELECT next_attempt FROM jobs WHERE destination=? AND {_ENCODE}
+                                   ORDER BY next_attempt LIMIT 1""", (destination,)).fetchone()
+            return row["next_attempt"] if row else None
+
+    def claim_delivery(
+        self, destination: str, mode: str, *, peek: bool = False, excluding: str | None = None,
+    ) -> DeliveryChoice:
+        """Pick and reserve a dispatch atomically, or forecast without mutating the queue."""
+        with self._connect(write=not peek) as conn:
+            if peek:
+                conn.execute("BEGIN")
+            policy = conn.execute("SELECT * FROM queue_schedule WHERE destination=?", (destination,)).fetchone()
+            if policy is None:
+                if peek:
+                    return DeliveryChoice()
+                policy = conn.execute("INSERT INTO queue_schedule(destination) VALUES (?) RETURNING *",
+                                      (destination,)).fetchone()
+            if policy["paused"]:
+                return DeliveryChoice(reason="queue_paused")
+            now = time.time()
+            if mode == "folder":
+                return self._strict_delivery(conn, destination, policy["strict_folder"], now, peek=peek, excluding=excluding)
+
+            preferred = policy["manual_folder"] or (policy["preferred_folder"] if mode == "priority" else None)
+            if mode == "priority" and not policy["manual_folder"]:
+                # A failed or paused folder must not pin the automatic preference.
+                active = _PREFERENCE_OPEN
+                if preferred is None or not conn.execute(
+                    f"SELECT 1 FROM jobs WHERE destination=? AND folder=? AND {active} AND {_FOLDER_RUNNING} LIMIT 1",
+                    (destination, preferred),
+                ).fetchone():
+                    row = conn.execute(f"""SELECT folder FROM jobs WHERE destination=? AND {active}
+                            AND {_FOLDER_RUNNING} ORDER BY rowid LIMIT 1""", (destination,)).fetchone()
+                    preferred = row["folder"] if row else None
+                    if not peek and preferred != policy["preferred_folder"]:
+                        conn.execute("UPDATE queue_schedule SET preferred_folder=? WHERE destination=?",
+                                     (preferred, destination))
+
+            expedited = conn.execute(f"""SELECT rowid,path,folder FROM jobs WHERE destination=? AND next_attempt<=?
+                                      AND priority=10 AND {_DELIVERY} ORDER BY next_attempt,rowid LIMIT 1""",
+                                     (destination, now)).fetchone()
+            if expedited is not None:
+                return DeliveryChoice(self._take(conn, expedited) if not peek else None, path=expedited["path"],
+                                      preferred_folder=preferred, fallback=preferred is not None
+                                      and expedited["folder"] != preferred)
+            # One dispatch in eight goes to the oldest eligible item, independent of
+            # ordinary priority. Explicit one-shot "send next" is an operator override.
+            streak = policy["priority_streak"]
+            row = None
+            if streak < 7:
+                row = self._candidate(conn, destination, _DELIVERY, now, manual_only=True)
+                if row is None and preferred is not None:
+                    row = self._candidate(conn, destination, _DELIVERY, now, folder=preferred)
+                if row is None:
+                    row = self._candidate(conn, destination, _DELIVERY, now)
+            if row is None:
+                row = self._candidate(conn, destination, _DELIVERY, now, oldest=True)
+                streak = -1
+            if row is not None:
+                if not peek:
+                    conn.execute("UPDATE queue_schedule SET priority_streak=? WHERE destination=?", (streak + 1, destination))
+                return DeliveryChoice(self._take(conn, row) if not peek else None, path=row["path"], preferred_folder=preferred,
+                                      fallback=preferred is not None and row["folder"] != preferred)
+            return self._flexible_wait(conn, destination, preferred, now)
+
+    def _strict_delivery(self, conn, destination, folder, now, *, peek, excluding):
+        columns = f"""rowid,path,folder,state,encoding,next_attempt,
+                      CASE WHEN {_DELIVERY} THEN 1 ELSE 0 END AS eligible"""
+        filters, params = (" AND id<>?", (excluding,)) if excluding is not None else ("", ())
+        head = None
+        if folder is not None:
+            head = conn.execute(f"""SELECT {columns} FROM jobs WHERE destination=? AND folder=?
+                                AND {_STRICT_OPEN}{filters} ORDER BY rowid LIMIT 1""", (destination, folder, *params)).fetchone()
+        if head is None:
+            head = conn.execute(f"""SELECT {columns} FROM jobs WHERE destination=? AND {_STRICT_OPEN}
+                               {filters} ORDER BY rowid LIMIT 1""", (destination, *params)).fetchone()
+            selected_folder = head["folder"] if head else None
+            if not peek and selected_folder != folder:
+                conn.execute("UPDATE queue_schedule SET strict_folder=? WHERE destination=?", (selected_folder, destination))
+            folder = selected_folder
+        if head is None:
+            return self._flexible_wait(conn, destination, None, now)
+        path, state, due = head["path"], head["state"], head["next_attempt"]
+        if self._folder_paused(conn, destination, folder):
+            return DeliveryChoice(reason="folder_paused", path=path, preferred_folder=folder)
+        if state in (*_FAILED_STATES, "paused"):
+            return DeliveryChoice(reason="blocked", path=path, preferred_folder=folder)
+        if state in ("waiting", "retry") and due > now:
+            return DeliveryChoice(reason="retry" if state == "retry" else "availability",
+                                  path=path, deadline=due, preferred_folder=folder)
+        if head["encoding"] == "pending":
+            return DeliveryChoice(reason="encoding", path=path, preferred_folder=folder)
+        if head["eligible"]:
+            return DeliveryChoice(self._take(conn, head) if not peek else None, path=path, preferred_folder=folder)
+        return DeliveryChoice(reason="blocked", path=path, preferred_folder=folder)
+
+    @staticmethod
+    def _flexible_wait(conn, destination, preferred, now):
+        future = conn.execute(f"""SELECT path,state,next_attempt FROM jobs WHERE destination=? AND {_DELIVERY}
+            AND next_attempt>? ORDER BY next_attempt LIMIT 1""", (destination, now)).fetchone()
+        encoding = conn.execute(f"""SELECT path,state,next_attempt FROM jobs WHERE destination=?
+            AND encoding='pending' AND excluded=0 AND {_FOLDER_RUNNING}
+            AND state IN ('validating','compressing','validating_compression') LIMIT 1""", (destination,)).fetchone()
+        if encoding is None:
+            encoding = conn.execute(f"""SELECT path,state,next_attempt FROM jobs WHERE destination=? AND {_ENCODE}
+                ORDER BY next_attempt LIMIT 1""", (destination,)).fetchone()
+        if encoding and (future is None or encoding["state"] not in ("waiting", "retry")
+                         or encoding["next_attempt"] <= future["next_attempt"]):
+            if encoding["state"] in ("waiting", "retry") and encoding["next_attempt"] > now:
+                return DeliveryChoice(reason="retry" if encoding["state"] == "retry" else "availability",
+                                      path=encoding["path"], deadline=encoding["next_attempt"], preferred_folder=preferred)
+            return DeliveryChoice(reason="encoding", path=encoding["path"],
+                                  deadline=future["next_attempt"] if future else None, preferred_folder=preferred)
+        if future:
+            return DeliveryChoice(reason="retry" if future["state"] == "retry" else "availability",
+                                  path=future["path"], deadline=future["next_attempt"], preferred_folder=preferred)
+        held = conn.execute(f"""SELECT path,state,excluded,{_FOLDER_RUNNING} AS folder_running
+            FROM jobs WHERE destination=? AND {_UNFINISHED}
+            ORDER BY rowid LIMIT 1""", (destination,)).fetchone()
+        if held:
+            reason = "folder_paused" if not held["folder_running"] else "blocked"
+            return DeliveryChoice(reason=reason, path=held["path"], preferred_folder=preferred)
+        sent = conn.execute("SELECT 1 FROM jobs WHERE destination=? AND state='sent' LIMIT 1", (destination,)).fetchone()
+        return DeliveryChoice(reason="completed" if sent else "empty", preferred_folder=preferred)
 
     @staticmethod
     def _cancel_if_superseded(conn: sqlite3.Connection, job_id: str) -> None:
@@ -736,7 +1042,7 @@ class SentFilesDB:
 
     def job(self, job_id: str) -> Job | None:
         with self._connect() as conn:
-            row = conn.execute(f"SELECT {_JOB_COLUMNS}, encoding FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            row = conn.execute(f"SELECT {_JOB_COLUMNS}, encoding, priority FROM jobs WHERE id = ?", (job_id,)).fetchone()
             return None if row is None else Job(*row)
 
     def list_jobs(
@@ -748,19 +1054,26 @@ class SentFilesDB:
         where = f" AND state IN ({','.join('?' for _ in selected)})" if selected else ""
         with self._connect() as conn:
             return [Job(*row) for row in conn.execute(
-                f"""SELECT {_JOB_COLUMNS}, encoding FROM jobs WHERE destination = ?{where}
+                f"""SELECT {_JOB_COLUMNS}, encoding, priority FROM jobs WHERE destination = ?{where}
                     ORDER BY rowid DESC LIMIT ? OFFSET ?""",
                 (destination, *selected, limit, offset),
+            )]
+
+    def list_folders(self, destination: str) -> list[str]:
+        with self._connect() as conn:
+            return [row[0] for row in conn.execute(
+                "SELECT DISTINCT folder FROM jobs WHERE destination=? ORDER BY folder", (destination,),
             )]
 
     def folder_status(self, destination: str, folder: str | os.PathLike[str]) -> dict[str, int]:
         with self._connect() as conn:
             return dict(conn.execute(
-                f"""SELECT state, count(*) FROM jobs WHERE destination = ? AND folder = ?
+                f"""SELECT CASE WHEN excluded=1 AND {_PENDING} THEN 'paused' ELSE state END,count(*)
+                   FROM jobs WHERE destination = ? AND folder = ?
                    AND ({_PROTECTED} OR NOT EXISTS (
                        SELECT 1 FROM jobs AS newer WHERE newer.destination = jobs.destination
                        AND newer.path = jobs.path AND newer.rowid > jobs.rowid
-                   )) GROUP BY state""",
+                   )) GROUP BY 1""",
                 (destination, os.path.abspath(folder)),
             ).fetchall())
 
@@ -836,7 +1149,7 @@ class SentFilesDB:
                         compress = needs_encoding(job["path"], job["size"]) if needs_encoding else lane != "direct"
                         lane = "pending" if action == "reencode" or compress else "direct"
                         conn.execute("DELETE FROM job_parts WHERE job_id=?", (job_id,))
-                        conn.execute("UPDATE jobs SET digest=NULL WHERE id=?", (job_id,))
+                        conn.execute("UPDATE jobs SET digest=NULL,payload_bytes=NULL WHERE id=?", (job_id,))
                     state = "cancelled" if action == "ignore" else "retry"
                     now = time.time()
                     due = max(now, job["next_attempt"]) if job["category"] == "rate_limit" else now
@@ -927,8 +1240,8 @@ class SentFilesDB:
             )
             conn.execute(
                 """UPDATE jobs SET state = CASE encoding WHEN 'pending' THEN 'waiting' ELSE state END,
-                                   encoding = 'staged', error = NULL WHERE id = ?""",
-                (job_id,),
+                                   encoding='staged', payload_bytes=?, error=NULL WHERE id=?""",
+                (sum(size for _, size in normalized), job_id),
             )
             return True
 
@@ -956,7 +1269,8 @@ class SentFilesDB:
         if type(message_id) is not int or message_id <= 0:
             return False
         with self._connect(write=True) as conn:
-            part = conn.execute("SELECT state, message_id FROM job_parts WHERE job_id = ? AND part_index = ?", (job_id, index)).fetchone()
+            part = conn.execute("SELECT state, message_id, size FROM job_parts WHERE job_id = ? AND part_index = ?",
+                                (job_id, index)).fetchone()
             if part is None:
                 return False
             if part[0] == "sent":
@@ -968,7 +1282,8 @@ class SentFilesDB:
             # An active sender immediately advances ready jobs; restart reconciliation
             # has no sender attached, so the next unsent part must be claimable again.
             state = "waiting" if job["state"] == "ambiguous" else "ready"
-            conn.execute("UPDATE jobs SET committed_parts = committed_parts + 1, state = ?, error = NULL WHERE id = ?", (state, job_id))
+            conn.execute("""UPDATE jobs SET committed_parts=committed_parts+1, sent_part_bytes=sent_part_bytes+?,
+                            state=?, error=NULL WHERE id=?""", (part["size"], state, job_id))
             if not conn.execute("SELECT 1 FROM job_parts WHERE job_id = ? AND part_index = ?", (job_id, index + 1)).fetchone():
                 self._commit_receipt(conn, job, message_id)
             return True

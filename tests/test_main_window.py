@@ -51,7 +51,7 @@ class TestMainWindow(unittest.TestCase):
 
         def choose_themes():
             dialog = app.activeModalWidget()
-            for name in ("Light", "Dark", "Dark OLED"):
+            for name in ("Claro", "Escuro", "Escuro OLED"):
                 dialog.combo_theme.setCurrentText(name)
                 samples.append((dialog.combo_theme.currentText(), app.palette().color(QPalette.Window).name()))
             dialog.reject()
@@ -62,7 +62,7 @@ class TestMainWindow(unittest.TestCase):
             self.window.btn_settings.click()
             reload_config.assert_not_called()
 
-        self.assertEqual([name for name, _ in samples], ["Light", "Dark", "Dark OLED"])
+        self.assertEqual([name for name, _ in samples], ["Claro", "Escuro", "Escuro OLED"])
         self.assertEqual(len({color for _, color in samples}), 3)
         self.assertEqual(samples[-1][1], "#000000")
         self.assertEqual(load_config(self.config_file)["theme"], "dark_oled")

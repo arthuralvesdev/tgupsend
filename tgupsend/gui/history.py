@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from tgupsend.core.db import destination_key
+from tgupsend.core.i18n import tr
 
 
 HISTORY_PAGE_SIZE = 100
@@ -116,7 +117,7 @@ def read_history_page(
             mid = row["message_id"]
             mid = mid if type(mid) is int and mid > 0 else None
             status = ("legacy" if row["is_legacy"] else
-                      "confirmed" if mid else "no matching receipt")
+                      "confirmed" if mid else "unmatched")
             record = {
                 "path": path, "folder": str(Path(path).parent), "sent_at": row["sent_at"] or "",
                 "status": status, "message_id": mid, "message_link": None,
@@ -148,25 +149,19 @@ class HistoryPanel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.offset = 0
+        self._last_page: tuple[list, int, int, int, str] | None = None
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Search filename or path")
         self.folder = QLineEdit()
-        self.folder.setPlaceholderText("Folder path")
         self.from_date = QDateEdit()
         self.from_date.setCalendarPopup(True)
         self.from_date.setDisplayFormat("yyyy-MM-dd")
         self.to_date = QDateEdit()
         self.to_date.setCalendarPopup(True)
         self.to_date.setDisplayFormat("yyyy-MM-dd")
-        self.from_date.setSpecialValueText("From date")
-        self.from_date.setAccessibleName("History from date")
-        self.to_date.setSpecialValueText("To date")
-        self.to_date.setAccessibleName("History to date")
         self.from_date.setDate(self.from_date.minimumDate())
         self.to_date.setDate(self.to_date.minimumDate())
         self.table = QTableWidget(0, 5)
         self.table.setItemDelegateForColumn(4, _MessageLink(self.table))
-        self.table.setHorizontalHeaderLabels(["Sent At", "Filename", "Full Path", "Status", "Message"])
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setShowGrid(False)
         self.table.setWordWrap(False)
@@ -179,13 +174,13 @@ class HistoryPanel(QWidget):
         header.setSectionResizeMode(2, QHeaderView.Stretch)
         for column, width in ((0, 171), (1, 210), (3, 155), (4, 117)):
             self.table.setColumnWidth(column, width)
-        self.refresh_button = QPushButton("Refresh")
-        self.clear_button = QPushButton("Clear History")
-        self.previous_button = QPushButton("Previous")
-        self.next_button = QPushButton("Next")
+        self.refresh_button = QPushButton(tr("common.refresh"))
+        self.clear_button = QPushButton(tr("history.clear_button"))
+        self.previous_button = QPushButton(tr("common.previous"))
+        self.next_button = QPushButton(tr("common.next"))
         self.previous_button.setEnabled(False)
         self.next_button.setEnabled(False)
-        self.count_label = QLabel("0 records")
+        self.count_label = QLabel(tr("history.count_zero"))
         filters = QHBoxLayout()
         for widget in (self.search, self.folder, self.from_date, self.to_date):
             filters.addWidget(widget)
@@ -205,6 +200,28 @@ class HistoryPanel(QWidget):
             widget.returnPressed.connect(self._request_page)
         self.from_date.dateChanged.connect(self._request_page)
         self.to_date.dateChanged.connect(self._request_page)
+        self.retranslate_ui()
+
+    def retranslate_ui(self) -> None:
+        """Refresh labels, headers, placeholders, and current page text for the active language."""
+        self.search.setPlaceholderText(tr("history.search_placeholder"))
+        self.folder.setPlaceholderText(tr("history.folder_placeholder"))
+        self.from_date.setSpecialValueText(tr("history.from_date_special"))
+        self.from_date.setAccessibleName(tr("history.from_date_a11y"))
+        self.to_date.setSpecialValueText(tr("history.to_date_special"))
+        self.to_date.setAccessibleName(tr("history.to_date_a11y"))
+        self.table.setHorizontalHeaderLabels([
+            tr("history.col.sent_at"), tr("history.col.file"), tr("history.col.full_path"),
+            tr("history.col.status"), tr("history.col.message"),
+        ])
+        self.refresh_button.setText(tr("common.refresh"))
+        self.clear_button.setText(tr("history.clear_button"))
+        self.previous_button.setText(tr("common.previous"))
+        self.next_button.setText(tr("common.next"))
+        if self._last_page is not None:
+            self.show_page(*self._last_page)
+        else:
+            self.count_label.setText(tr("history.count_zero"))
 
     def _date_text(self, widget: QDateEdit) -> str:
         return "" if widget.date() == widget.minimumDate() else widget.date().toString("yyyy-MM-dd")
@@ -231,6 +248,7 @@ class HistoryPanel(QWidget):
         self.page_requested.emit(self.offset, self.search.text(), self.folder.text(), self._date_text(self.from_date), self._date_text(self.to_date))
 
     def show_page(self, records, total: int, history_total: int, offset: int, error: str = "") -> None:
+        self._last_page = (records, total, history_total, offset, error)
         self.offset = max(0, offset)
         self.table.setRowCount(0)
         if error:
@@ -240,15 +258,21 @@ class HistoryPanel(QWidget):
             return
         self.table.setRowCount(len(records))
         for row, record in enumerate(records):
+            raw_status = record.get("status", "")
+            status_text = (
+                tr(f"history.status.{raw_status}")
+                if raw_status in ("legacy", "confirmed", "unmatched")
+                else str(raw_status)
+            )
             values = (record.get("sent_at", ""), os.path.basename(record.get("path", "")), record.get("path", ""),
-                      record.get("status", ""), str(record.get("message_id") or ""))
+                      status_text, str(record.get("message_id") or ""))
             for column, value in enumerate(values):
                 item = QTableWidgetItem(str(value))
                 item.setToolTip(item.text())
                 if column == 4 and record.get("message_link"):
                     item.setData(Qt.UserRole, record["message_link"])
-                    item.setToolTip("Open confirmed message in Telegram")
+                    item.setToolTip(tr("history.open_telegram_tip"))
                 self.table.setItem(row, column, item)
-        self.count_label.setText(f"{total} matching / {history_total} total")
+        self.count_label.setText(tr("history.count_page", total=total, history_total=history_total))
         self.previous_button.setEnabled(self.offset > 0)
         self.next_button.setEnabled(self.offset + len(records) < total)
