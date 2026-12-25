@@ -246,6 +246,7 @@ class UploaderEngine:
                 token=self.cfg["bot_token"], chat_id=self.cfg["chat_id"],
                 api_id=self.cfg["telegram_api_id"], api_hash=self.cfg["telegram_api_hash"],
                 session_name=self.session, upload_workers=int(self.cfg.get("upload_workers", 4)),
+                checkpoint_store=self.db,
             )
         except BaseException:
             self._install.release()
@@ -273,6 +274,7 @@ class UploaderEngine:
             self.pause_event.clear()
             try:
                 self.db.recover(self.destination)
+                self.db.prune_upload_checkpoints(ttl=TelegramMTProtoBot.UPLOAD_CHECKPOINT_TTL)
                 self.db.prepare_selection(self.destination, self.excluded_paths)
                 if self.db.queue_paused(self.destination):
                     self.pause_event.set()
@@ -552,6 +554,7 @@ class UploaderEngine:
     def _confirm(self, job: Job, message_id: int) -> None:
         if not self.db.confirm(job.id, message_id):
             raise RuntimeError("Telegram receipt could not be committed")
+        self.db.delete_job_upload_checkpoints(job.id)
         self._publish(job.id)
         self.emitter.emit(EventType.UPLOAD_FINISHED, path=job.path, filename=Path(job.path).name,
                           size_bytes=job.size, message_id=message_id)
@@ -1149,6 +1152,7 @@ class UploaderEngine:
     def cancel_job(self, job_id: str) -> bool:
         if self.db is None or not self._control(self.db.cancel_job, job_id):
             return False
+        self.db.delete_job_upload_checkpoints(job_id)
         with self._sync:
             for active_id, cancel in self._active:
                 if active_id == job_id:

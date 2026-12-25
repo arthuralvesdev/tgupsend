@@ -452,6 +452,18 @@ class SentFilesDB:
                 "CREATE INDEX IF NOT EXISTS recovery_timeline ON recovery_events(job_id, id)",
                 """CREATE INDEX IF NOT EXISTS recovery_failures ON recovery_events(job_id, id)
                    WHERE kind = 'failure'""",
+                """CREATE TABLE IF NOT EXISTS upload_checkpoints (
+                       operation_id TEXT PRIMARY KEY,
+                       path TEXT NOT NULL,
+                       size INTEGER NOT NULL,
+                       mtime_ns INTEGER NOT NULL,
+                       file_id INTEGER NOT NULL,
+                       part_size INTEGER NOT NULL,
+                       total_parts INTEGER NOT NULL,
+                       uploaded_parts BLOB NOT NULL,
+                       created_at REAL NOT NULL,
+                       updated_at REAL NOT NULL
+                   )""",
             ):
                 conn.execute(statement)
             columns = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
@@ -1303,3 +1315,98 @@ class SentFilesDB:
             conn.execute("UPDATE jobs SET state = ? WHERE id = ?", (state, job_id))
             self._cancel_if_superseded(conn, job_id)
             return True
+
+    def load_upload_checkpoint(
+        self,
+        operation_id: str,
+        path: str,
+        size: int,
+        mtime_ns: int,
+        part_size: int,
+        total_parts: int,
+        *,
+        ttl: float,
+    ) -> tuple[int, bytearray, float] | None:
+        """Return (file_id, uploaded_bitset, created_at) if a valid unexpired checkpoint exists."""
+        resolved = os.path.abspath(path)
+        expected_len = (total_parts + 7) // 8
+        now = time.time()
+        with self._connect() as conn:
+            row = conn.execute(
+                """SELECT path, size, mtime_ns, file_id, part_size, total_parts, uploaded_parts, created_at
+                   FROM upload_checkpoints WHERE operation_id = ?""",
+                (operation_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            valid = (
+                row["path"] == resolved
+                and row["size"] == size
+                and row["mtime_ns"] == mtime_ns
+                and row["part_size"] == part_size
+                and row["total_parts"] == total_parts
+                and isinstance(row["uploaded_parts"], (bytes, bytearray))
+                and len(row["uploaded_parts"]) == expected_len
+                and (now - row["created_at"]) <= ttl
+            )
+            if not valid:
+                conn.execute("DELETE FROM upload_checkpoints WHERE operation_id = ?", (operation_id,))
+                return None
+            return int(row["file_id"]), bytearray(row["uploaded_parts"]), float(row["created_at"])
+
+    def save_upload_checkpoint(
+        self,
+        operation_id: str,
+        path: str,
+        size: int,
+        mtime_ns: int,
+        file_id: int,
+        part_size: int,
+        total_parts: int,
+        uploaded_parts: bytes | bytearray,
+        created_at: float,
+    ) -> None:
+        resolved = os.path.abspath(path)
+        now = time.time()
+        with self._connect(write=True) as conn:
+            conn.execute(
+                """INSERT INTO upload_checkpoints(
+                       operation_id, path, size, mtime_ns, file_id, part_size, total_parts,
+                       uploaded_parts, created_at, updated_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(operation_id) DO UPDATE SET
+                       path = excluded.path,
+                       size = excluded.size,
+                       mtime_ns = excluded.mtime_ns,
+                       file_id = excluded.file_id,
+                       part_size = excluded.part_size,
+                       total_parts = excluded.total_parts,
+                       uploaded_parts = excluded.uploaded_parts,
+                       created_at = excluded.created_at,
+                       updated_at = excluded.updated_at""",
+                (
+                    operation_id, resolved, size, mtime_ns, file_id, part_size, total_parts,
+                    bytes(uploaded_parts), created_at, now,
+                ),
+            )
+
+    def delete_upload_checkpoint(self, operation_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM upload_checkpoints WHERE operation_id = ?", (operation_id,))
+
+    def delete_job_upload_checkpoints(self, job_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM upload_checkpoints WHERE operation_id = ? OR operation_id LIKE ?",
+                (job_id, f"{job_id}-%"),
+            )
+
+    def prune_upload_checkpoints(self, *, ttl: float) -> int:
+        cutoff = time.time() - ttl
+        with self._connect() as conn:
+            return conn.execute(
+                """DELETE FROM upload_checkpoints
+                   WHERE created_at < ?
+                      OR operation_id IN (SELECT id FROM jobs WHERE state IN ('sent', 'cancelled'))""",
+                (cutoff,),
+            ).rowcount

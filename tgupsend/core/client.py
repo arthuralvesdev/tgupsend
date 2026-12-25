@@ -15,7 +15,7 @@ from concurrent.futures import CancelledError
 from pathlib import Path
 from typing import Any, Callable, Coroutine, Literal, TypeVar
 
-from telethon import TelegramClient, errors, utils
+from telethon import TelegramClient, errors, helpers, utils
 from telethon.sessions import Session
 from telethon.tl import functions, types
 
@@ -77,6 +77,12 @@ class TelegramMTProtoBot:
     SUPPORTED_VIDEOS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".wmv", ".m4v"}
     MAX_FILE_BYTES = MAX_VIDEO_BYTES = 2_000 * 1024 * 1024
     MAX_PHOTO_BYTES = 10 * 1024 * 1024
+    PART_SIZE_BYTES = 512 * 1024
+    _BIG_FILE_THRESHOLD = 10 * 1024 * 1024
+    _MAX_UPLOAD_WORKERS = 16
+    UPLOAD_CHECKPOINT_TTL = 12 * 3600
+    _CHECKPOINT_FLUSH_PARTS = 8
+    _CHECKPOINT_FLUSH_INTERVAL = 2.0
     _RPC_TIMEOUT = 45
     _UPLOAD_TIMEOUT = 6 * 60 * 60
     _UPLOAD_IDLE_TIMEOUT = 90
@@ -94,6 +100,7 @@ class TelegramMTProtoBot:
         api_hash: str,
         session_name: str | Session = "telegram_uploader",
         upload_workers: int = 4,
+        checkpoint_store: Any = None,
     ):
         self.token = str(token).strip()
         self.chat_id = self._norm(chat_id)
@@ -107,8 +114,9 @@ class TelegramMTProtoBot:
         self._auth_lock = asyncio.Lock()
         self._lifecycle_lock = threading.Lock()
         self._closing = threading.Event()
+        self.upload_workers = max(1, min(int(upload_workers), self._MAX_UPLOAD_WORKERS))
+        self.checkpoint_store = checkpoint_store
 
-        # Keep accepting upload_workers from legacy settings; Telethon's upload_file is serial.
         try:
             self.client = TelegramClient(
                 session_name,
@@ -286,37 +294,54 @@ class TelegramMTProtoBot:
     def send_photo(
         self, path: str, caption: str = "", *, operation_id: str,
         before_commit: Callable[[], None], on_progress: _Progress | None = None,
-        stop_event: threading.Event | None = None,
+        stop_event: threading.Event | None = None, checkpoint_store: Any = None,
     ) -> int:
-        return self._send(path, caption, "photo", operation_id, before_commit, on_progress, stop_event)
+        return self._send(
+            path, caption, "photo", operation_id, before_commit, on_progress, stop_event,
+            checkpoint_store=checkpoint_store,
+        )
 
     def send_video(
         self, path: str, caption: str = "", thumb_path: str | None = None,
         video_meta: dict[str, Any] | None = None, on_progress: _Progress | None = None,
         stop_event: threading.Event | None = None, *, operation_id: str,
-        before_commit: Callable[[], None],
+        before_commit: Callable[[], None], checkpoint_store: Any = None,
     ) -> int:
         return self._send(
             path, caption, "video", operation_id, before_commit, on_progress, stop_event,
-            thumb_path=thumb_path, video_meta=video_meta,
+            thumb_path=thumb_path, video_meta=video_meta, checkpoint_store=checkpoint_store,
         )
 
     def send_document(
         self, path: str, caption: str = "", on_progress: _Progress | None = None,
         stop_event: threading.Event | None = None, *, operation_id: str,
-        before_commit: Callable[[], None],
+        before_commit: Callable[[], None], checkpoint_store: Any = None,
     ) -> int:
-        return self._send(path, caption, "document", operation_id, before_commit, on_progress, stop_event)
+        return self._send(
+            path, caption, "document", operation_id, before_commit, on_progress, stop_event,
+            checkpoint_store=checkpoint_store,
+        )
+
+    @staticmethod
+    def _clear_checkpoint(checkpoint_store: Any, operation_id: str) -> None:
+        if checkpoint_store is None:
+            return
+        try:
+            checkpoint_store.delete_upload_checkpoint(operation_id)
+        except Exception:
+            pass
 
     def _send(
         self, path: str, caption: str, kind: _MediaKind, operation_id: str,
         before_commit: Callable[[], None], on_progress: _Progress | None,
         stop_event: threading.Event | None, *, thumb_path: str | None = None,
-        video_meta: dict[str, Any] | None = None,
+        video_meta: dict[str, Any] | None = None, checkpoint_store: Any = None,
     ) -> int:
         self._check_stop(stop_event)
         if not operation_id:
             raise DeliveryError("permanent", "telegram.prepare: Missing delivery operation ID.")
+        if checkpoint_store is None:
+            checkpoint_store = self.checkpoint_store
         marker, random_id = _operation_key(operation_id)
         # Leave room for the unformatted marker, including when the caption contains astral characters.
         budget = 1024 - len(marker) - 1
@@ -324,9 +349,16 @@ class TelegramMTProtoBot:
         marked_caption = f"{prefix}\n{marker}" if prefix else marker
         start = last_progress = last_log = time.monotonic()
         last_sent = 0
+        resumed_bytes = 0
         last_pct = -10
         source_path = Path(path)
         name = source_path.name
+
+        def note_resumed(already_sent: int) -> None:
+            nonlocal resumed_bytes, last_sent, last_progress
+            resumed_bytes = already_sent
+            last_sent = already_sent
+            last_progress = time.monotonic()
 
         def progress(sent: int, total: int) -> None:
             nonlocal last_progress, last_sent, last_log, last_pct
@@ -338,7 +370,8 @@ class TelegramMTProtoBot:
             pct = sent * 100 // total
             if on_progress is None and pct < last_pct + 10 and now - last_log < 60:
                 return
-            speed = sent / max(now - start, 0.001) / (1024 * 1024)
+            transferred = max(0, sent - resumed_bytes)
+            speed = transferred / max(now - start, 0.001) / (1024 * 1024)
             bar = format_bar(sent, total)
             if on_progress is not None:
                 try:
@@ -351,15 +384,24 @@ class TelegramMTProtoBot:
 
         try:
             peer, media = self._run(
-                self._prepare_media(source_path, kind, progress, stop_event, thumb_path, video_meta),
+                self._prepare_media(
+                    source_path, kind, operation_id, progress, stop_event, thumb_path, video_meta,
+                    checkpoint_store=checkpoint_store, on_resume=note_resumed,
+                ),
                 timeout=self._UPLOAD_TIMEOUT, stop_event=stop_event, last_progress=lambda: last_progress,
             )
-        except DeliveryError:
+        except DeliveryError as exc:
+            if exc.kind == "permanent":
+                self._clear_checkpoint(checkpoint_store, operation_id)
             raise
         except Exception as exc:
+            if isinstance(exc, errors.FilePartMissingError):
+                self._clear_checkpoint(checkpoint_store, operation_id)
             failure = self._failure(exc, "prepare")
             if failure.kind == "auth" or isinstance(exc, errors.InvalidDCError):
                 self._connected = False
+            if failure.kind == "permanent":
+                self._clear_checkpoint(checkpoint_store, operation_id)
             raise failure from None
 
         request = functions.messages.SendMediaRequest(peer, media, marked_caption, random_id=random_id)
@@ -379,18 +421,162 @@ class TelegramMTProtoBot:
             return message_id
 
         try:
-            return self._run(send(), timeout=self._RPC_TIMEOUT)
-        except DeliveryError:
+            message_id = self._run(send(), timeout=self._RPC_TIMEOUT)
+        except DeliveryError as exc:
+            if exc.kind == "permanent":
+                self._clear_checkpoint(checkpoint_store, operation_id)
             raise
         except Exception as exc:
+            if isinstance(exc, errors.FilePartMissingError):
+                self._clear_checkpoint(checkpoint_store, operation_id)
             failure = self._failure(exc, "send")
             if failure.kind == "auth" or isinstance(exc, errors.InvalidDCError):
                 self._connected = False
+            if failure.kind == "permanent":
+                self._clear_checkpoint(checkpoint_store, operation_id)
             raise failure from None
+        self._clear_checkpoint(checkpoint_store, operation_id)
+        return message_id
+
+    async def _upload_big_file(
+        self,
+        source: Any,
+        *,
+        path: Path,
+        name: str,
+        size: int,
+        mtime_ns: int,
+        operation_id: str,
+        progress: Callable[[int, int], None],
+        stop_event: threading.Event | None,
+        checkpoint_store: Any,
+        on_resume: Callable[[int], None] | None,
+    ) -> types.InputFileBig:
+        part_size = self.PART_SIZE_BYTES
+        total_parts = (size + part_size - 1) // part_size
+        loaded = None
+        if checkpoint_store is not None:
+            try:
+                loaded = checkpoint_store.load_upload_checkpoint(
+                    operation_id, str(path), size, mtime_ns, part_size, total_parts,
+                    ttl=self.UPLOAD_CHECKPOINT_TTL,
+                )
+            except Exception:
+                loaded = None
+        if loaded is not None:
+            file_id, uploaded_bits, created_at = loaded
+        else:
+            file_id = helpers.generate_random_long()
+            uploaded_bits = bytearray((total_parts + 7) // 8)
+            created_at = time.time()
+
+        pending_parts: list[int] = []
+        uploaded_bytes = 0
+        for part_index in range(total_parts):
+            part_len = min(part_size, size - part_index * part_size)
+            if (uploaded_bits[part_index >> 3] >> (part_index & 7)) & 1:
+                uploaded_bytes += part_len
+            else:
+                pending_parts.append(part_index)
+
+        if uploaded_bytes > 0:
+            logger.info(
+                "Resuming upload %s: %d/%d parts already uploaded.",
+                name, total_parts - len(pending_parts), total_parts,
+            )
+            if on_resume is not None:
+                on_resume(uploaded_bytes)
+            progress(uploaded_bytes, size)
+
+        if not pending_parts:
+            return types.InputFileBig(file_id, total_parts, name)
+
+        dirty_parts = 0
+        last_flush = time.monotonic()
+
+        def flush(*, force: bool = False) -> None:
+            nonlocal dirty_parts, last_flush
+            if checkpoint_store is None or dirty_parts == 0:
+                return
+            now = time.monotonic()
+            if not force and dirty_parts < self._CHECKPOINT_FLUSH_PARTS and (now - last_flush) < self._CHECKPOINT_FLUSH_INTERVAL:
+                return
+            try:
+                checkpoint_store.save_upload_checkpoint(
+                    operation_id, str(path), size, mtime_ns, file_id, part_size, total_parts,
+                    uploaded_bits, created_at,
+                )
+                dirty_parts = 0
+                last_flush = now
+            except Exception:
+                pass
+
+        part_iter = iter(pending_parts)
+
+        async def worker() -> None:
+            nonlocal uploaded_bytes, dirty_parts
+            while True:
+                self._check_stop(stop_event)
+                try:
+                    part_index = next(part_iter)
+                except StopIteration:
+                    return
+                offset = part_index * part_size
+                expected_len = min(part_size, size - offset)
+                source.seek(offset)
+                chunk = source.read(expected_len)
+                if len(chunk) != expected_len:
+                    raise DeliveryError("retry", "telegram.prepare: File changed during the upload.", category="changed")
+                ok = await self.client(
+                    functions.upload.SaveBigFilePartRequest(file_id, part_index, total_parts, chunk)
+                )
+                if not ok:
+                    raise DeliveryError("retry", "telegram.prepare: Telegram rejected an uploaded file part.")
+                uploaded_bits[part_index >> 3] |= 1 << (part_index & 7)
+                uploaded_bytes += expected_len
+                dirty_parts += 1
+                flush()
+                progress(uploaded_bytes, size)
+
+        worker_count = min(self.upload_workers, len(pending_parts))
+        tasks = [asyncio.create_task(worker()) for _ in range(worker_count)]
+        first_error: BaseException | None = None
+        try:
+            pending_tasks = set(tasks)
+            while pending_tasks:
+                done, pending_tasks = await asyncio.wait(pending_tasks, return_when=asyncio.FIRST_EXCEPTION)
+                for task in done:
+                    if task.cancelled():
+                        continue
+                    exc = task.exception()
+                    if exc is not None and first_error is None:
+                        first_error = exc
+                if first_error is not None:
+                    for task in pending_tasks:
+                        task.cancel()
+                    if pending_tasks:
+                        await asyncio.gather(*pending_tasks, return_exceptions=True)
+                    raise first_error
+        except BaseException as exc:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if (
+                isinstance(exc, errors.FilePartMissingError)
+                or (isinstance(exc, DeliveryError) and (exc.category == "changed" or exc.kind == "permanent"))
+            ):
+                self._clear_checkpoint(checkpoint_store, operation_id)
+            else:
+                flush(force=True)
+            raise
+        flush(force=True)
+        return types.InputFileBig(file_id, total_parts, name)
 
     async def _prepare_media(
-        self, path: Path, kind: _MediaKind, progress: Callable[[int, int], None],
+        self, path: Path, kind: _MediaKind, operation_id: str, progress: Callable[[int, int], None],
         stop_event: threading.Event | None, thumb_path: str | None, video_meta: dict[str, Any] | None,
+        *, checkpoint_store: Any = None, on_resume: Callable[[int], None] | None = None,
     ) -> tuple[Any, Any]:
         self._check_stop(stop_event)
         name = path.name.encode("utf-8", errors="replace").decode("utf-8")
@@ -403,12 +589,30 @@ class TelegramMTProtoBot:
                 kind = "document"
             peer = await self._destination()
             self._check_stop(stop_event)
-            file = await self.client.upload_file(
-                source, file_size=size, file_name=name, part_size_kb=512, progress_callback=progress,
-            )
-            current = os.fstat(source.fileno())
-            if source.tell() != size or current.st_size != size or current.st_mtime_ns != initial.st_mtime_ns:
-                raise DeliveryError("retry", "telegram.prepare: File changed during the upload.", category="changed")
+            if size > self._BIG_FILE_THRESHOLD:
+                file = await self._upload_big_file(
+                    source,
+                    path=path,
+                    name=name,
+                    size=size,
+                    mtime_ns=initial.st_mtime_ns,
+                    operation_id=operation_id,
+                    progress=progress,
+                    stop_event=stop_event,
+                    checkpoint_store=checkpoint_store,
+                    on_resume=on_resume,
+                )
+                current = os.fstat(source.fileno())
+                if current.st_size != size or current.st_mtime_ns != initial.st_mtime_ns:
+                    self._clear_checkpoint(checkpoint_store, operation_id)
+                    raise DeliveryError("retry", "telegram.prepare: File changed during the upload.", category="changed")
+            else:
+                file = await self.client.upload_file(
+                    source, file_size=size, file_name=name, part_size_kb=512, progress_callback=progress,
+                )
+                current = os.fstat(source.fileno())
+                if source.tell() != size or current.st_size != size or current.st_mtime_ns != initial.st_mtime_ns:
+                    raise DeliveryError("retry", "telegram.prepare: File changed during the upload.", category="changed")
 
         self._check_stop(stop_event)
         mime = mimetypes.guess_type(name)[0] or "application/octet-stream"

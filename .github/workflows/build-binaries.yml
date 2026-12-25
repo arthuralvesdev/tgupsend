@@ -20,10 +20,37 @@ permissions:
   contents: read
 
 jobs:
+  prepare-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    name: Prepare draft release
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify tag matches package version and create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 -c 'from tgupsend import __version__; print(__version__)')
+          test "$GITHUB_REF_NAME" = "v$version"
+          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+              --title "tgupsend $version" --generate-notes
+          fi
+
   build-windows:
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.linux_only }}
+    needs: [prepare-release]
+    if: ${{ !cancelled() && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped') && (github.event_name != 'workflow_dispatch' || !inputs.linux_only) }}
     name: Build tgupsend.exe (Windows x64)
     runs-on: windows-2025
+    permissions:
+      contents: write
 
     steps:
       - name: Check out repository
@@ -56,7 +83,19 @@ jobs:
           if ($result.ExitCode -ne 0) { exit $result.ExitCode }
           "setup=dist/tgupsend-setup-v$expected.exe" >> $env:GITHUB_OUTPUT
 
+      - name: Upload Windows release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$env:GITHUB_REF_NAME" `
+            "dist/tgupsend.exe" `
+            "${{ steps.windows-output.outputs.setup }}" `
+            --repo "$env:GITHUB_REPOSITORY" --clobber
+
       - name: Upload Artifact
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: tgupsend-windows-x64
@@ -67,8 +106,12 @@ jobs:
           retention-days: 14
 
   build-linux:
+    needs: [prepare-release]
+    if: ${{ !cancelled() && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped') }}
     name: Build tgupsend (Linux x64)
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
 
     steps:
       - name: Check out repository
@@ -131,7 +174,21 @@ jobs:
           )
           (cd dist && sha256sum tgupsend-x86_64.AppImage > tgupsend-x86_64.AppImage.sha256)
 
+      - name: Upload Linux release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum --check tgupsend-x86_64.AppImage.sha256)
+          gh release upload "$GITHUB_REF_NAME" \
+            dist/tgupsend \
+            dist/tgupsend-x86_64.AppImage \
+            dist/tgupsend-x86_64.AppImage.sha256 \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
       - name: Upload Artifact
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: tgupsend-linux-x64
@@ -154,32 +211,26 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: tgupsend-windows-x64
-          path: release/windows
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: tgupsend-linux-x64
-          path: release/linux
-
-      - name: Verify and publish both platforms together
+      - name: Verify both platforms uploaded and publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(python3 -c 'from tgupsend import __version__; print(__version__)')
           test "$GITHUB_REF_NAME" = "v$version"
-          assets=(
-            release/windows/tgupsend.exe
-            "release/windows/tgupsend-setup-v$version.exe"
-            release/linux/tgupsend
-            release/linux/tgupsend-x86_64.AppImage
-            release/linux/tgupsend-x86_64.AppImage.sha256
-          )
-          for asset in "${assets[@]}"; do
-            test -s "$asset"
-          done
-          (cd release/linux && sha256sum --check tgupsend-x86_64.AppImage.sha256)
-          gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --title "tgupsend $version" --generate-notes
+          assets_json=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets)
+          python3 - "$version" "$assets_json" <<'PY'
+          import json, sys
+          version = sys.argv[1]
+          assets = {a["name"]: a["size"] for a in json.loads(sys.argv[2]).get("assets", [])}
+          expected = [
+              "tgupsend.exe",
+              f"tgupsend-setup-v{version}.exe",
+              "tgupsend",
+              "tgupsend-x86_64.AppImage",
+              "tgupsend-x86_64.AppImage.sha256",
+          ]
+          missing = [name for name in expected if assets.get(name, 0) <= 0]
+          if missing:
+              raise SystemExit(f"Missing or empty release assets: {missing}")
+          PY
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
