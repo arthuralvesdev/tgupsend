@@ -696,3 +696,48 @@ class EngineRecoveryTests(unittest.TestCase):
         engine.stop()
         self.assertEqual({job.path for job in engine.list_jobs()}, expected)
         self.deliver.assert_not_called()
+
+    def test_incomplete_sparse_and_empty_files_are_ignored_until_complete(self):
+        empty = self.watch / "downloading-empty.mp4"
+        empty.write_bytes(b"")
+        sparse = self.watch / "downloading-sparse.mp4"
+        with sparse.open("wb") as stream:
+            stream.truncate(1024 * 1024)
+            stream.seek(0)
+            stream.write(b"partial-header")
+        engine, await_event, _ = self.engine(file_stable_seconds=0.1)
+        engine.start()
+        await_event(EventType.SCAN_FINISHED)
+        # Empty and sparse files must not be enqueued or marked permanent_failure.
+        self.assertEqual(engine.list_jobs(), [])
+        self.deliver.assert_not_called()
+
+        # Once the download finishes (full non-sparse bytes), notifying discovers and uploads it.
+        sparse.write_bytes(pixel_png(16))
+        with patch.object(VideoCompressor, "validate_for_upload", return_value=True), \
+             patch.object(VideoCompressor, "get_video_metadata", return_value=None), \
+             patch.object(VideoCompressor, "create_thumbnail", return_value=None):
+            engine.notify_many([str(sparse)])
+            await_event(EventType.UPLOAD_FINISHED, path=str(sparse))
+        engine.stop()
+        self.assertEqual({job.state for job in engine.list_jobs()}, {"sent"})
+
+    def test_already_queued_sparse_file_defers_to_waiting_without_failure(self):
+        path = self.watch / "prequeued-sparse.mp4"
+        with path.open("wb") as stream:
+            stream.truncate(1024 * 1024)
+            stream.seek(0)
+            stream.write(b"partial")
+        old = time.time() - 30
+        os.utime(path, (old, old))
+        engine, await_event, _ = self.engine(file_stable_seconds=0.1)
+        engine._open()
+        jobs = engine.db.enqueue_jobs([str(path)], engine.destination, stable_for=0)
+        self.assertEqual(len(jobs), 1)
+        engine.start()
+        deferred = await_event(EventType.JOB_CHANGED, path=str(path), state="waiting")
+        engine.stop()
+        self.assertIsNone(deferred.get("error"))
+        pending, counts, _ = read_recovery_page(engine.db_path, engine.destination, "all", 0, False)
+        self.assertEqual(pending, [])
+        self.assertEqual(counts, {})

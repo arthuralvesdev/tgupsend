@@ -73,6 +73,74 @@ class FileIssue(Exception):
         self.category = category
 
 
+class IncompleteFile(Exception):
+    """Raised when a file is still being written (e.g. sparse download or empty) and should wait quietly."""
+
+
+def _has_sparse_holes(fd: int, size: int) -> bool:
+    """Return True if a regular file has unwritten sparse holes (e.g. active BitTorrent/download)."""
+    if size <= 0:
+        return True
+    seek_hole = getattr(os, "SEEK_HOLE", None)
+    if seek_hole is None:
+        return False
+    try:
+        pos = os.lseek(fd, 0, os.SEEK_CUR)
+        hole = os.lseek(fd, 0, seek_hole)
+        os.lseek(fd, pos, os.SEEK_SET)
+        return hole < size
+    except OSError:
+        return False
+
+
+def _is_windows_sparse_incomplete(path: str, size: int) -> bool:
+    if os.name != "nt" or size <= 0:
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    long_path = os.path.abspath(path)
+    if not long_path.startswith("\\\\?\\"):
+        long_path = "\\\\?\\UNC\\" + long_path[2:] if long_path.startswith("\\\\") else "\\\\?\\" + long_path
+    attrs = kernel.GetFileAttributesW(long_path)
+    if attrs == 0xFFFFFFFF or not (attrs & 0x200):  # FILE_ATTRIBUTE_SPARSE_FILE
+        return False
+    high = wintypes.DWORD(0)
+    low = kernel.GetCompressedFileSizeW(long_path, ctypes.byref(high))
+    if low == 0xFFFFFFFF and ctypes.get_last_error() != 0:
+        return False
+    allocated = (high.value << 32) | low
+    return allocated < size
+
+
+def _is_file_incomplete(path: str) -> bool:
+    """Best-effort O(1) check for files actively being downloaded (empty, sparse, or write-locked)."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    if info.st_size <= 0:
+        return True
+    if os.name == "nt":
+        if _is_windows_sparse_incomplete(path, info.st_size):
+            return True
+        try:
+            with _open_source(path):
+                return False
+        except OSError as exc:
+            return getattr(exc, "winerror", None) in (32, 33)
+    if hasattr(os, "SEEK_HOLE"):
+        try:
+            with open(path, "rb") as source:
+                return _has_sparse_holes(source.fileno(), info.st_size)
+        except OSError:
+            return False
+    return False
+
+
 def _stamp(info: os.stat_result) -> tuple[int, int, int, int]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
@@ -380,7 +448,15 @@ class UploaderEngine:
     def notify_many(self, paths: list[str]) -> int:
         if self.excluded_paths.paths:
             paths = [path for path in paths if path not in self.excluded_paths]
-        jobs = self.db.enqueue_jobs(paths, self.destination, stable_for=self.quiet, needs_encoding=self._needs_encoding)
+        ready_paths: list[str] = []
+        for path in paths:
+            if _is_file_incomplete(path):
+                logger.debug("Skipping incomplete file until ready: %s", Path(path).name)
+                continue
+            ready_paths.append(path)
+        if not ready_paths:
+            return 0
+        jobs = self.db.enqueue_jobs(ready_paths, self.destination, stable_for=self.quiet, needs_encoding=self._needs_encoding)
         if jobs:
             with self._sync:
                 self._new_jobs = True
@@ -564,8 +640,11 @@ class UploaderEngine:
         if not stat.S_ISREG(snapshot.st_mode):
             raise FileIssue("Source is not a regular file", retry=False)
         self._guard(job, source, snapshot)
-        if snapshot.st_size <= 0 or time.time_ns() - snapshot.st_mtime_ns < self.quiet * 1e9:
-            raise FileIssue("Source is empty or still changing; check the producer if this persists")
+        if (snapshot.st_size <= 0
+                or _has_sparse_holes(source.fileno(), snapshot.st_size)
+                or _is_windows_sparse_incomplete(job.path, snapshot.st_size)
+                or time.time_ns() - snapshot.st_mtime_ns < self.quiet * 1e9):
+            raise IncompleteFile("Source is incomplete or still being written")
         for _ in range(self.checks - 1):
             if cancel.wait(min(0.25, self.quiet / self.checks)):
                 raise InterruptedError
@@ -856,6 +935,8 @@ class UploaderEngine:
                 kind = "ambiguous" if committed or current.state == "uploading" else "cancelled"
                 self._fail(job, "Operation interrupted; original retained", kind,
                            diagnosis=(stage, "interrupted", "InterruptedError"))
+        except IncompleteFile as exc:
+            self._defer_incomplete(job, str(exc))
         except CompressionError as exc:
             self._fail(job, str(exc), "retry" if exc.recoverable else "permanent",
                        diagnosis=(stage, exc.category, type(exc).__name__))
@@ -881,6 +962,14 @@ class UploaderEngine:
                     VideoCompressor.release_output(artifact, work_root=work)
                 self._clear_workspace(work)
         return None
+
+    def _defer_incomplete(self, job: Job, reason: str) -> None:
+        due = time.time() + max(self.quiet, 15.0)
+        if not self.db.update(job.id, "waiting", error=None, next_attempt=due):
+            return
+        logger.info("Deferring incomplete file until ready: %s (%s)", Path(job.path).name, reason,
+                    extra={"operation_id": job.id, "state": "waiting", "next_attempt": due, "size_bytes": job.size})
+        self._publish(job.id)
 
     def _fail(self, job: Job, error: str, kind: str, retry_after: float | None = None, *, diagnosis) -> None:
         stage, category, error_type = diagnosis

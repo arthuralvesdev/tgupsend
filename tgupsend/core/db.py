@@ -193,7 +193,7 @@ _STATES = QUEUE_STATES
 _ACTIVE = ("validating", "compressing", "validating_compression", "ready")
 _PRECOMMIT_FAILURE = {"waiting", "retry", "recoverable_failure", "permanent_failure"}
 _TRANSITIONS = {
-    "validating": {"validating", "compressing", "ready"} | _PRECOMMIT_FAILURE,
+    "validating": {"waiting", "validating", "compressing", "ready"} | _PRECOMMIT_FAILURE,
     "compressing": {"compressing", "validating_compression", "ready"} | _PRECOMMIT_FAILURE,
     "validating_compression": {"validating_compression", "ready"} | _PRECOMMIT_FAILURE,
     "ready": {"ready", "uploading"} | _PRECOMMIT_FAILURE,
