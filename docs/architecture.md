@@ -30,7 +30,7 @@ Byte progress represents file transfer, not delivery. After uploading file block
 
 For bot accounts, an operator can supply a known Telegram message ID in the dashboard. The client verifies that the message belongs to the configured destination, contains media and has the exact operation marker. Scheduled video-processing IDs do not prove that a message was published.
 
-Telethon's official upload API transfers the blocks of an individual file serially. The old `upload_workers` setting does not create extra connections; `cryptg` accelerates MTProto cryptography only. Do not infer throughput from either a worker count or an FFmpeg encoding rate.
+Files above 10 MiB are uploaded in 512 KiB blocks using `SaveBigFilePartRequest` with up to `upload_workers` (clamped to 1–16) pipelined in-flight requests over the MTProto session, while `cryptg` accelerates MTProto cryptography. Confirmed 512 KiB part bitsets and the generated `file_id` are checkpointed in SQLite (`upload_checkpoints`) keyed by `operation_id`, file path, size, and `mtime_ns` (with a 12-hour TTL). Interrupted big-file uploads resume from the last persisted blocks instead of restarting from byte 0; if the file changes on disk or Telegram reports `FilePartMissingError`, the checkpoint is invalidated automatically. Files up to 10 MiB continue to use Telethon's standard `upload_file` path.
 
 ## Media preparation and split manifests
 

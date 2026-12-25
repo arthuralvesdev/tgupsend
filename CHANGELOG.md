@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.8.0
+
+- Pipeline big-file (> 10 MiB) uploads in 512 KiB chunks using `SaveBigFilePartRequest` with configurable `upload_workers` (1–16) over the MTProto session.
+- Persist 512 KiB part upload checkpoints in SQLite (`upload_checkpoints`, 12-hour TTL) so interrupted large uploads resume from already-uploaded parts instead of restarting from byte 0.
+- Automatically invalidate stale or mismatched upload checkpoints when source files change, on `FilePartMissingError`, or when jobs complete or are cancelled.
+
 ## 3.7.0
 
 - Keep uploads moving during encoding with folder priority or deterministic selection across folders. Preserve strict folder ordering as an option.

@@ -342,3 +342,56 @@ except InstallationBusyError:
             with self.assertRaises(InstallationBusyError):
                 InstallationLock(self.db_path, session).acquire()
         self.assertEqual(child(self.db_path, session), 0)
+
+    def test_upload_checkpoint_lifecycle_validation_and_pruning(self):
+        media = self.media("video.mp4", b"a" * 4096)
+        stat_info = media.stat()
+        now = time.time()
+        bits = bytearray([0b00000101])
+        self.db.save_upload_checkpoint(
+            "op-1", str(media), stat_info.st_size, stat_info.st_mtime_ns,
+            987654321, 1024, 4, bits, now,
+        )
+        loaded = self.db.load_upload_checkpoint(
+            "op-1", str(media), stat_info.st_size, stat_info.st_mtime_ns,
+            1024, 4, ttl=3600,
+        )
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded[0], 987654321)
+        self.assertEqual(bytes(loaded[1]), bytes(bits))
+
+        # Size or mtime mismatch invalidates and deletes the checkpoint.
+        self.assertIsNone(
+            self.db.load_upload_checkpoint(
+                "op-1", str(media), stat_info.st_size + 1, stat_info.st_mtime_ns,
+                1024, 4, ttl=3600,
+            )
+        )
+        self.assertIsNone(
+            self.db.load_upload_checkpoint(
+                "op-1", str(media), stat_info.st_size, stat_info.st_mtime_ns,
+                1024, 4, ttl=3600,
+            )
+        )
+
+        # Expired checkpoints are pruned and split-part checkpoints are cleared with the job.
+        self.db.save_upload_checkpoint(
+            "op-old", str(media), stat_info.st_size, stat_info.st_mtime_ns,
+            111, 1024, 4, bits, now - 7200,
+        )
+        self.db.save_upload_checkpoint(
+            "job-42", str(media), stat_info.st_size, stat_info.st_mtime_ns,
+            222, 1024, 4, bits, now,
+        )
+        self.db.save_upload_checkpoint(
+            "job-42-0", str(media), stat_info.st_size, stat_info.st_mtime_ns,
+            333, 1024, 4, bits, now,
+        )
+        self.assertEqual(self.db.prune_upload_checkpoints(ttl=3600), 1)
+        self.db.delete_job_upload_checkpoints("job-42")
+        self.assertIsNone(
+            self.db.load_upload_checkpoint("job-42", str(media), stat_info.st_size, stat_info.st_mtime_ns, 1024, 4, ttl=3600)
+        )
+        self.assertIsNone(
+            self.db.load_upload_checkpoint("job-42-0", str(media), stat_info.st_size, stat_info.st_mtime_ns, 1024, 4, ttl=3600)
+        )

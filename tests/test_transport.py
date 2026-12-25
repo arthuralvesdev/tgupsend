@@ -11,6 +11,7 @@ from telethon import errors
 from telethon.tl import functions, types
 
 from tgupsend.core.client import DeliveryError, TelegramMTProtoBot
+from tgupsend.core.db import SentFilesDB
 
 
 class FakeTelegram:
@@ -21,6 +22,8 @@ class FakeTelegram:
         self.destination = types.InputPeerChannel(42, 222)
         self.trace = []
         self.uploads = []
+        self.big_parts = []
+        self.part_handler = None
         self.staged = []
         self.sent = []
         self.history = []
@@ -71,6 +74,11 @@ class FakeTelegram:
         return types.InputFile(len(self.uploads), 1, file_name or "thumb.jpg", "")
 
     async def __call__(self, request):
+        if isinstance(request, functions.upload.SaveBigFilePartRequest):
+            self.big_parts.append((request.file_id, request.file_part, request.file_total_parts, request.bytes))
+            if self.part_handler is not None:
+                return await self.part_handler(request)
+            return True
         if isinstance(request, functions.messages.UploadMediaRequest):
             self.trace.append("stage")
             self.staged.append(request)
@@ -306,3 +314,119 @@ class TestTransport(unittest.TestCase):
             self.send("send_document")
         self.assertEqual(raised.exception.kind, "cancelled")
         self.assertFalse(self.fake.trace)
+
+    def test_big_file_uses_pipelined_workers_and_assembles_exact_parts(self):
+        payload = b"".join(bytes([i % 251]) * 1024 for i in range(6)) + b"tail"
+        self.file.write_bytes(payload)
+        in_flight = 0
+        max_in_flight = 0
+
+        async def track_concurrency(req):
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            try:
+                await asyncio.sleep(0.02)
+                return True
+            finally:
+                in_flight -= 1
+
+        self.fake.part_handler = track_concurrency
+        with (
+            patch.object(self.bot, "_BIG_FILE_THRESHOLD", 2048),
+            patch.object(self.bot, "PART_SIZE_BYTES", 1024),
+        ):
+            self.bot.upload_workers = 4
+            self.assertEqual(self.send("send_document"), 75)
+
+        self.assertGreaterEqual(max_in_flight, 2)
+        self.assertEqual(len(self.fake.big_parts), 7)
+        file_ids = {part[0] for part in self.fake.big_parts}
+        self.assertEqual(len(file_ids), 1)
+        assembled = b"".join(
+            data for _, _, _, data in sorted(self.fake.big_parts, key=lambda item: item[1])
+        )
+        self.assertEqual(assembled, payload)
+        uploaded = self.fake.sent[0].media.file
+        self.assertIsInstance(uploaded, types.InputFileBig)
+        self.assertEqual((uploaded.id, uploaded.parts, uploaded.name), (next(iter(file_ids)), 7, "media.jpg"))
+
+    def test_big_file_resumes_from_checkpoint_and_clears_after_send(self):
+        db = SentFilesDB(Path(self.temp.name) / "checkpoints.db")
+        payload = b"".join(bytes([i + 1]) * 1024 for i in range(5))
+        self.file.write_bytes(payload)
+        fail_once = True
+
+        async def drop_midway(req):
+            nonlocal fail_once
+            if fail_once and req.file_part == 2:
+                fail_once = False
+                raise ConnectionError("network drop")
+            return True
+
+        self.fake.part_handler = drop_midway
+        self.bot.upload_workers = 1
+        with (
+            patch.object(self.bot, "_BIG_FILE_THRESHOLD", 2048),
+            patch.object(self.bot, "PART_SIZE_BYTES", 1024),
+        ):
+            with self.assertRaises(DeliveryError) as raised:
+                self.send("send_document", checkpoint_store=db)
+            self.assertEqual(raised.exception.kind, "retry")
+            first_file_id = self.fake.big_parts[0][0]
+            self.assertEqual([p[1] for p in self.fake.big_parts], [0, 1, 2])
+
+            self.fake.big_parts.clear()
+            progress_events = []
+            self.assertEqual(
+                self.send(
+                    "send_document",
+                    checkpoint_store=db,
+                    on_progress=lambda sent, total, speed, pct, bar: progress_events.append((sent, total, pct)),
+                ),
+                75,
+            )
+            # Parts 0 and 1 were already persisted; only parts 2, 3, 4 are uploaded on retry.
+            self.assertEqual([p[1] for p in self.fake.big_parts], [2, 3, 4])
+            self.assertTrue(all(p[0] == first_file_id for p in self.fake.big_parts))
+            self.assertEqual(progress_events[0], (2048, 5120, 40))
+            self.assertEqual(progress_events[-1], (5120, 5120, 100))
+
+            # Checkpoint is removed once delivery succeeds.
+            stat_info = self.file.stat()
+            self.assertIsNone(
+                db.load_upload_checkpoint(
+                    "one-stored-operation", str(self.file), stat_info.st_size, stat_info.st_mtime_ns,
+                    1024, 5, ttl=3600,
+                )
+            )
+
+    def test_file_part_missing_invalidates_resumed_checkpoint(self):
+        db = SentFilesDB(Path(self.temp.name) / "checkpoints.db")
+        payload = b"x" * 4096
+        self.file.write_bytes(payload)
+        self.bot.upload_workers = 1
+        fail_send = True
+
+        def send_response(req):
+            nonlocal fail_send
+            if fail_send:
+                fail_send = False
+                raise errors.FilePartMissingError(req, capture=0)
+            return types.UpdateShort(types.UpdateMessageID(75, req.random_id), date=None)
+
+        self.fake.send_response = send_response
+        with (
+            patch.object(self.bot, "_BIG_FILE_THRESHOLD", 1024),
+            patch.object(self.bot, "PART_SIZE_BYTES", 1024),
+        ):
+            with self.assertRaises(DeliveryError) as raised:
+                self.send("send_document", checkpoint_store=db)
+            self.assertEqual(raised.exception.kind, "retry")
+            first_file_id = self.fake.big_parts[0][0]
+            self.fake.big_parts.clear()
+
+            # Retry must generate a fresh file_id and upload all 4 parts again.
+            self.assertEqual(self.send("send_document", checkpoint_store=db), 75)
+            self.assertEqual(len(self.fake.big_parts), 4)
+            self.assertNotEqual(self.fake.big_parts[0][0], first_file_id)
