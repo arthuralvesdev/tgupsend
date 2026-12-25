@@ -14,6 +14,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 from threading import Event, Lock, Thread
 import time
@@ -223,6 +224,19 @@ def _report_progress(callback: Progress | None, pct: int, speed: str, status: st
             logger.debug("Compression progress callback failed", exc_info=True)
 
 
+def _subprocess_env() -> dict[str, str] | None:
+    """Restore LD_LIBRARY_PATH in frozen Linux builds so system ffmpeg/ffprobe use system libs."""
+    if os.name == "nt" or not getattr(sys, "frozen", False):
+        return None
+    env = os.environ.copy()
+    orig = env.get("LD_LIBRARY_PATH_ORIG")
+    if orig is not None:
+        env["LD_LIBRARY_PATH"] = orig
+    else:
+        env.pop("LD_LIBRARY_PATH", None)
+    return env
+
+
 def _run_process(
     cmd: list[str],
     *,
@@ -245,6 +259,7 @@ def _run_process(
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=_subprocess_env(),
             **SUBPROCESS_EXTRA,
         )
     except FileNotFoundError as exc:
@@ -353,7 +368,7 @@ def _frame_sync_args(ffmpeg: str) -> tuple[str, str]:
     try:
         result = subprocess.run(
             [ffmpeg, "-hide_banner", "-h", "full"], stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, timeout=10, check=False, **SUBPROCESS_EXTRA,
+            stderr=subprocess.STDOUT, timeout=10, check=False, env=_subprocess_env(), **SUBPROCESS_EXTRA,
         )
     except (OSError, subprocess.TimeoutExpired):
         return "-fps_mode", "passthrough"
