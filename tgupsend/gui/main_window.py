@@ -225,6 +225,7 @@ class MainWindow(QMainWindow):
         self._job_activity: dict[str, str] = {}
         self._pending_job_controls: set[str] = set()
         self._pending_folder_controls: set[str] = set()
+        self._rescan_pending = False
         self._previous_order: str | None = None
         self._folder_cards: dict[str, _FolderCard] = {}
         self._folder_payloads: dict[str, dict] = {}
@@ -313,11 +314,13 @@ class MainWindow(QMainWindow):
         controls = QHBoxLayout()
         self.btn_start = self._button(tr("main.btn.start"), self._on_start_clicked, QStyle.SP_MediaPlay, primary=True)
         self.btn_preview = self._button(tr("main.btn.preview"), self._on_preview_clicked)
+        self.btn_rescan = self._button(tr("main.btn.rescan"), self._on_rescan_clicked, QStyle.SP_BrowserReload)
+        self.btn_rescan.setToolTip(tr("main.btn.rescan_tip"))
         self.btn_pause = self._button(tr("main.btn.pause"), self._on_pause_clicked, QStyle.SP_MediaPause)
         self.btn_stop = self._button(tr("main.btn.stop"), self._on_stop_clicked, QStyle.SP_MediaStop, danger=True)
         self.btn_settings = self._button(tr("main.btn.settings"), self._on_settings_clicked)
         self.btn_settings.setIcon(icon("settings", MUTED))
-        for button in (self.btn_start, self.btn_preview, self.btn_pause, self.btn_stop, self.btn_settings):
+        for button in (self.btn_start, self.btn_preview, self.btn_rescan, self.btn_pause, self.btn_stop, self.btn_settings):
             controls.addWidget(button)
         self._header_layout.addLayout(controls)
         shell.addWidget(self._header)
@@ -422,7 +425,7 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         if hasattr(self, "_pipeline_layout"):
             self._pipeline_layout.setDirection(QBoxLayout.TopToBottom if self.width() < 900 else QBoxLayout.LeftToRight)
-            compact = self.width() < 940
+            compact = self.width() < 1040
             self._header_layout.setDirection(QBoxLayout.TopToBottom if compact else QBoxLayout.LeftToRight)
             self._header.setMinimumHeight(self._header_layout.sizeHint().height())
             header = self.table_jobs.horizontalHeader()
@@ -659,10 +662,13 @@ class MainWindow(QMainWindow):
         self.btn_folders_previous = self._button(tr("common.previous"), lambda: self._turn_folder_page(-1))
         self.btn_folders_next = self._button(tr("common.next"), lambda: self._turn_folder_page(1))
         self.lbl_folders_page = _label("", "studioMuted")
+        self.btn_folders_rescan = self._button(tr("main.btn.rescan"), self._on_rescan_clicked, QStyle.SP_BrowserReload)
+        self.btn_folders_rescan.setToolTip(tr("main.btn.rescan_tip"))
         self.btn_reset_folder_priority = self._button(tr("main.folders.reset_priority"), self._reset_folder_priority)
         for widget in (self.btn_folders_previous, self.btn_folders_next, self.lbl_folders_page):
             paging.addWidget(widget)
         paging.addStretch()
+        paging.addWidget(self.btn_folders_rescan)
         paging.addWidget(self.btn_reset_folder_priority)
         layout.addLayout(paging)
         self.tabs.addTab(tab, icon("folder", MUTED), tr("main.tab.folders"))
@@ -731,6 +737,7 @@ class MainWindow(QMainWindow):
         self.worker.view_reset.connect(self._reset_queue_view)
         self.worker.job_control_finished.connect(self._on_job_control_finished)
         self.worker.folder_control_finished.connect(self._on_folder_control_finished)
+        self.worker.rescan_finished.connect(self._on_rescan_finished)
         self.worker.upload_order_finished.connect(self._on_upload_order_finished)
         self.worker.history_updated.connect(self._show_history)
         self.worker.queue_page_ready.connect(self._show_queue_page)
@@ -767,6 +774,32 @@ class MainWindow(QMainWindow):
         if dialog.exec() == QDialog.Accepted and dialog.excluded_paths != self.cfg.get("excluded_paths", []):
             self._on_config_updated(self.cfg | {"excluded_paths": dialog.excluded_paths})
         dialog.deleteLater()
+
+    def _on_rescan_clicked(self) -> None:
+        if not self.btn_rescan.isEnabled():
+            return
+        self._rescan_pending = True
+        self._refresh_controls()
+        self.status_bar.showMessage(tr("main.rescan.started"), 5000)
+        self.worker.rescan_folders()
+
+    @Slot(bool, int, str)
+    def _on_rescan_finished(self, live_running: bool, removed: int, error: str) -> None:
+        if error:
+            self._rescan_pending = False
+            self._refresh_controls()
+            self.status_bar.showMessage(error, 7000)
+            return
+        if live_running:
+            return
+        self._rescan_pending = False
+        self._refresh_controls()
+        self._schedule_queue_refresh()
+        self.recovery_panel.refresh()
+        if removed:
+            self.status_bar.showMessage(tr("main.rescan.pruned", removed=removed), 7000)
+        else:
+            self.status_bar.showMessage(tr("main.rescan.no_missing"), 5000)
 
     def _refresh_upload_order(self) -> None:
         with self._block_signals(self.combo_upload_order):
@@ -851,6 +884,8 @@ class MainWindow(QMainWindow):
         self.lbl_folder_info.setText(self._get_folder_info_text())
         self.btn_start.setText(tr("main.btn.start"))
         self.btn_preview.setText(tr("main.btn.preview"))
+        self.btn_rescan.setText(tr("main.btn.rescan"))
+        self.btn_rescan.setToolTip(tr("main.btn.rescan_tip"))
         self.btn_stop.setText(tr("main.btn.stop"))
         self.btn_settings.setText(tr("main.btn.settings"))
         self.box_upload.title_label.setText(tr("main.card.upload_title"))
@@ -869,6 +904,8 @@ class MainWindow(QMainWindow):
         self._refresh_folder_page()
         self.btn_folders_previous.setText(tr("common.previous"))
         self.btn_folders_next.setText(tr("common.next"))
+        self.btn_folders_rescan.setText(tr("main.btn.rescan"))
+        self.btn_folders_rescan.setToolTip(tr("main.btn.rescan_tip"))
         self.btn_reset_folder_priority.setText(tr("main.folders.reset_priority"))
         self.tabs.setTabText(2, tr("main.tab.logs"))
         self.tabs.setTabText(3, tr("main.tab.history"))
@@ -969,6 +1006,7 @@ class MainWindow(QMainWindow):
         self._paused = paused
         self._engine_status = "paused" if paused else "running" if running else "stopped"
         if not running:
+            self._rescan_pending = False
             self._set_connection("not connected")
             self.lbl_readiness.setText(tr("main.readiness.idle"))
             if command == "start" and not self._delivery_payload:
@@ -993,6 +1031,7 @@ class MainWindow(QMainWindow):
             self._running = status != "stopped"
             self._paused = status == "paused"
             if not self._running:
+                self._rescan_pending = False
                 self._set_connection("not connected")
             self._refresh_controls()
 
@@ -1019,6 +1058,8 @@ class MainWindow(QMainWindow):
         set_tone(self.lbl_status_badge, color)
         self.btn_start.setEnabled(available and not self._running)
         self.btn_preview.setEnabled(available and not self._running)
+        self.btn_rescan.setEnabled(available and not self._rescan_pending)
+        self.btn_folders_rescan.setEnabled(available and not self._rescan_pending)
         self.combo_upload_order.setEnabled(available)
         self.btn_pause.setEnabled(available and self._running)
         self.btn_pause.setText(tr("main.btn.resume") if self._paused else tr("main.btn.pause"))
@@ -1046,6 +1087,7 @@ class MainWindow(QMainWindow):
         self._job_activity.clear()
         self._pending_job_controls.clear()
         self._pending_folder_controls.clear()
+        self._rescan_pending = False
         self._delivery_payload = {}
         self._refresh_delivery_status()
         self.table_jobs.setRowCount(0)
@@ -1081,6 +1123,18 @@ class MainWindow(QMainWindow):
         if not path:
             return
         key = os.path.normcase(path)
+        if payload.get("removed"):
+            if key not in self._folder_payloads:
+                return
+            del self._folder_payloads[key]
+            self._pending_folder_controls.discard(key)
+            if self._pinned_folder == key:
+                self._pinned_folder = None
+            total = len(self._folder_payloads)
+            if self._folder_offset and self._folder_offset >= total:
+                self._folder_offset = max(0, ((total - 1) // _FOLDER_PAGE_SIZE) * _FOLDER_PAGE_SIZE)
+            self._show_folder_page()
+            return
         is_new = key not in self._folder_payloads
         self._folder_payloads[key] = payload
         previous_pin = self._pinned_folder
@@ -1666,6 +1720,12 @@ class MainWindow(QMainWindow):
     @Slot(int, int, int)
     def _on_scan_finished(self, total: int, skipped: int, pending: int) -> None:
         self._append_log(tr("main.log.scan_finished", total=total, skipped=skipped, pending=pending))
+        if self._rescan_pending:
+            self._rescan_pending = False
+            self._refresh_controls()
+            self._schedule_queue_refresh()
+            self.recovery_panel.refresh()
+            self.status_bar.showMessage(tr("main.rescan.finished", total=total, pending=pending), 6500)
 
     @Slot(str, str, int, int)
     def _on_folder_started(self, path: str, name: str, pending: int, sent: int) -> None:

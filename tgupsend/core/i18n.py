@@ -732,6 +732,31 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "pt_BR": "Inicie o monitoramento para verificar a entrega no Telegram.",
         "en": "Start monitoring before verifying delivery on Telegram.",
     },
+    "worker.rescan_error": {
+        "pt_BR": "Não foi possível reverificar as pastas. Veja os Logs ao Vivo.",
+        "en": "Could not recheck folders. See Live Logs.",
+    },
+    "main.btn.rescan": {"pt_BR": "Reverificar pastas", "en": "Recheck folders"},
+    "main.btn.rescan_tip": {
+        "pt_BR": "Reverifica as pastas monitoradas, remove da fila arquivos ou pastas apagadas e busca novos arquivos.",
+        "en": "Recheck monitored folders, remove deleted files or folders from the queue, and scan for new files.",
+    },
+    "main.rescan.started": {
+        "pt_BR": "Reverificando pastas monitoradas…",
+        "en": "Rechecking monitored folders…",
+    },
+    "main.rescan.finished": {
+        "pt_BR": "Pastas reverificadas: {total} encontrados, {pending} pendentes.",
+        "en": "Folders rechecked: {total} found, {pending} pending.",
+    },
+    "main.rescan.pruned": {
+        "pt_BR": "Pastas reverificadas: {removed} item(ns) ausente(s) removido(s) da fila.",
+        "en": "Folders rechecked: removed {removed} missing item(s) from the queue.",
+    },
+    "main.rescan.no_missing": {
+        "pt_BR": "Pastas reverificadas: nenhum item ausente encontrado na fila.",
+        "en": "Folders rechecked: no missing items found in the queue.",
+    },
 }
 
 

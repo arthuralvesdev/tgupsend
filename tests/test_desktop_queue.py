@@ -80,3 +80,47 @@ class TestDesktopQueue(TestCase):
         self.window.btn_folders_previous.click()
         self.assertEqual(self.window._folder_grid.count(), 48)
         self.assertNotIn("/library/part-59", self.window._folder_cards)
+
+    def test_removed_folder_status_clears_card_and_pinned_state(self):
+        self.window.tabs.setCurrentIndex(1)
+        emitter = self.window.worker.emitter
+        folder = "/library/deleted-album"
+        emitter.emit(EventType.FOLDER_STATUS, folder=folder, status="waiting",
+                     counts={"waiting": 2}, paused=False, preferred=True, manual_preferred=True)
+        self.assertIn(folder, self.window._folder_cards)
+        self.assertEqual(self.window._pinned_folder, folder)
+
+        emitter.emit(EventType.FOLDER_STATUS, folder=folder, status="removed",
+                     counts={}, paused=False, preferred=False, manual_preferred=False, removed=True)
+        self.assertNotIn(folder, self.window._folder_cards)
+        self.assertNotIn(folder, self.window._folder_payloads)
+        self.assertIsNone(self.window._pinned_folder)
+
+    def test_rescan_button_prunes_missing_jobs_when_stopped(self):
+        from tgupsend.core.db import SentFilesDB, destination_key
+
+        watch = Path(self.window._runtime_cfg["watch_folder"])
+        deleted_dir = watch / "gone"
+        deleted_dir.mkdir()
+        media = deleted_dir / "clip.jpg"
+        media.write_bytes(b"img")
+        db = SentFilesDB(self.window._runtime_cfg["db_file"])
+        dest = destination_key(self.window._runtime_cfg)
+        job, = db.enqueue_jobs([str(media)], dest)
+        media.unlink()
+        deleted_dir.rmdir()
+
+        finished = []
+        self.window.worker.rescan_finished.connect(lambda *args: finished.append(args))
+        self.window.btn_rescan.click()
+        for _ in range(100):
+            QCoreApplication.processEvents()
+            if finished:
+                break
+            import time
+            time.sleep(0.02)
+
+        self.assertEqual(finished, [(False, 1, "")])
+        self.assertEqual(db.job(job.id).state, "cancelled")
+        self.assertTrue(self.window.btn_rescan.isEnabled())
+        self.assertTrue(self.window.btn_folders_rescan.isEnabled())

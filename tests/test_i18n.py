@@ -114,6 +114,8 @@ class TestLanguageSwitchingUI(unittest.TestCase):
             self.addCleanup(lambda: window.worker.shutdown(wait=True))
 
             self.assertEqual(window.btn_start.text(), "Start")
+            self.assertEqual(window.btn_rescan.text(), "Recheck folders")
+            self.assertEqual(window.btn_folders_rescan.text(), "Recheck folders")
             self.assertEqual(window.tabs.tabText(0), "Queue")
             self.assertEqual(window.tabs.tabText(5), "Error Center")
             self.assertEqual(window.history_panel.clear_button.text(), "Clear History")
@@ -125,6 +127,8 @@ class TestLanguageSwitchingUI(unittest.TestCase):
             self.assertEqual(saved, "pt_BR")
             self.assertEqual(load_config(str(cfg_path))["language"], "pt_BR")
             self.assertEqual(window.btn_start.text(), "Iniciar")
+            self.assertEqual(window.btn_rescan.text(), "Reverificar pastas")
+            self.assertEqual(window.btn_folders_rescan.text(), "Reverificar pastas")
             self.assertEqual(window.tabs.tabText(0), "Fila")
             self.assertEqual(window.tabs.tabText(5), "Central de Erros")
             self.assertEqual(window.history_panel.clear_button.text(), "Limpar Histórico")

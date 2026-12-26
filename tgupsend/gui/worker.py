@@ -11,7 +11,7 @@ from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QObject, Signal
 
-from tgupsend.core.config import close_logging, read_operation_logs, setup_logging
+from tgupsend.core.config import close_logging, get_watch_folders, read_operation_logs, setup_logging
 from tgupsend.core.db import (
     InstallationLock, SentFilesDB, destination_key, read_queue_page, read_queue_timing,
     read_recovery_history, read_recovery_page,
@@ -34,6 +34,7 @@ class EngineWorker(QObject):
     view_reset = Signal()
     job_control_finished = Signal(object, str, bool)  # id, action, applied
     folder_control_finished = Signal(str, str, bool)  # folder, action, applied
+    rescan_finished = Signal(bool, int, str)  # live_running, removed_count, error
     upload_order_finished = Signal(str, bool)
     history_updated = Signal(int, list, int, int, int, str)
     queue_page_ready = Signal(int, list, int, dict, str)
@@ -127,6 +128,29 @@ class EngineWorker(QObject):
 
     def control_folder(self, folder: str, action: str) -> None:
         self._submit(self._control_folder, folder, action)
+
+    def rescan_folders(self) -> None:
+        self._submit(self._rescan_folders)
+
+    def _rescan_folders(self) -> None:
+        try:
+            if self._engine is not None and self._engine.is_running():
+                self._engine.rescan_folders()
+                self.rescan_finished.emit(True, 0, "")
+                return
+            path = self.cfg["db_file"]
+            removed = 0
+            if os.path.isfile(path):
+                with InstallationLock(path, self.cfg["telegram_session_name"]):
+                    db = SentFilesDB(path)
+                    cancelled, _ = db.prune_missing(destination_key(self.cfg), get_watch_folders(self.cfg))
+                    removed = len(cancelled)
+                    for job_id in cancelled:
+                        db.delete_job_upload_checkpoints(job_id)
+            self.rescan_finished.emit(False, removed, "")
+        except Exception:
+            logger.exception("Desktop could not recheck folders")
+            self.rescan_finished.emit(False, 0, tr("worker.rescan_error"))
 
     def _control_folder(self, folder: str, action: str) -> None:
         applied = False
