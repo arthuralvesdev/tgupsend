@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.9.0
+
+- Add a **Recheck folders** (`Reverificar pastas`) button in the desktop header and Folders tab to immediately prune deleted folders/files from the queue, release stale folder locks, and rescan monitored folders (works both while running and while stopped).
+- Automatically detect deleted files and folders via watchdog (`on_deleted` / `on_moved`), periodic scans, and source open errors (`ENOENT`), clearing stale sequential/priority/paused folder locks and removing deleted folder cards without affecting sent history or unconfirmed deliveries.
+- Detect incomplete downloads (empty files, POSIX sparse files, Windows sparse/write-locked files) during discovery and validation, deferring them quietly back to `waiting` instead of failing permanently.
+- Sanitize `LD_LIBRARY_PATH` when launching external `ffmpeg`/`ffprobe` subprocesses from frozen Linux builds.
+
 ## 3.8.0
 
 - Pipeline big-file (> 10 MiB) uploads in 512 KiB chunks using `SaveBigFilePartRequest` with configurable `upload_workers` (1–16) over the MTProto session.
