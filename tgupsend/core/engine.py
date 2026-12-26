@@ -192,10 +192,16 @@ class FolderEventHandler(FileSystemEventHandler):
             self.rescan()
         else:
             self.notify(event.dest_path)
+            if Path(event.src_path).suffix.lower() in SUPPORTED:
+                self.rescan()
 
     def on_modified(self, event):
         if not event.is_directory:
             self.notify(event.src_path)
+
+    def on_deleted(self, event):
+        if event.is_directory or Path(event.src_path).suffix.lower() in SUPPORTED:
+            self.rescan()
 
 
 def run_initial_scan(uploader, watch_folder, tracker, stop_event=None) -> None:
@@ -450,6 +456,8 @@ class UploaderEngine:
             paths = [path for path in paths if path not in self.excluded_paths]
         ready_paths: list[str] = []
         for path in paths:
+            if not os.path.lexists(path):
+                continue
             if _is_file_incomplete(path):
                 logger.debug("Skipping incomplete file until ready: %s", Path(path).name)
                 continue
@@ -464,6 +472,39 @@ class UploaderEngine:
             self._dirty_counts()
             self._wake_workers()
         return len(jobs)
+
+    def _reconcile_missing_sources(self) -> tuple[int, int]:
+        if self.db is None:
+            return 0, 0
+        with self._sync:
+            stale_pending = [path for path in self._pending if not os.path.lexists(path)]
+            for path in stale_pending:
+                del self._pending[path]
+        cancelled_ids, affected_folders = self.db.prune_missing(self.destination, self.watch_folders)
+        if cancelled_ids:
+            cancelled_set = set(cancelled_ids)
+            with self._sync:
+                for active_id, cancel in self._active:
+                    if active_id in cancelled_set:
+                        cancel.set()
+            for job_id in cancelled_ids:
+                self.db.delete_job_upload_checkpoints(job_id)
+                self._clear_workspace(self._parts_root / job_id)
+                self._publish(job_id)
+            logger.info("Removed %d missing job(s) across %d folder(s) during folder recheck.",
+                        len(cancelled_ids), len(affected_folders))
+        if affected_folders:
+            self._mark_folders(affected_folders)
+            self._dirty_counts()
+            self._wake_workers()
+        return len(cancelled_ids), len(affected_folders)
+
+    def rescan_folders(self) -> bool:
+        """Trigger an immediate folder recheck to prune deleted folders/files and discover new media."""
+        if not self.is_running():
+            return False
+        self._request_scan()
+        return True
 
     def _discover(self) -> None:
         next_scan = 0.0
@@ -480,6 +521,7 @@ class UploaderEngine:
                         self._full_scan.clear()
                         next_scan = now + self.interval
                         self._restart_observer()
+                        self._reconcile_missing_sources()
                         run_initial_scan(self, self.watch_folders, self, self.stop_event)
                         self._retry_scan_sources()
                         self._counts_dirty.set()
@@ -598,6 +640,15 @@ class UploaderEngine:
 
     def _publish_folder(self, folder: str) -> None:
         counts = self.db.folder_status(self.destination, folder)
+        open_states = {state for state, count in counts.items() if count} - {"sent", "cancelled"}
+        is_watch_root = any(os.path.normcase(folder) == os.path.normcase(root) for root in self.watch_folders)
+        if not is_watch_root and not open_states and not os.path.isdir(folder):
+            self.emitter.emit(
+                EventType.FOLDER_STATUS, folder=folder, name=Path(folder).name,
+                status="removed", counts={}, paused=False, preferred=False,
+                manual_preferred=False, removed=True,
+            )
+            return
         status = _aggregate(counts)
         if status == "completed":
             # A folder can be only partially enumerated during discovery. Check
@@ -938,6 +989,14 @@ class UploaderEngine:
         except IncompleteFile as exc:
             self._defer_incomplete(job, str(exc))
         except CompressionError as exc:
+            if not committed and not os.path.lexists(job.path):
+                if self.db.cancel_missing_job(job.id):
+                    self.db.delete_job_upload_checkpoints(job.id)
+                    logger.info("Removed missing source from queue: %s", Path(job.path).name,
+                                extra={"operation_id": job.id, "state": "cancelled"})
+                    self._publish(job.id)
+                    self._request_scan()
+                return None
             self._fail(job, str(exc), "retry" if exc.recoverable else "permanent",
                        diagnosis=(stage, exc.category, type(exc).__name__))
         except FileIssue as exc:
@@ -945,6 +1004,16 @@ class UploaderEngine:
                        diagnosis=(stage, exc.category, type(exc).__name__))
         except OSError as exc:
             current = self.db.job(job.id)
+            if (exc.errno == errno.ENOENT and not committed
+                    and current is not None and current.state != "uploading"
+                    and job.encoding != "staged" and not os.path.lexists(job.path)):
+                if self.db.cancel_missing_job(job.id):
+                    self.db.delete_job_upload_checkpoints(job.id)
+                    logger.info("Removed missing source from queue: %s", Path(job.path).name,
+                                extra={"operation_id": job.id, "state": "cancelled"})
+                    self._publish(job.id)
+                    self._request_scan()
+                return None
             category = ("storage" if exc.errno == errno.ENOSPC else
                         "staging" if job.encoding == "staged" else "access")
             self._fail(job, exc.strerror or type(exc).__name__,

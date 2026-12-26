@@ -741,3 +741,64 @@ class EngineRecoveryTests(unittest.TestCase):
         pending, counts, _ = read_recovery_page(engine.db_path, engine.destination, "all", 0, False)
         self.assertEqual(pending, [])
         self.assertEqual(counts, {})
+
+    def test_rescan_unlocks_sequential_queue_blocked_on_deleted_folder(self):
+        doomed = self.media("deleted_folder/first.png", pixel_png(51))
+        other = self.media("next_folder/second.png", pixel_png(52))
+        doomed_dir = str(Path(doomed).parent)
+
+        engine, await_event, _ = self.engine(upload_order="folder")
+        self.assertTrue(engine.connect())
+        self.assertEqual(engine.notify_many([doomed, other]), 2)
+        # Put the first folder in a blocked state (paused + failed) as happens before deletion.
+        doomed_job = next(job for job in engine.list_jobs() if job.path == doomed)
+        engine.db.set_folder_paused(engine.destination, doomed_dir, True)
+        engine.db.prioritize_folder(engine.destination, doomed_dir)
+        engine.start()
+        await_event(EventType.DELIVERY_STATUS, reason="folder_paused", path=doomed)
+        self.deliver.assert_not_called()
+
+        # Delete the locked folder and trigger an explicit folder recheck.
+        Path(doomed).unlink()
+        Path(doomed_dir).rmdir()
+        self.assertTrue(engine.rescan_folders())
+
+        await_event(EventType.JOB_CHANGED, id=doomed_job.id, state="cancelled")
+        await_event(EventType.FOLDER_STATUS, folder=doomed_dir, removed=True)
+        await_event(EventType.UPLOAD_FINISHED, path=other)
+        engine.stop()
+        self.assertEqual([call.args[0] for call in self.deliver.call_args_list], [other])
+
+    def test_file_deleted_mid_queue_cancels_immediately_without_retrying_or_blocking(self):
+        vanished = self.media("album/vanished.png", pixel_png(53))
+        remaining = self.media("album/remaining.png", pixel_png(54))
+        album = str(Path(vanished).parent)
+        engine, await_event, _ = self.engine(upload_order="folder")
+        self.assertTrue(engine.connect())
+        self.assertEqual(engine.notify_many([vanished, remaining]), 2)
+        # Remove the first file before the engine starts processing it.
+        Path(vanished).unlink()
+        engine.start()
+        await_event(EventType.JOB_CHANGED, path=vanished, state="cancelled")
+        await_event(EventType.UPLOAD_FINISHED, path=remaining)
+        await_event(EventType.FOLDER_STATUS, folder=album, status="completed", counts={"sent": 1})
+        engine.stop()
+        self.assertEqual([call.args[0] for call in self.deliver.call_args_list], [remaining])
+
+    def test_file_deleted_right_before_open_cancels_instead_of_retrying(self):
+        first = self.media("race/first.png", pixel_png(55))
+        vanished = self.media("race/vanished.png", pixel_png(56))
+        final = self.media("race/final.png", pixel_png(57))
+
+        def send(path, **kwargs):
+            if path == first and Path(vanished).exists():
+                Path(vanished).unlink()
+            return self.receipt(path, **kwargs)
+
+        self.deliver.side_effect = send
+        engine, await_event, _ = self.engine(upload_order="folder")
+        self.stage(engine, first, vanished, final)
+        await_event(EventType.JOB_CHANGED, path=vanished, state="cancelled")
+        await_event(EventType.UPLOAD_FINISHED, path=final)
+        engine.stop()
+        self.assertEqual([call.args[0] for call in self.deliver.call_args_list], [first, final])

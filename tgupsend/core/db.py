@@ -221,6 +221,14 @@ _STRICT_OPEN = f"{_UNFINISHED} AND size >= 0 AND excluded=0"
 _FAILED_STATES = ("recoverable_failure", "permanent_failure", "ambiguous")
 _PREFERENCE_OPEN = """size>=0 AND excluded=0 AND state IN
     ('waiting','retry','validating','compressing','validating_compression','ready','uploading')"""
+_MISSING_SOURCE_REASON = "Source file or folder no longer exists"
+
+
+def _under_root(path: str, root: str) -> bool:
+    try:
+        return os.path.normcase(os.path.commonpath((path, root))) == os.path.normcase(root)
+    except ValueError:
+        return False
 
 
 def _empty_snapshot():
@@ -650,6 +658,16 @@ class SentFilesDB:
                                   AND state NOT IN ('sent', 'cancelled') AND NOT {_PROTECTED}""",
                             (destination, path, inserted.lastrowid),
                         )
+                    else:
+                        restored = conn.execute(
+                            f"""UPDATE jobs SET state = 'waiting', error = NULL, next_attempt = ?, encoding = ?
+                                WHERE destination = ? AND path = ? AND size = ? AND mtime_ns = ?
+                                  AND state = 'cancelled' AND error = ?
+                                RETURNING {_JOB_COLUMNS}, encoding, priority""",
+                            (due, encoding, destination, path, size, mtime_ns, _MISSING_SOURCE_REASON),
+                        ).fetchone()
+                        if restored is not None:
+                            inserted_jobs.append(Job(*restored))
         return inserted_jobs
 
     @staticmethod
@@ -1082,11 +1100,12 @@ class SentFilesDB:
             return dict(conn.execute(
                 f"""SELECT CASE WHEN excluded=1 AND {_PENDING} THEN 'paused' ELSE state END,count(*)
                    FROM jobs WHERE destination = ? AND folder = ?
+                   AND NOT (state = 'cancelled' AND error = ?)
                    AND ({_PROTECTED} OR NOT EXISTS (
                        SELECT 1 FROM jobs AS newer WHERE newer.destination = jobs.destination
                        AND newer.path = jobs.path AND newer.rowid > jobs.rowid
                    )) GROUP BY 1""",
-                (destination, os.path.abspath(folder)),
+                (destination, os.path.abspath(folder), _MISSING_SOURCE_REASON),
             ).fetchall())
 
     def queue_counts(self, destination: str) -> dict[str, int]:
@@ -1201,6 +1220,160 @@ class SentFilesDB:
                     AND state NOT IN ('sent', 'cancelled') AND NOT {_PROTECTED}""",
                 (job_id,),
             ).rowcount)
+
+    def cancel_missing_job(self, job_id: str, reason: str = _MISSING_SOURCE_REASON) -> bool:
+        """Cancel an unfinished, unprotected job whose source file or folder disappeared."""
+        with self._connect(write=True) as conn:
+            row = conn.execute(
+                f"""UPDATE jobs SET state = 'cancelled', error = ?
+                    WHERE id = ? AND state NOT IN ('sent', 'cancelled') AND NOT {_PROTECTED}
+                    RETURNING destination, folder, attempts""",
+                (reason, job_id),
+            ).fetchone()
+            if row is None:
+                return False
+            conn.execute("DELETE FROM job_parts WHERE job_id = ?", (job_id,))
+            if conn.execute("SELECT 1 FROM recovery_events WHERE job_id = ? LIMIT 1", (job_id,)).fetchone():
+                _record(conn, job_id, "resolved", row["attempts"], reason)
+            return True
+
+    def prune_missing(
+        self, destination: str, watch_folders: Sequence[str],
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Cancel unfinished unprotected jobs whose source was deleted and release stale folder locks.
+
+        Returns (cancelled_job_ids, affected_folders).
+        """
+        watch_roots = [os.path.abspath(root) for root in watch_folders]
+        root_keys = {os.path.normcase(root) for root in watch_roots}
+        with self._connect() as conn:
+            candidates = conn.execute(
+                f"""SELECT id, path, folder, encoding, size
+                    FROM jobs
+                    WHERE destination = ?
+                      AND state NOT IN ('sent', 'cancelled')
+                      AND NOT {_PROTECTED}""",
+                (destination,),
+            ).fetchall()
+            policy = conn.execute(
+                "SELECT strict_folder, preferred_folder, manual_folder FROM queue_schedule WHERE destination = ?",
+                (destination,),
+            ).fetchone()
+            paused_folders = [
+                row[0] for row in conn.execute(
+                    "SELECT folder FROM queue_paused_folders WHERE destination = ?",
+                    (destination,),
+                )
+            ]
+            known_folders = [
+                row[0] for row in conn.execute(
+                    "SELECT DISTINCT folder FROM jobs WHERE destination = ?",
+                    (destination,),
+                )
+            ]
+
+        dir_cache: dict[str, bool] = {}
+
+        def dir_exists(directory: str) -> bool:
+            cached = dir_cache.get(directory)
+            if cached is None:
+                cached = os.path.isdir(directory)
+                dir_cache[directory] = cached
+            return cached
+
+        to_cancel: list[tuple[str, str, str]] = []
+        for row in candidates:
+            job_id, path, folder, encoding, size = row["id"], row["path"], row["folder"], row["encoding"], row["size"]
+            in_watch = any(_under_root(path, root) for root in watch_roots)
+            if size < 0:
+                if os.path.normcase(path) in root_keys:
+                    continue
+                if not in_watch or not os.path.lexists(path):
+                    to_cancel.append((job_id, folder, _MISSING_SOURCE_REASON))
+                continue
+            if not in_watch:
+                to_cancel.append((job_id, folder, "Source no longer belongs to a watched folder"))
+                continue
+            if encoding == "staged":
+                if not dir_exists(folder):
+                    to_cancel.append((job_id, folder, _MISSING_SOURCE_REASON))
+                continue
+            if not dir_exists(folder) or not os.path.lexists(path):
+                to_cancel.append((job_id, folder, _MISSING_SOURCE_REASON))
+
+        stale_schedule: list[str] = []
+        if policy is not None:
+            for column in ("strict_folder", "preferred_folder", "manual_folder"):
+                folder = policy[column]
+                if folder and (not dir_exists(folder) or not any(_under_root(folder, root) for root in watch_roots)):
+                    stale_schedule.append(column)
+
+        stale_paused = [
+            folder for folder in paused_folders
+            if not dir_exists(folder) or not any(_under_root(folder, root) for root in watch_roots)
+        ]
+        missing_known_folders = [
+            folder for folder in known_folders
+            if os.path.normcase(folder) not in root_keys and not dir_exists(folder)
+        ]
+
+        if not to_cancel and not stale_schedule and not stale_paused:
+            return (), tuple(dict.fromkeys(missing_known_folders))
+
+        cancelled_ids: list[str] = []
+        affected_folders: list[str] = list(missing_known_folders)
+        with self._connect(write=True) as conn:
+            for job_id, folder, reason in to_cancel:
+                updated = conn.execute(
+                    f"""UPDATE jobs SET state = 'cancelled', error = ?
+                        WHERE id = ? AND destination = ?
+                          AND state NOT IN ('sent', 'cancelled') AND NOT {_PROTECTED}
+                        RETURNING attempts""",
+                    (reason, job_id, destination),
+                ).fetchone()
+                if updated is not None:
+                    cancelled_ids.append(job_id)
+                    affected_folders.append(folder)
+                    conn.execute("DELETE FROM job_parts WHERE job_id = ?", (job_id,))
+                    if conn.execute(
+                        "SELECT 1 FROM recovery_events WHERE job_id = ? LIMIT 1", (job_id,),
+                    ).fetchone():
+                        _record(conn, job_id, "resolved", updated["attempts"], reason)
+
+            if policy is not None:
+                for column in ("strict_folder", "preferred_folder", "manual_folder"):
+                    folder = policy[column]
+                    if not folder:
+                        continue
+                    if folder in affected_folders or column in stale_schedule:
+                        has_open = conn.execute(
+                            f"""SELECT 1 FROM jobs WHERE destination = ? AND folder = ?
+                                AND {_UNFINISHED} AND size >= 0 LIMIT 1""",
+                            (destination, folder),
+                        ).fetchone()
+                        if not has_open and (
+                            not dir_exists(folder) or not any(_under_root(folder, root) for root in watch_roots)
+                        ):
+                            conn.execute(
+                                f"UPDATE queue_schedule SET {column} = NULL WHERE destination = ? AND {column} = ?",
+                                (destination, folder),
+                            )
+                            affected_folders.append(folder)
+
+            for folder in stale_paused:
+                has_open = conn.execute(
+                    f"""SELECT 1 FROM jobs WHERE destination = ? AND folder = ?
+                        AND {_UNFINISHED} AND size >= 0 LIMIT 1""",
+                    (destination, folder),
+                ).fetchone()
+                if not has_open:
+                    conn.execute(
+                        "DELETE FROM queue_paused_folders WHERE destination = ? AND folder = ?",
+                        (destination, folder),
+                    )
+                    affected_folders.append(folder)
+
+        return tuple(cancelled_ids), tuple(dict.fromkeys(affected_folders))
 
     def find_duplicate(self, destination: str, digest: str, job_id: str) -> tuple[str, int] | None:
         with self._connect() as conn:

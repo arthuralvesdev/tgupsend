@@ -149,3 +149,69 @@ class QueueSchedulerTests(unittest.TestCase):
             self.finish(job)
         self.assertTrue({job.id for job in pending} <= seen)
         self.assertEqual(self.db.queue_snapshot(DESTINATION)["sent"], 24 * 8)
+
+    def test_prune_missing_releases_deleted_folder_locks_and_allows_restoration(self):
+        gone_a, gone_b = self.add("deleted_album", "one.jpg", "two.jpg")
+        kept, = self.add("existing_album", "keep.jpg")
+        # Simulate strict folder lock + failure + manual pin + folder pause on deleted_album.
+        self.assertEqual(self.delivery("folder").job.id, gone_a.id)
+        self.assertTrue(self.db.update(gone_a.id, "recoverable_failure", error="No such file"))
+        self.db.prioritize_folder(DESTINATION, gone_a.folder)
+        self.db.set_folder_paused(DESTINATION, gone_a.folder, True)
+        self.assertEqual(self.delivery("folder").reason, "folder_paused")
+
+        # Delete the entire folder from disk (saving bytes + mtime to test restoration later).
+        saved_bytes = Path(gone_b.path).read_bytes()
+        saved_stat = Path(gone_b.path).stat()
+        for path in (gone_a.path, gone_b.path):
+            Path(path).unlink()
+        Path(gone_a.folder).rmdir()
+
+        cancelled, affected = self.db.prune_missing(DESTINATION, [str(self.root)])
+        self.assertCountEqual(cancelled, [gone_a.id, gone_b.id])
+        self.assertIn(gone_a.folder, affected)
+        self.assertEqual(self.db.job(gone_a.id).state, "cancelled")
+        self.assertEqual(self.db.job(gone_b.id).state, "cancelled")
+        self.assertEqual(self.db.folder_status(DESTINATION, gone_a.folder), {})
+        self.assertEqual(self.db.folder_policy(DESTINATION, gone_a.folder, "priority"), (False, False, False))
+
+        # Sequential delivery immediately unlocks and advances to existing_album.
+        next_choice = self.delivery("folder")
+        self.assertIsNotNone(next_choice.job)
+        self.assertEqual(next_choice.job.id, kept.id)
+        self.finish(kept)
+
+        # If the deleted folder/file is restored with the exact same metadata, enqueue_jobs resurrects it.
+        Path(gone_b.folder).mkdir()
+        Path(gone_b.path).write_bytes(saved_bytes)
+        import os
+        os.utime(gone_b.path, ns=(saved_stat.st_atime_ns, saved_stat.st_mtime_ns))
+        resurrected = self.db.enqueue_jobs([gone_b.path], DESTINATION)
+        self.assertEqual([job.id for job in resurrected], [gone_b.id])
+        self.assertEqual(self.db.job(gone_b.id).state, "waiting")
+
+    def test_prune_missing_preserves_ambiguous_and_manual_cancellations(self):
+        uncertain, manual = self.add("vanished", "uncertain.jpg", "manual.jpg")
+        self.assertEqual(self.delivery("productive").job.id, uncertain.id)
+        self.assertTrue(self.db.update(uncertain.id, "ready"))
+        self.assertTrue(self.db.update(uncertain.id, "uploading"))
+        self.assertTrue(self.db.update(uncertain.id, "ambiguous"))
+        self.assertTrue(self.db.cancel_job(manual.id))
+        saved_bytes = Path(manual.path).read_bytes()
+        saved_stat = Path(manual.path).stat()
+        for path in (uncertain.path, manual.path):
+            Path(path).unlink()
+        Path(uncertain.folder).rmdir()
+
+        cancelled, _ = self.db.prune_missing(DESTINATION, [str(self.root)])
+        self.assertEqual(cancelled, ())
+        self.assertEqual(self.db.job(uncertain.id).state, "ambiguous")
+        self.assertEqual(self.db.job(manual.id).state, "cancelled")
+
+        # Manually cancelled files must never be resurrected if recreated with the same metadata.
+        Path(manual.folder).mkdir()
+        Path(manual.path).write_bytes(saved_bytes)
+        import os
+        os.utime(manual.path, ns=(saved_stat.st_atime_ns, saved_stat.st_mtime_ns))
+        self.assertEqual(self.db.enqueue_jobs([manual.path], DESTINATION), [])
+        self.assertEqual(self.db.job(manual.id).state, "cancelled")
