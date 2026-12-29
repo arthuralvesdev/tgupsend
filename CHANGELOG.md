@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.9.1
+
+- Include the top-level main folder name (`📁 <folder>`) above the filename in Telegram upload captions so the author/source folder is always visible even for nested subfolders.
+
 ## 3.9.0
 
 - Add a **Recheck folders** (`Reverificar pastas`) button in the desktop header and Folders tab to immediately prune deleted folders/files from the queue, release stale folder locks, and rescan monitored folders (works both while running and while stopped).
