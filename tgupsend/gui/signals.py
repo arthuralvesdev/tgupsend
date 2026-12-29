@@ -53,7 +53,7 @@ class EngineSignals(QObject):
     upload_started = Signal(str, str, str, object)  # path, filename, file_type, size_bytes
     upload_progress = Signal(str, str, object, object, float, int, str)  # path, filename, sent, total, speed_mb, pct, bar
     upload_finished = Signal(str, str, object)  # path, filename, size_bytes
-    upload_failed = Signal(str, str)  # path, filename
+    upload_failed = Signal(str, str, dict)  # path, filename, details
     flood_wait = Signal(int)  # wait_seconds
 
 
@@ -180,7 +180,7 @@ class QtEventBridge:
                     d.get("size_bytes", 0),
                 )
             elif t == EventType.UPLOAD_FAILED:
-                self.signals.upload_failed.emit(d.get("path", ""), d.get("filename", ""))
+                self.signals.upload_failed.emit(d.get("path", ""), d.get("filename", ""), d)
             elif t == EventType.FLOOD_WAIT:
                 self.signals.flood_wait.emit(d.get("seconds", 0))
             elif t == EventType.JOB_CHANGED:

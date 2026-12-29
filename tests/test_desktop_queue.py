@@ -124,3 +124,58 @@ class TestDesktopQueue(TestCase):
         self.assertEqual(db.job(job.id).state, "cancelled")
         self.assertTrue(self.window.btn_rescan.isEnabled())
         self.assertTrue(self.window.btn_folders_rescan.isEnabled())
+
+    def test_upload_finished_does_not_emit_tray_notification(self):
+        from unittest.mock import MagicMock
+
+        tray = MagicMock()
+        tray.isVisible.return_value = True
+        self.window.tray = tray
+        self.window.worker.signals.upload_finished.emit("/library/clip.mp4", "clip.mp4", 1024)
+        tray.notify.assert_not_called()
+
+    def test_upload_failed_shows_folder_diagnosis_reason_and_retry_timing(self):
+        from unittest.mock import MagicMock
+        from PySide6.QtWidgets import QSystemTrayIcon
+
+        tray = MagicMock()
+        tray.isVisible.return_value = True
+        self.window.tray = tray
+        emitter = self.window.worker.emitter
+        path = "/library/author_a/clip.mp4"
+        emitter.emit(EventType.UPLOAD_STARTED, path=path, filename="clip.mp4", file_type="video", size_bytes=2048)
+
+        with patch("tgupsend.gui.main_window.time", return_value=100):
+            emitter.emit(
+                EventType.UPLOAD_FAILED,
+                path=path,
+                filename="clip.mp4",
+                folder="author_a",
+                error="Connection reset",
+                next_attempt=145,
+                state="retry",
+                category="connection",
+            )
+        self.assertEqual(self.window.lbl_upload_context.text(), "Upload Failed — Retrying")
+        self.assertIn("Connection: Connection reset", self.window.lbl_upload_stats.text())
+        self.assertIn("Retrying in 0:45", self.window.lbl_upload_stats.text())
+        title, body, icon_type = tray.notify.call_args.args
+        self.assertEqual(title, "Upload Failed — Retrying")
+        self.assertIn("📁 author_a · clip.mp4", body)
+        self.assertIn("Connection: Connection reset", body)
+        self.assertIn("Retrying in 0:45", body)
+        self.assertEqual(icon_type, QSystemTrayIcon.Warning)
+
+        tray.notify.reset_mock()
+        emitter.emit(
+            EventType.UPLOAD_FAILED,
+            path=path,
+            filename="clip.mp4",
+            folder="author_a",
+            error="RPC outcome unknown",
+            state="ambiguous",
+            category="unconfirmed",
+        )
+        title, body, _ = tray.notify.call_args.args
+        self.assertEqual(title, "Upload Not Confirmed")
+        self.assertIn("Verify delivery in Error Center", body)

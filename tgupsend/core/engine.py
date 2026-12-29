@@ -1079,7 +1079,8 @@ class UploaderEngine:
         self._publish(job.id)
         if job.encoding != "pending":
             self.emitter.emit(EventType.UPLOAD_FAILED, path=job.path, filename=Path(job.path).name,
-                              error=error, next_attempt=due, state=state)
+                              folder=self._main_folder_name(job.path), error=error,
+                              next_attempt=due, state=state, category=category)
 
     def _reconcile(self, job: Job, message_id: int | None = None, *, manual: bool = False) -> None:
         result = "No matching receipt found. Delivery remains unconfirmed; nothing was resent."

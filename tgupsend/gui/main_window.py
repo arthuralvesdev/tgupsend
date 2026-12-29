@@ -57,7 +57,7 @@ from tgupsend.core.config import (
     save_config,
 )
 from tgupsend.core.db import BULK_RETRY_STATES, QUEUE_PAGE_SIZE, QUEUE_STATES
-from tgupsend.core.i18n import STRINGS, set_language, tr
+from tgupsend.core.i18n import STRINGS, get_diagnoses, set_language, tr
 from tgupsend.gui.health import HealthPanel
 from tgupsend.gui.history import HistoryPanel
 from tgupsend.gui.recovery import RecoveryPanel
@@ -1659,16 +1659,50 @@ class MainWindow(QMainWindow):
             self.lbl_upload_stats.setText(tr("main.upload.completed"))
         if not self._history_timer.isActive():
             self._history_timer.start()
-        if self.tray is not None and self.tray.isVisible():
-            self.tray.notify(tr("main.upload.complete_title"), tr("main.upload.complete_body", filename=filename))
 
-    @Slot(str, str)
-    def _on_upload_failed(self, path: str, filename: str) -> None:
+    @Slot(str, str, dict)
+    def _on_upload_failed(self, path: str, filename: str, details: dict) -> None:
+        state = details.get("state") or ""
+        category = details.get("category") or ""
+        folder = details.get("folder") or ""
+        error = redact_log_text(str(details.get("error") or "")).strip()
+        next_attempt = details.get("next_attempt")
+
+        if state == "ambiguous":
+            title = tr("main.upload.not_confirmed_title")
+        elif state == "retry":
+            title = tr("main.upload.retrying_title")
+        else:
+            title = tr("main.upload.failed_title")
+
+        diag = get_diagnoses().get(category) if category and category != "unknown" else None
+        label = diag[0] if diag else ""
+        if label and error:
+            reason = f"{label}: {error}"
+        elif error:
+            reason = error
+        elif label:
+            reason = label
+        else:
+            reason = tr("main.upload.not_confirmed_stats")
+
+        parts = [reason]
+        if state == "retry" and isinstance(next_attempt, (int, float)):
+            remaining = next_attempt - time()
+            if remaining > 0:
+                parts.append(tr("main.upload.retry_in", duration=_duration_text(remaining)))
+        elif state == "ambiguous":
+            parts.append(tr("main.upload.verify_hint"))
+        summary = " · ".join(parts)
+
         if path == self._upload_path:
-            self.lbl_upload_context.setText(tr("main.upload.needs_attention"))
-            self.lbl_upload_stats.setText(tr("main.upload.not_confirmed_stats"))
+            self.lbl_upload_context.setText(title)
+            self.lbl_upload_stats.setText(summary)
+        self._set_job_activity(path, summary)
+        header = f"📁 {folder} · {filename}" if folder else filename
+        self.status_bar.showMessage(f"{title} — {header}: {summary}", 8000)
         if self.tray is not None and self.tray.isVisible():
-            self.tray.notify(tr("main.upload.not_confirmed_title"), filename, QSystemTrayIcon.Warning)
+            self.tray.notify(title, f"{header}\n{summary}", QSystemTrayIcon.Warning)
 
     @Slot(str, str, float, float)
     def _on_compression_started(self, path: str, filename: str, size_mb: float, target_mb: float) -> None:
