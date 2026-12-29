@@ -364,17 +364,17 @@ def _run_process(
 
 @lru_cache(maxsize=4)
 def _frame_sync_args(ffmpeg: str) -> tuple[str, str]:
-    """Use the flag supported by this FFmpeg build (4.x through 9.x)."""
+    """Use the VFR frame-sync flag supported by this FFmpeg build (4.x through 9.x)."""
     try:
         result = subprocess.run(
             [ffmpeg, "-hide_banner", "-h", "full"], stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, timeout=10, check=False, env=_subprocess_env(), **SUBPROCESS_EXTRA,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return "-fps_mode", "passthrough"
+        return "-fps_mode", "vfr"
     if b"-fps_mode " in result.stdout or b"-vsync " not in result.stdout:
-        return "-fps_mode", "passthrough"
-    return "-vsync", "0"
+        return "-fps_mode", "vfr"
+    return "-vsync", "2"
 
 
 class VideoCompressor:

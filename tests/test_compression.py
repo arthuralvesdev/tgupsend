@@ -175,6 +175,38 @@ class TestCompression(unittest.TestCase):
         self.assertTrue(legacy.is_file())
         self.assertFalse(stale.exists())
 
+    def test_frame_sync_args_uses_vfr_for_modern_legacy_and_fallback_ffmpeg(self):
+        self.addCleanup(compressor._frame_sync_args.cache_clear)
+
+        compressor._frame_sync_args.cache_clear()
+        with patch.object(compressor.subprocess, "run", return_value=SimpleNamespace(stdout=b"  -fps_mode  set\n")):
+            self.assertEqual(compressor._frame_sync_args("ffmpeg-modern"), ("-fps_mode", "vfr"))
+
+        compressor._frame_sync_args.cache_clear()
+        with patch.object(compressor.subprocess, "run", return_value=SimpleNamespace(stdout=b"  -vsync  method\n")):
+            self.assertEqual(compressor._frame_sync_args("ffmpeg-legacy"), ("-vsync", "2"))
+
+        compressor._frame_sync_args.cache_clear()
+        with patch.object(compressor.subprocess, "run", side_effect=OSError("missing")):
+            self.assertEqual(compressor._frame_sync_args("ffmpeg-missing"), ("-fps_mode", "vfr"))
+
+    def test_video_args_and_decode_use_vfr_while_split_uses_cfr(self):
+        with patch.object(compressor, "_frame_sync_args", return_value=("-fps_mode", "vfr")):
+            normal_args, _ = VideoCompressor._video_args(None, 1000, "", split=False)
+            split_args, _ = VideoCompressor._video_args(None, 1000, "", split=True)
+            self.assertEqual(normal_args[normal_args.index("-fps_mode"):normal_args.index("-fps_mode") + 2], ["-fps_mode", "vfr"])
+            self.assertEqual(split_args[split_args.index("-fps_mode"):split_args.index("-fps_mode") + 2], ["-fps_mode", "cfr"])
+            captured = []
+            with patch.object(compressor, "_run_process", side_effect=lambda cmd, **_kw: captured.append(cmd) or ""):
+                VideoCompressor._decode(self.source, None, None)
+            self.assertEqual(captured[0][captured[0].index("-fps_mode"):captured[0].index("-fps_mode") + 2], ["-fps_mode", "vfr"])
+
+        with patch.object(compressor, "_frame_sync_args", return_value=("-vsync", "2")):
+            legacy_normal, _ = VideoCompressor._video_args(None, 1000, "", split=False)
+            legacy_split, _ = VideoCompressor._video_args(None, 1000, "", split=True)
+            self.assertEqual(legacy_normal[legacy_normal.index("-vsync"):legacy_normal.index("-vsync") + 2], ["-vsync", "2"])
+            self.assertEqual(legacy_split[legacy_split.index("-vsync"):legacy_split.index("-vsync") + 2], ["-vsync", "1"])
+
 
 class TestMediaProcesses(unittest.TestCase):
     def test_stop_interrupts_a_subprocess_that_writes_no_progress(self):
@@ -253,6 +285,26 @@ class TestMediaProcesses(unittest.TestCase):
         else:
             with self.assertRaisesRegex(CompressionError, "webp_anim demuxer"):
                 VideoCompressor.validate_image(str(animated))
+
+    @unittest.skipUnless(shutil.which(VideoCompressor.FFMPEG) and shutil.which(VideoCompressor.FFPROBE), "FFmpeg required")
+    def test_vfr_video_with_short_leading_frames_passes_strict_decode(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        listing = subprocess.run(
+            [VideoCompressor.FFMPEG, "-hide_banner", "-encoders"], capture_output=True, text=True, check=True, timeout=10,
+        ).stdout
+        if "libx264" not in listing:
+            self.skipTest("libx264 required")
+        source = root / "vfr.mp4"
+        expr = r"if(lt(N\,2)\,N*2655\,5310+(N-2)*3750)"
+        subprocess.run([
+            VideoCompressor.FFMPEG, "-y", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=24",
+            "-vf", f"settb=1/90000,setpts={expr}",
+            "-frames:v", "60", *compressor._frame_sync_args(VideoCompressor.FFMPEG),
+            "-enc_time_base", "1/90000", "-video_track_timescale", "90000",
+            "-c:v", "libx264", "-preset", "ultrafast", str(source),
+        ], check=True, capture_output=True, timeout=30)
+        self.assertTrue(VideoCompressor.validate_for_upload(str(source)))
 
     def _write_webp(self, target: Path, encoder: str, frames: int) -> None:
         available = subprocess.check_output([VideoCompressor.FFMPEG, "-v", "error", "-encoders"], timeout=10)
