@@ -730,6 +730,21 @@ class UploaderEngine:
                 self.emitter.emit(event_type, path=job.path, filename=Path(job.path).name, **data)
         return emit
 
+    def _main_folder_name(self, path: str) -> str:
+        matching = [root for root in self.watch_folders if _under(path, root)]
+        if matching:
+            root = max(matching, key=len)
+            rel = Path(os.path.relpath(path, root))
+            if len(rel.parts) > 1:
+                return rel.parts[0]
+            return Path(root).name
+        return Path(path).parent.name
+
+    def _caption(self, job: Job, caption_suffix: str = "") -> str:
+        filename = Path(job.path).name + caption_suffix
+        folder = self._main_folder_name(job.path)
+        return f"📁 {folder}\n{filename}" if folder else filename
+
     def _send(self, job: Job, path: str, kind: str, cancel: ThreadEvent, operation_id: str, before_commit,
               caption_suffix: str = "") -> int:
         size = os.path.getsize(path)
@@ -737,7 +752,7 @@ class UploaderEngine:
             raise FileIssue(f"File size {size} B exceeds the configured {self.max_bytes} B limit or is empty",
                             retry=False, category="limit")
         progress = self._progress(EventType.UPLOAD_PROGRESS, job)
-        plain_args = dict(caption=Path(job.path).name + caption_suffix, operation_id=operation_id,
+        plain_args = dict(caption=self._caption(job, caption_suffix), operation_id=operation_id,
                           before_commit=before_commit, stop_event=cancel)
 
         def on_progress(sent, total, speed, pct, bar):
