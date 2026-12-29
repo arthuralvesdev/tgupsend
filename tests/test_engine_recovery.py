@@ -802,3 +802,18 @@ class EngineRecoveryTests(unittest.TestCase):
         await_event(EventType.UPLOAD_FINISHED, path=final)
         engine.stop()
         self.assertEqual([call.args[0] for call in self.deliver.call_args_list], [first, final])
+
+    def test_upload_captions_include_main_folder_name(self):
+        nested = self.media("author_a/VIDS & PPVs/clip.png", pixel_png(60))
+        direct = self.media("author_b/photo.png", pixel_png(61))
+        root_file = self.media("standalone.png", pixel_png(62))
+        engine, await_event, _ = self.engine(upload_order="productive")
+        self.stage(engine, nested, direct, root_file)
+        for path in (nested, direct, root_file):
+            await_event(EventType.UPLOAD_FINISHED, path=path)
+        engine.stop()
+
+        captions = {call.args[0]: call.kwargs["caption"] for call in self.deliver.call_args_list}
+        self.assertEqual(captions[nested], "📁 author_a\nclip.png")
+        self.assertEqual(captions[direct], "📁 author_b\nphoto.png")
+        self.assertEqual(captions[root_file], f"📁 {self.watch.name}\nstandalone.png")
