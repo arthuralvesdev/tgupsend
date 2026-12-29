@@ -608,6 +608,22 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "pt_BR": "Envio Não Confirmado",
         "en": "Upload Not Confirmed",
     },
+    "main.upload.failed_title": {
+        "pt_BR": "Falha no Envio",
+        "en": "Upload Failed",
+    },
+    "main.upload.retrying_title": {
+        "pt_BR": "Falha no Envio — Tentando Novamente",
+        "en": "Upload Failed — Retrying",
+    },
+    "main.upload.retry_in": {
+        "pt_BR": "Nova tentativa em {duration}",
+        "en": "Retrying in {duration}",
+    },
+    "main.upload.verify_hint": {
+        "pt_BR": "Verifique a entrega na Central de Erros",
+        "en": "Verify delivery in Error Center",
+    },
     "main.comp.encoding": {"pt_BR": "Encodando", "en": "Encoding"},
     "main.comp.compressing": {"pt_BR": "Comprimindo", "en": "Compressing"},
     "main.comp.encoder_suffix": {"pt_BR": "{text} · Codificador: {encoder}", "en": "{text} · Encoder: {encoder}"},
