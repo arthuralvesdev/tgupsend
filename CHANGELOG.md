@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.9.2
+
+- Stop sending a desktop toast notification on every individual completed upload.
+- Improve upload failure messages in the Active Upload card, status bar, and warning notifications to show the main folder, filename, diagnosis category, error reason, and retry countdown or Error Center verification hint.
+
 ## 3.9.1
 
 - Include the top-level main folder name (`📁 <folder>`) above the filename in Telegram upload captions so the author/source folder is always visible even for nested subfolders.
