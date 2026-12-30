@@ -245,9 +245,9 @@ QStatusBar::item { border: none; }
 #studioCard[newFolder="true"] { border-color: $green; }
 QFrame#studioRescanBanner { background: $surface; border: 1px solid $divider; border-radius: 6px; }
 QFrame#studioRescanBanner QLabel { background: transparent; border: none; }
-QLabel#studioNewBadge { background: $badge; color: $green; border: 1px solid $green; border-radius: 4px; padding: 1px 6px; font-weight: 600; }
 #studioInset { background: $inset; border: 1px solid $divider; border-radius: 6px; }
 #studioCard QLabel, #studioInset QLabel { background: transparent; border: none; }
+#studioCard QLabel#studioNewBadge, QLabel#studioNewBadge { background: $badge; color: $green; border: 1px solid $green; border-radius: 4px; padding: 1px 6px; font-weight: 600; }
 QLabel#studioMark { background: $brand; border: 1px solid $brand_border; border-radius: 5px; }
 QLabel#studioStatus { background: $badge; border: 1px solid $divider; border-radius: 4px; padding: 4px 8px; font-weight: 600; }
 QLabel#studioBrand, QLabel#studioHeading, QLabel#studioTitle { font-weight: 600; }
@@ -282,6 +282,9 @@ QPlainTextEdit:focus, QLineEdit:focus, QAbstractSpinBox:focus, QComboBox:focus {
 QLineEdit:disabled, QAbstractSpinBox:disabled, QComboBox:disabled { background: $raised; color: $outline; }
 QComboBox { padding-right: 26px; }
 QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 22px; border: none; background: transparent; }
+QComboBox::down-arrow { width: 0; height: 0; border-left: 4px solid transparent; border-right: 4px solid transparent; border-top: 5px solid $muted; margin-right: 6px; }
+QComboBox::down-arrow:hover { border-top-color: $text; }
+QComboBox::down-arrow:disabled { border-top-color: $outline; }
 QCheckBox { spacing: 8px; color: $text; }
 QCheckBox:disabled { color: $outline; }
 QCheckBox::indicator { width: 15px; height: 15px; border: 1px solid $outline; border-radius: 4px; background: $inset; }
