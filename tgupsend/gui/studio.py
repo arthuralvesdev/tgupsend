@@ -3,35 +3,36 @@
 from functools import lru_cache
 from string import Template
 
-from PySide6.QtCore import QEvent, QPointF, QRect, Qt
-from PySide6.QtGui import QColor, QIcon, QIconEngine, QPainter, QPalette, QPen, QPixmap
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, Qt
+from PySide6.QtGui import QColor, QFontDatabase, QIcon, QIconEngine, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QLabel, QSizePolicy
 
 PRIMARY, GREEN, AMBER, CORAL, MUTED, OUTLINE = "primary", "green", "amber", "coral", "muted", "outline"
 _TONES = (PRIMARY, GREEN, AMBER, CORAL, MUTED, OUTLINE)
 
 _DARK = dict(
-    canvas="#121416", surface="#1a1c1e", inset="#0c0e10", raised="#1e2022",
-    control="#282a2c", hover="#333537", divider="#3e4850", grid="#30383e", badge="#202426",
-    text="#e2e2e5", muted="#bec8d2", outline="#88929b", primary="#89ceff",
-    green="#4edea3", amber="#ffb86e", coral="#ffb4ab", accent="#0ea5e9", encode="#00a572",
-    on_primary="#00344d", selection="#234359", brand="#183142", brand_border="#46677e",
-    danger="#432125", danger_hover="#690005",
+    canvas="#111316", surface="#181b20", inset="#0d0f12", raised="#1e2228",
+    control="#252a31", hover="#303640", divider="#2e3640", grid="#242b33", badge="#1c2026",
+    text="#e6e9ee", muted="#aeb8c4", outline="#7f8b98", primary="#7cc8ff",
+    green="#45d89c", amber="#ffb86e", coral="#ff9d96", accent="#0ea5e9", encode="#00a572",
+    on_primary="#002b40", selection="#203e54", brand="#152b3b", brand_border="#3c5c73",
+    danger="#3d1e22", danger_hover="#5c232a",
 )
 _COLORS = {
     "dark": _DARK,
     "dark_oled": _DARK | dict(
-        canvas="#000000", surface="#0e0e0e", inset="#070707", raised="#161616",
-        control="#202020", hover="#292929", divider="#353535", grid="#252525",
-        badge="#141414", brand="#101b22", brand_border="#354653",
+        canvas="#000000", surface="#0b0c0e", inset="#060708", raised="#141619",
+        control="#1e2126", hover="#282c33", divider="#262b30", grid="#1b1f24",
+        badge="#121417", text="#eef0f3", muted="#b5bec9", outline="#828d99",
+        brand="#0e1e2b", brand_border="#2f4a5e",
     ),
     "light": dict(
-        canvas="#f4f6f8", surface="#ffffff", inset="#f8fafc", raised="#edf1f5",
-        control="#e8edf2", hover="#dbe5ed", divider="#a2b0bd", grid="#dce3e9", badge="#e8edf2",
-        text="#1b242c", muted="#465767", outline="#526170", primary="#005e8c",
-        green="#006544", amber="#854600", coral="#a52229", accent="#006c9c", encode="#008057",
-        on_primary="#ffffff", selection="#d4e9f6", brand="#e2f2fc", brand_border="#90acbc",
-        danger="#fce7e7", danger_hover="#f8d2d2",
+        canvas="#f3f5f8", surface="#ffffff", inset="#f7f9fb", raised="#edf1f5",
+        control="#e8edf2", hover="#dce4ec", divider="#d0d8e0", grid="#e2e8ee", badge="#edf1f5",
+        text="#16202a", muted="#4a5b6c", outline="#607080", primary="#005e8c",
+        green="#006644", amber="#8a4b00", coral="#b3262e", accent="#006c9c", encode="#008057",
+        on_primary="#ffffff", selection="#d4e9f6", brand="#e4f3fc", brand_border="#8fb4cc",
+        danger="#fce8e8", danger_hover="#f7d4d4",
     ),
 }
 
@@ -40,13 +41,17 @@ def theme_color(role):
     return QColor(_COLORS[QApplication.instance().property("studioTheme") or "dark"][role])
 
 
+def set_dynamic_property(widget, name, value):
+    if widget.property(name) != value:
+        widget.setProperty(name, value)
+        style = widget.style()
+        style.unpolish(widget)
+        style.polish(widget)
+        widget.update()
+
+
 def set_tone(label, role):
-    if label.property("tone") != role:
-        label.setProperty("tone", role)
-        style = label.style()
-        style.unpolish(label)
-        style.polish(label)
-        label.update()
+    set_dynamic_property(label, "tone", role)
 
 
 class ElidedLabel(QLabel):
@@ -126,7 +131,7 @@ class IconLabel(QLabel):
         painter.end()
 
 
-@lru_cache(maxsize=96)
+@lru_cache(maxsize=128)
 def _icon_pixmap(kind, color):
     lines = {
         "send": [[(3, 3), (17, 10), (3, 17), (6, 10), (3, 3)], [(6, 10), (17, 10)]],
@@ -139,17 +144,25 @@ def _icon_pixmap(kind, color):
         "history": [[(3, 9), (3, 4), (3, 9), (7, 9)], [(4, 6), (8, 3), (13, 3), (17, 7), (17, 13), (13, 17), (7, 17), (4, 14)], [(10, 6), (10, 10), (13, 12)]],
         "info": [[(10, 8), (10, 14)], [(10, 5), (10, 5.2)]],
         "check": [[(5, 10), (8, 13), (15, 7)]],
+        "refresh": [[(13.5, 4.2), (16.8, 4.4), (16.4, 7.8)]],
+        "play": [[(6.5, 4.5), (15.8, 10), (6.5, 15.5), (6.5, 4.5)]],
+        "pause": [[(6.5, 4.5), (6.5, 15.5)], [(13.5, 4.5), (13.5, 15.5)]],
+        "stop": [[(5.5, 5.5), (14.5, 5.5), (14.5, 14.5), (5.5, 14.5), (5.5, 5.5)]],
+        "alert": [[(10, 3.2), (17.2, 16), (2.8, 16), (10, 3.2)], [(10, 7.8), (10, 11.4)], [(10, 13.8), (10, 14)]],
     }[kind]
     pix = QPixmap(40, 40)
     pix.setDevicePixelRatio(2)
     pix.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pix)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setPen(QPen(QColor(color), 1.45, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    stroke_width = 1.8 if kind == "pause" else 1.5
+    painter.setPen(QPen(QColor(color), stroke_width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
     if kind in {"info", "check"}:
         painter.drawEllipse(2, 2, 16, 16)
     if kind == "settings":
         painter.drawEllipse(7, 7, 6, 6)
+    if kind == "refresh":
+        painter.drawArc(QRectF(3.5, 3.5, 13.0, 13.0), 40 * 16, 285 * 16)
     for line in lines:
         for a, b in zip(line, line[1:]):
             painter.drawLine(QPointF(*a), QPointF(*b))
@@ -164,6 +177,17 @@ def ui_font(size=12):
         font.setPointSizeF(font.pointSizeF() * size / 13)
     else:
         font.setPixelSize(max(1, round(font.pixelSize() * size / 13)))
+    return font
+
+
+def ui_mono_font(size=11):
+    """Return a platform monospace font scaled to the Studio type scale."""
+    font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+    base = ui_font(size)
+    if base.pointSizeF() > 0:
+        font.setPointSizeF(base.pointSizeF())
+    else:
+        font.setPixelSize(base.pixelSize())
     return font
 
 
@@ -198,6 +222,7 @@ def apply_theme(app, theme="dark"):
     tones = "\n".join(
         f'QLabel[tone="{tone}"], QLabel#studioMuted[tone="{tone}"] {{ color: {colors[tone]}; }}'
         f'QLabel#studioStatus[tone="{tone}"] {{ color: {colors[tone]}; border-color: {colors[tone]}; }}'
+        f'QFrame#studioRescanBanner[tone="{tone}"] {{ border-color: {colors[tone]}; }}'
         for tone in _TONES
     )
     app.setStyleSheet(_STYLES.substitute(colors) + tones + f"""
@@ -206,6 +231,7 @@ QLabel#studioHeading {{ font-size: {_font_size(22)}; }}
 QLabel#studioTitle {{ font-size: {_font_size(14)}; }}
 QLabel#studioMuted {{ font-size: {_font_size(12)}; }}
 QLabel#studioLabel, QHeaderView::section {{ font-size: {_font_size(11)}; }}
+QLabel#studioNewBadge {{ font-size: {_font_size(10)}; }}
 """)
 
 
@@ -216,6 +242,10 @@ QFrame#studioHeader { border-bottom: 1px solid $divider; }
 QStatusBar { border-top: 1px solid $divider; padding: 4px 16px; }
 QStatusBar::item { border: none; }
 #studioCard { background: $surface; border: 1px solid $divider; border-radius: 6px; }
+#studioCard[newFolder="true"] { border-color: $green; }
+QFrame#studioRescanBanner { background: $surface; border: 1px solid $divider; border-radius: 6px; }
+QFrame#studioRescanBanner QLabel { background: transparent; border: none; }
+QLabel#studioNewBadge { background: $badge; color: $green; border: 1px solid $green; border-radius: 4px; padding: 1px 6px; font-weight: 600; }
 #studioInset { background: $inset; border: 1px solid $divider; border-radius: 6px; }
 #studioCard QLabel, #studioInset QLabel { background: transparent; border: none; }
 QLabel#studioMark { background: $brand; border: 1px solid $brand_border; border-radius: 5px; }
@@ -234,6 +264,7 @@ QPushButton[danger="true"]:enabled:hover { background: $danger_hover; }
 QPushButton:focus, QPushButton[primary="true"]:focus { border: 1px solid $primary; }
 QPushButton[primary="true"]:focus { border-color: $on_primary; }
 QPushButton:disabled, QPushButton[primary="true"]:disabled { background: $raised; color: $outline; border-color: $divider; }
+QPushButton[rescanning="true"]:disabled { background: $brand; color: $primary; border-color: $primary; }
 QTabWidget::pane { border: none; border-top: 1px solid $divider; }
 QTabBar::tab { background: $canvas; color: $muted; border-bottom: 2px solid transparent; padding: 8px 15px; }
 QTabBar::tab:hover { color: $text; }
@@ -249,6 +280,16 @@ QProgressBar#studioEncodeProgress::chunk { background: $encode; }
 QPlainTextEdit, QLineEdit, QAbstractSpinBox, QComboBox { background: $inset; border: 1px solid $divider; border-radius: 6px; padding: 6px 9px; selection-background-color: $selection; selection-color: $text; }
 QPlainTextEdit:focus, QLineEdit:focus, QAbstractSpinBox:focus, QComboBox:focus { border-color: $primary; }
 QLineEdit:disabled, QAbstractSpinBox:disabled, QComboBox:disabled { background: $raised; color: $outline; }
+QComboBox { padding-right: 26px; }
+QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 22px; border: none; background: transparent; }
+QCheckBox { spacing: 8px; color: $text; }
+QCheckBox:disabled { color: $outline; }
+QCheckBox::indicator { width: 15px; height: 15px; border: 1px solid $outline; border-radius: 4px; background: $inset; }
+QCheckBox::indicator:hover { border-color: $primary; }
+QCheckBox::indicator:checked { background: $primary; border: 2px solid $surface; }
+QCheckBox::indicator:disabled { background: $raised; border-color: $divider; }
+QFrame#studioMetricStrip { background: $surface; border: 1px solid $divider; border-radius: 6px; }
+QFrame#studioMetricStrip QLabel { background: transparent; border: none; }
 QPlainTextEdit#studioJobActivity { border: none; padding: 0; }
 QComboBox QAbstractItemView, QMenu { background: $raised; }
 QMenu::item:selected { background: $selection; color: $text; }
