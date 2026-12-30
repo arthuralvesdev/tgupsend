@@ -200,6 +200,7 @@ class LibraryPreviewDialog(QDialog):
         footer.addStretch()
         self._cancel = self._button(footer, _tr("cancel"), self.reject)
         self._apply = self._button(footer, _tr("apply"), self.accept)
+        self._apply.setProperty("primary", True)
         layout.addLayout(footer)
         self._label(layout, _tr("limits"))
 
@@ -222,6 +223,7 @@ class LibraryPreviewDialog(QDialog):
     @staticmethod
     def _button(layout: QHBoxLayout, text: str, callback) -> QPushButton:
         button = QPushButton(text)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
         button.setAutoDefault(False)
         button.clicked.connect(callback)
         layout.addWidget(button)

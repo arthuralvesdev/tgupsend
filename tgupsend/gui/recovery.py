@@ -5,7 +5,7 @@ from datetime import datetime
 from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, Qt, QTimer, Slot
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QGridLayout, QHeaderView, QHBoxLayout,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QFrame, QHeaderView, QHBoxLayout,
     QInputDialog, QLabel, QMessageBox, QPlainTextEdit, QPushButton, QStyledItemDelegate, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 from tgupsend.core.config import redact_log_text
 from tgupsend.core.db import QUEUE_PAGE_SIZE
 from tgupsend.core.i18n import get_diagnoses, tr
-from tgupsend.gui.studio import AMBER, CORAL, GREEN, set_tone, theme_color
+from tgupsend.gui.studio import AMBER, CORAL, GREEN, MUTED, PRIMARY, icon, set_tone, theme_color, ui_mono_font
 
 _ACTION_KEYS = ("retry", "reencode", "reprocess", "ignore", "reconcile")
 _STATUS_TONE = {"retry": AMBER, "recoverable_failure": AMBER, "permanent_failure": CORAL,
@@ -67,14 +67,18 @@ class RecoveryPanel(QWidget):
         self._timer.timeout.connect(self._read)
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 12, 0, 0)
+        layout.setSpacing(10)
         self.summary = QLabel(tr("recovery.title"))
         self.summary.setObjectName("studioTitle")
         layout.addWidget(self.summary)
         filter_row = QHBoxLayout()
+        filter_row.setSpacing(10)
         self.category = QComboBox()
         self.category.addItem(tr("recovery.all_categories"), "")
         self.archive = QCheckBox()
         self.select_all = QPushButton()
+        self.select_all.setCursor(Qt.PointingHandCursor)
         filter_row.addWidget(self.category, 1)
         filter_row.addWidget(self.archive)
         filter_row.addWidget(self.select_all)
@@ -85,40 +89,65 @@ class RecoveryPanel(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setShowGrid(False)
         self.table.setWordWrap(False)
         self.table.setMinimumHeight(150)
         self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(max(38, self.table.fontMetrics().height() + 12))
+        self.table.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         for index, width in enumerate((180, 90, 155, 180, 155), 1):
             self.table.setColumnWidth(index, width)
         layout.addWidget(self.table, 1)
         paging = QHBoxLayout()
         self.previous = QPushButton()
+        self.previous.setCursor(Qt.PointingHandCursor)
         self.next = QPushButton()
+        self.next.setCursor(Qt.PointingHandCursor)
         self.page = QLabel()
+        self.page.setObjectName("studioMuted")
         paging.addWidget(self.previous)
         paging.addWidget(self.next)
         paging.addWidget(self.page)
         paging.addStretch()
         layout.addLayout(paging)
 
-        self.detail = QPlainTextEdit(readOnly=True)
-        self.detail.setMinimumHeight(125)
-        actions = QGridLayout()
+        detail_card = QFrame()
+        detail_card.setObjectName("studioCard")
+        detail_layout = QVBoxLayout(detail_card)
+        detail_layout.setContentsMargins(12, 10, 12, 10)
+        detail_layout.setSpacing(8)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
         self.buttons = {}
-        for index, action in enumerate(_ACTION_KEYS):
+        for action in _ACTION_KEYS:
             button = QPushButton()
+            button.setCursor(Qt.PointingHandCursor)
+            if action == "retry":
+                button.setProperty("primary", True)
+                button.setIcon(icon("refresh", "on_primary"))
+            elif action == "ignore":
+                button.setProperty("danger", True)
             button.clicked.connect(lambda _, selected=action: self._recover(selected))
             self.buttons[action] = button
-            actions.addWidget(button, *divmod(index, 3))
-        layout.addLayout(actions)
+        for action in ("retry", "reencode", "reprocess", "reconcile"):
+            actions.addWidget(self.buttons[action])
+        actions.addStretch()
         self.copy = QPushButton()
+        self.copy.setCursor(Qt.PointingHandCursor)
         self.copy.clicked.connect(lambda: QApplication.clipboard().setText(self.detail.toPlainText()))
-        actions.addWidget(self.copy, 1, 2)
+        actions.addWidget(self.copy)
+        actions.addWidget(self.buttons["ignore"])
+        detail_layout.addLayout(actions)
         self.feedback = QLabel()
         self.feedback.setWordWrap(True)
-        layout.addWidget(self.feedback)
-        layout.addWidget(self.detail, 1)
+        self.feedback.setVisible(False)
+        detail_layout.addWidget(self.feedback)
+        self.detail = QPlainTextEdit(readOnly=True)
+        self.detail.setFont(ui_mono_font(11))
+        self.detail.setMinimumHeight(115)
+        detail_layout.addWidget(self.detail, 1)
+        layout.addWidget(detail_card, 1)
 
         self.category.currentIndexChanged.connect(self._filter)
         self.archive.toggled.connect(self._filter)
@@ -229,6 +258,8 @@ class RecoveryPanel(QWidget):
             return
         if error:
             self.feedback.setText(error)
+            self.feedback.setVisible(True)
+            set_tone(self.feedback, CORAL)
             return
         if self._offset and self._offset >= total:
             self._offset = max(0, (total - 1) // QUEUE_PAGE_SIZE * QUEUE_PAGE_SIZE)
@@ -340,6 +371,7 @@ class RecoveryPanel(QWidget):
     def _finished(self, applied, requested, error):
         self._working = False
         self.feedback.setText(error or tr("recovery.action_recorded", applied=applied, requested=requested))
+        self.feedback.setVisible(True)
         set_tone(self.feedback, CORAL if error else GREEN if applied == requested else AMBER)
         self._controls()
         self._selection()

@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 
 from tgupsend.core.db import destination_key
 from tgupsend.core.i18n import tr
+from tgupsend.gui.studio import PRIMARY, icon
 
 
 HISTORY_PAGE_SIZE = 100
@@ -175,19 +176,30 @@ class HistoryPanel(QWidget):
         for column, width in ((0, 171), (1, 210), (3, 155), (4, 117)):
             self.table.setColumnWidth(column, width)
         self.refresh_button = QPushButton(tr("common.refresh"))
+        self.refresh_button.setIcon(icon("refresh", PRIMARY))
         self.clear_button = QPushButton(tr("history.clear_button"))
+        self.clear_button.setProperty("danger", True)
         self.previous_button = QPushButton(tr("common.previous"))
         self.next_button = QPushButton(tr("common.next"))
+        for button in (self.refresh_button, self.clear_button, self.previous_button, self.next_button):
+            button.setCursor(Qt.PointingHandCursor)
         self.previous_button.setEnabled(False)
         self.next_button.setEnabled(False)
         self.count_label = QLabel(tr("history.count_zero"))
+        self.count_label.setObjectName("studioMuted")
         filters = QHBoxLayout()
+        filters.setSpacing(8)
         for widget in (self.search, self.folder, self.from_date, self.to_date):
             filters.addWidget(widget)
         actions = QHBoxLayout()
-        for widget in (self.refresh_button, self.clear_button, self.previous_button, self.next_button, self.count_label):
+        actions.setSpacing(8)
+        for widget in (self.refresh_button, self.previous_button, self.next_button, self.count_label):
             actions.addWidget(widget)
+        actions.addStretch()
+        actions.addWidget(self.clear_button)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 12, 0, 0)
+        layout.setSpacing(10)
         layout.addLayout(filters)
         layout.addLayout(actions)
         layout.addWidget(self.table)

@@ -266,6 +266,8 @@ class MainWindow(QMainWindow):
             size=16,
             parent=self,
         )
+        self._upload_bar_animator = ProgressAnimator(self.bar_upload, parent=self)
+        self._compression_bar_animator = ProgressAnimator(self.bar_compression, parent=self)
         self._connect_signals()
         self._history_timer = QTimer(self)
         self._history_timer.setSingleShot(True)
@@ -326,13 +328,17 @@ class MainWindow(QMainWindow):
         self._header_layout.addLayout(brand_row)
 
         controls = QHBoxLayout()
-        self.btn_start = self._button(tr("main.btn.start"), self._on_start_clicked, QStyle.SP_MediaPlay, primary=True)
+        controls.setSpacing(6)
+        self.btn_start = self._button(tr("main.btn.start"), self._on_start_clicked, primary=True)
+        self.btn_start.setIcon(icon("play", "on_primary"))
         self.btn_preview = self._button(tr("main.btn.preview"), self._on_preview_clicked)
         self.btn_rescan = self._button(tr("main.btn.rescan"), self._on_rescan_clicked)
         self.btn_rescan.setIcon(self._rescan_icon())
         self.btn_rescan.setToolTip(tr("main.btn.rescan_tip"))
-        self.btn_pause = self._button(tr("main.btn.pause"), self._on_pause_clicked, QStyle.SP_MediaPause)
-        self.btn_stop = self._button(tr("main.btn.stop"), self._on_stop_clicked, QStyle.SP_MediaStop, danger=True)
+        self.btn_pause = self._button(tr("main.btn.pause"), self._on_pause_clicked)
+        self.btn_pause.setIcon(icon("pause", MUTED))
+        self.btn_stop = self._button(tr("main.btn.stop"), self._on_stop_clicked, danger=True)
+        self.btn_stop.setIcon(icon("stop", CORAL))
         self.btn_settings = self._button(tr("main.btn.settings"), self._on_settings_clicked)
         self.btn_settings.setIcon(icon("settings", MUTED))
         for button in (self.btn_start, self.btn_preview, self.btn_rescan, self.btn_pause, self.btn_stop, self.btn_settings):
@@ -342,10 +348,10 @@ class MainWindow(QMainWindow):
 
         workspace = QWidget()
         root = QVBoxLayout(workspace)
-        root.setContentsMargins(20, 16, 20, 16)
-        root.setSpacing(16)
+        root.setContentsMargins(16, 12, 16, 12)
+        root.setSpacing(10)
         self._pipeline_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight)
-        self._pipeline_layout.setSpacing(16)
+        self._pipeline_layout.setSpacing(12)
         (self.box_upload, self.lbl_upload_file, self.bar_upload, self.lbl_upload_stats,
          self.lbl_upload_metric, self.lbl_upload_context) = self._telemetry_card(
             tr("main.card.upload_title"), "upload", PRIMARY, tr("main.card.upload_empty"),
@@ -359,11 +365,14 @@ class MainWindow(QMainWindow):
         self._pipeline_layout.addWidget(self.box_compression, 1)
         root.addLayout(self._pipeline_layout)
 
-        delivery = QFrame()
-        delivery.setObjectName("studioCard")
-        delivery_row = QHBoxLayout(delivery)
-        delivery_row.setContentsMargins(12, 8, 12, 8)
-        delivery_row.addWidget(_symbol("send", PRIMARY))
+        ops_strip = QFrame()
+        ops_strip.setObjectName("studioCard")
+        ops_layout = QVBoxLayout(ops_strip)
+        ops_layout.setContentsMargins(12, 6, 12, 6)
+        ops_layout.setSpacing(6)
+        delivery_row = QHBoxLayout()
+        delivery_row.setSpacing(8)
+        delivery_row.addWidget(_symbol("send", PRIMARY, 16))
         self.lbl_delivery = ElidedLabel()
         delivery_row.addWidget(self.lbl_delivery, 1)
         self.combo_upload_order = QComboBox()
@@ -375,20 +384,24 @@ class MainWindow(QMainWindow):
         self._render_upload_order_choices()
         self.combo_upload_order.activated.connect(self._on_upload_order_activated)
         delivery_row.addWidget(self.combo_upload_order)
-        root.addWidget(delivery)
+        ops_layout.addLayout(delivery_row)
         self._refresh_delivery_status()
 
-        readiness = QFrame()
-        readiness.setObjectName("studioCard")
-        strip = QHBoxLayout(readiness)
-        strip.setContentsMargins(12, 8, 12, 8)
-        strip.addWidget(_symbol("check", GREEN))
+        ops_divider = QFrame()
+        ops_divider.setObjectName("studioDivider")
+        ops_divider.setFixedHeight(1)
+        ops_layout.addWidget(ops_divider)
+
+        strip = QHBoxLayout()
+        strip.setSpacing(8)
+        strip.addWidget(_symbol("check", GREEN, 16))
         self.lbl_readiness = ElidedLabel(tr("main.readiness.idle"))
         strip.addWidget(self.lbl_readiness, 1)
         self.lbl_queue_total = _label(tr("main.queue_total", count=0, noun=tr("main.job_plural")), "studioMuted")
         self.lbl_queue_total.setFont(ui_font(11))
         strip.addWidget(self.lbl_queue_total)
-        root.addWidget(readiness)
+        ops_layout.addLayout(strip)
+        root.addWidget(ops_strip)
 
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(False)
@@ -419,7 +432,7 @@ class MainWindow(QMainWindow):
         self.health_panel.request_refresh.connect(self._refresh_health)
         self.tabs.addTab(self.health_panel, icon("info", MUTED), tr("main.tab.health"))
         self.recovery_panel = RecoveryPanel(self.worker)
-        self.tabs.addTab(self.recovery_panel, icon("info", AMBER), tr("recovery.title"))
+        self.tabs.addTab(self.recovery_panel, icon("alert", AMBER), tr("recovery.title"))
 
         body = QScrollArea()
         body.setWidgetResizable(True)
@@ -466,8 +479,8 @@ class MainWindow(QMainWindow):
         view = QFrame()
         view.setObjectName("studioCard")
         layout = QVBoxLayout(view)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(8)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(6)
         header = QHBoxLayout()
         header.addWidget(_symbol(symbol, accent, 20))
         title_label = _label(title, "studioTitle")
@@ -550,14 +563,24 @@ class MainWindow(QMainWindow):
         self.lbl_queue_progress = _label("", "studioMuted")
         self.lbl_queue_bytes = _label("", "studioMuted")
         self.lbl_queue_eta = _label("", "studioMuted")
-        layout.addWidget(self.lbl_encoding_queue)
-        layout.addWidget(self.lbl_upload_queue)
-        layout.addWidget(self.lbl_queue_progress)
-        layout.addWidget(self.lbl_queue_bytes)
-        layout.addWidget(self.lbl_queue_eta)
+        metrics_strip = QFrame()
+        metrics_strip.setObjectName("studioMetricStrip")
+        metrics_grid = QGridLayout(metrics_strip)
+        metrics_grid.setContentsMargins(10, 6, 10, 6)
+        metrics_grid.setHorizontalSpacing(16)
+        metrics_grid.setVerticalSpacing(4)
+        metrics_grid.addWidget(self.lbl_queue_progress, 0, 0)
+        metrics_grid.addWidget(self.lbl_queue_bytes, 0, 1)
+        metrics_grid.addWidget(self.lbl_queue_eta, 0, 2)
+        metrics_grid.addWidget(self.lbl_encoding_queue, 1, 0)
+        metrics_grid.addWidget(self.lbl_upload_queue, 1, 1, 1, 2)
+        for col in range(3):
+            metrics_grid.setColumnStretch(col, 1)
         for label in (self.lbl_encoding_queue, self.lbl_upload_queue, self.lbl_queue_progress,
                       self.lbl_queue_bytes, self.lbl_queue_eta):
+            label.setFont(ui_font(11))
             label.setWordWrap(True)
+        layout.addWidget(metrics_strip)
         self.table_jobs = self._table([tr(f"main.queue.col.{column}") for column in _QUEUE_COLUMNS])
         self.table_jobs.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table_jobs.setMinimumHeight(166)
@@ -635,9 +658,11 @@ class MainWindow(QMainWindow):
         panel.addWidget(inset)
 
         actions = QHBoxLayout()
-        self.btn_job_pause = self._button(tr("main.job.pause"), self._toggle_job_pause, QStyle.SP_MediaPause)
+        self.btn_job_pause = self._button(tr("main.job.pause"), self._toggle_job_pause)
+        self.btn_job_pause.setIcon(icon("pause", MUTED))
         self.btn_job_cancel = self._button(tr("main.job.cancel"), lambda: self._submit_job_control("cancel"), danger=True)
-        self.btn_job_retry = self._button(tr("main.job.retry"), lambda: self._submit_job_control("retry"), QStyle.SP_BrowserReload)
+        self.btn_job_retry = self._button(tr("main.job.retry"), lambda: self._submit_job_control("retry"))
+        self.btn_job_retry.setIcon(icon("refresh", PRIMARY))
         self.btn_job_priority = QPushButton(tr("main.job.priority"))
         self.btn_job_priority.setCursor(Qt.PointingHandCursor)
         priority_menu = QMenu(self.btn_job_priority)
@@ -1253,6 +1278,7 @@ class MainWindow(QMainWindow):
         self.combo_upload_order.setEnabled(available)
         self.btn_pause.setEnabled(available and self._running)
         self.btn_pause.setText(tr("main.btn.resume") if self._paused else tr("main.btn.pause"))
+        self.btn_pause.setIcon(icon("play", PRIMARY) if self._paused else icon("pause", MUTED))
         self.btn_stop.setEnabled(available and self._running)
         self.btn_settings.setEnabled(available)
         self.btn_refresh_hist.setEnabled(available and not self._history_pending)
@@ -1296,10 +1322,10 @@ class MainWindow(QMainWindow):
         self._upload_path = self._compression_path = self._readiness_path = ""
         self.lbl_upload_file.setText(tr("main.card.upload_empty"))
         self.lbl_upload_stats.setText(_status_text("idle"))
-        self.bar_upload.setValue(0)
+        self._upload_bar_animator.set_value(0)
         self.lbl_comp_file.setText(tr("main.card.comp_empty"))
         self.lbl_comp_stats.setText(_status_text("idle"))
-        self.bar_compression.setValue(0)
+        self._compression_bar_animator.set_value(0)
         for label in (self.lbl_upload_metric, self.lbl_upload_context, self.lbl_comp_metric, self.lbl_comp_context):
             label.clear()
         self.lbl_readiness.setText(tr("main.readiness.idle"))
@@ -1839,7 +1865,7 @@ class MainWindow(QMainWindow):
         self.lbl_upload_file.setText(filename)
         self.lbl_upload_context.setText(tr("main.upload.preparing"))
         self.lbl_upload_metric.setText(f"{_size_text(0)} / {_size_text(size)}")
-        self.bar_upload.setValue(0)
+        self._upload_bar_animator.set_value(0)
         text = tr("main.upload.starting", ftype=ftype)
         self.lbl_upload_stats.setText(text)
         self._set_job_activity(path, text)
@@ -1854,7 +1880,7 @@ class MainWindow(QMainWindow):
         if eta is not None:
             text += f" · ETA {eta}"
         if path == self._upload_path:
-            self.bar_upload.setValue(pct)
+            self._upload_bar_animator.set_value(pct)
             self.lbl_upload_metric.setText(transfer)
             self.lbl_upload_context.setText(tr("main.upload.transferring"))
             self.lbl_upload_stats.setText(text)
@@ -1863,7 +1889,7 @@ class MainWindow(QMainWindow):
     @Slot(str, str, object)
     def _on_upload_finished(self, path: str, filename: str, size: int) -> None:
         if path == self._upload_path:
-            self.bar_upload.setValue(100)
+            self._upload_bar_animator.set_value(100)
             self.lbl_upload_metric.setText(_size_text(size))
             self.lbl_upload_context.setText(tr("main.upload.confirmed"))
             self.lbl_upload_stats.setText(tr("main.upload.completed"))
@@ -1921,7 +1947,7 @@ class MainWindow(QMainWindow):
         self.lbl_comp_file.setText(filename)
         self.lbl_comp_metric.setText(f"{size_mb:.0f} → {target_mb:.0f} MiB")
         self.lbl_comp_context.setText(tr("main.comp.encoding"))
-        self.bar_compression.setValue(0)
+        self._compression_bar_animator.set_value(0)
         self._set_compression_stats(tr("main.comp.compressing"))
 
     @Slot(str, str)
@@ -1943,13 +1969,13 @@ class MainWindow(QMainWindow):
         self, path: str, filename: str, pct: int, speed: str, eta: str, bar: str
     ) -> None:
         if path == self._compression_path:
-            self.bar_compression.setValue(pct)
+            self._compression_bar_animator.set_value(pct)
             self._set_compression_stats(f"{speed.removesuffix('x')}x {eta}".strip() if speed else eta or tr("main.comp.compressing"))
 
     @Slot(str, str, str, float)
     def _on_compression_finished(self, path: str, filename: str, comp_path: str, final_mb: float) -> None:
         if path == self._compression_path:
-            self.bar_compression.setValue(100)
+            self._compression_bar_animator.set_value(100)
             self.lbl_comp_context.setText(tr("main.comp.finished"))
             self._set_compression_stats(tr("main.comp.finished_stats", mb=final_mb))
 
@@ -2113,6 +2139,8 @@ class MainWindow(QMainWindow):
         if not self._closing:
             self._closing = True
             self._set_rescan_pending(False)
+            self._upload_bar_animator.stop()
+            self._compression_bar_animator.stop()
             self._history_timer.stop()
             self._queue_timer.stop()
             self._health_timer.stop()
