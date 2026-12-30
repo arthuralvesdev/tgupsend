@@ -150,7 +150,9 @@ class RotatingIconController(QObject):
     def _apply_pixmap(self, pixmap: QPixmap) -> None:
         if pixmap.isNull():
             return
-        rotated = QIcon(pixmap)
+        rotated = QIcon()
+        rotated.addPixmap(pixmap, QIcon.Mode.Normal)
+        rotated.addPixmap(pixmap, QIcon.Mode.Disabled)
         for target in self._targets:
             if isinstance(target, QAbstractButton):
                 target.setIcon(rotated)
