@@ -42,18 +42,86 @@ class QueueSchedulerTests(unittest.TestCase):
         self.finish(first)
         self.assertTrue(self.db.set_job_priority(DESTINATION, other.id, 10))
         self.db = SentFilesDB(self.db.db_file)
+        # Direct files in the active folder go before compression items even when discovered later.
+        self.assertEqual(self.delivery("folder").job.id, later.id)
+        self.finish(later)
         waiting = self.delivery("folder")
         self.assertEqual((waiting.reason, waiting.path), ("encoding", video.path))
-        claim = self.db.claim(DESTINATION, encoding=True)
+        claim = self.db.claim(DESTINATION, encoding=True, mode="folder")
         self.assertEqual(claim.id, video.id)
         self.assertTrue(self.db.set_parts(video.id, [(video.path, video.size)]))
         self.assertEqual(self.delivery("folder").job.id, video.id)
         self.assertTrue(self.db.update(video.id, "ready"))
         self.assertTrue(self.db.start_part(video.id, 0))
         self.assertTrue(self.db.confirm_part(video.id, 0, 15))
-        self.assertEqual(self.delivery("folder").job.id, later.id)
-        self.finish(later)
         self.assertEqual(self.delivery("folder").job.id, other.id)
+
+    def test_strict_folder_sends_direct_first_compression_last_and_isolates_encoding(self):
+        # Folder A has a compression video enqueued BEFORE direct photos; Folder B has both direct and video.
+        vid_a, photo_a1, photo_a2 = self.add("a", "01_big.mp4", "02_img.jpg", "03_img.jpg")
+        photo_b, vid_b = self.add("b", "01_b.jpg", "02_b.mp4")
+
+        # Parallel encoding inside active folder A is allowed while direct files of A are delivered.
+        enc_a = self.db.claim(DESTINATION, encoding=True, mode="folder")
+        self.assertEqual(enc_a.id, vid_a.id)
+        # Encoder must NEVER claim Folder B's video while Folder A is still open.
+        self.assertIsNone(self.db.claim(DESTINATION, encoding=True, mode="folder"))
+        self.assertIsNone(self.db.next_encoding_due(DESTINATION, mode="folder"))
+
+        # Even if vid_a finishes compressing (staged) while direct files remain in A, direct files of A go first.
+        self.assertTrue(self.db.set_parts(vid_a.id, [(vid_a.path, vid_a.size)]))
+        self.assertEqual(self.delivery("folder").job.id, photo_a1.id)
+        self.finish(photo_a1)
+        self.assertEqual(self.delivery("folder").job.id, photo_a2.id)
+        self.finish(photo_a2)
+
+        # Now only vid_a remains in Folder A; delivery sends vid_a and STILL never touches Folder B.
+        self.assertIsNone(self.db.claim(DESTINATION, encoding=True, mode="folder"))
+        self.assertEqual(self.delivery("folder").job.id, vid_a.id)
+        self.assertTrue(self.db.update(vid_a.id, "ready"))
+        self.assertTrue(self.db.start_part(vid_a.id, 0))
+        self.assertTrue(self.db.confirm_part(vid_a.id, 0, 21))
+
+        # As soon as Folder A completes, both delivery and encoding immediately advance to Folder B.
+        self.assertIsNotNone(self.db.next_encoding_due(DESTINATION, mode="folder"))
+        enc_b = self.db.claim(DESTINATION, encoding=True, mode="folder")
+        self.assertEqual(enc_b.id, vid_b.id)
+        self.assertEqual(self.delivery("folder").job.id, photo_b.id)
+        self.finish(photo_b)
+        self.assertEqual((self.delivery("folder").reason, self.delivery("folder").path), ("encoding", vid_b.path))
+        self.assertTrue(self.db.set_parts(vid_b.id, [(vid_b.path, vid_b.size)]))
+        self.assertEqual(self.delivery("folder").job.id, vid_b.id)
+
+    def test_strict_folder_direct_only_and_compression_only_and_paused_folder_isolation(self):
+        direct_a1, direct_a2 = self.add("direct_only", "a1.jpg", "a2.jpg")
+        comp_b, = self.add("compression_only", "b1.mp4")
+        comp_c, = self.add("next_comp", "c1.mp4")
+
+        # While direct_only is active, encoder must not touch compression_only or next_comp.
+        self.assertIsNone(self.db.claim(DESTINATION, encoding=True, mode="folder"))
+        self.assertIsNone(self.db.next_encoding_due(DESTINATION, mode="folder"))
+        for job in (direct_a1, direct_a2):
+            self.assertEqual(self.delivery("folder").job.id, job.id)
+            self.finish(job)
+
+        # Now compression_only is active; pausing it blocks both delivery and encoding from jumping to next_comp.
+        self.assertEqual(self.delivery("folder").reason, "encoding")
+        self.db.set_folder_paused(DESTINATION, comp_b.folder, True)
+        self.assertEqual(self.delivery("folder").reason, "folder_paused")
+        self.assertIsNone(self.db.claim(DESTINATION, encoding=True, mode="folder"))
+        self.db.set_folder_paused(DESTINATION, comp_b.folder, False)
+
+        # Unpaused: only comp_b is claimed for encoding, never comp_c.
+        self.assertEqual(self.db.claim(DESTINATION, encoding=True, mode="folder").id, comp_b.id)
+        self.assertIsNone(self.db.claim(DESTINATION, encoding=True, mode="folder"))
+        self.assertTrue(self.db.set_parts(comp_b.id, [(comp_b.path, comp_b.size)]))
+        self.assertEqual(self.delivery("folder").job.id, comp_b.id)
+        self.assertTrue(self.db.update(comp_b.id, "ready"))
+        self.assertTrue(self.db.start_part(comp_b.id, 0))
+        self.assertTrue(self.db.confirm_part(comp_b.id, 0, 31))
+
+        # After compression_only finishes, next_comp is immediately eligible for encoding.
+        self.assertEqual(self.db.claim(DESTINATION, encoding=True, mode="folder").id, comp_c.id)
 
     def test_send_next_preserves_conversion_eligibility_and_does_not_override_pause(self):
         first, pending = self.add("a", "first.jpg", "pending.mp4")
