@@ -167,7 +167,7 @@ class HistoryPanel(QWidget):
         self.table.setShowGrid(False)
         self.table.setWordWrap(False)
         self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(max(38, self.table.fontMetrics().height() + 12))
+        self.table.verticalHeader().setDefaultSectionSize(max(42, self.table.fontMetrics().height() + 16))
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         header = self.table.horizontalHeader()

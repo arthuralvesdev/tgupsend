@@ -39,7 +39,7 @@ from tgupsend.core.config import (
 from tgupsend.core.client import TelegramMTProtoBot
 from tgupsend.core.autostart import set_autostart, is_autostart_enabled
 from tgupsend.core.i18n import set_language, tr
-from tgupsend.gui.studio import CORAL, GREEN, PRIMARY, IconLabel, set_tone, ui_font
+from tgupsend.gui.studio import CORAL, GREEN, IOSToggleSwitch, PRIMARY, SquircleIconBadge, set_tone, ui_font
 
 
 class SettingsDialog(QDialog):
@@ -163,32 +163,47 @@ class SettingsDialog(QDialog):
             self._policy_layout.setDirection(QBoxLayout.TopToBottom if self.width() < 960 else QBoxLayout.LeftToRight)
             self._page_header.setDirection(QBoxLayout.TopToBottom if self.width() < 880 else QBoxLayout.LeftToRight)
 
-    def _make_card(self, title_key: str, caption_key: str, symbol: str, color: str = PRIMARY) -> QFrame:
+    def _make_card(self, title_key: str, caption_key: str, symbol: str, color: str = PRIMARY) -> QWidget:
+        section = QWidget()
+        section_layout = QVBoxLayout(section)
+        section_layout.setContentsMargins(0, 0, 0, 0)
+        section_layout.setSpacing(6)
+        section_header = QLabel()
+        section_header.setObjectName("studioSectionHeader")
+        self._text_bindings.append((section_header, title_key))
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(10, 0, 10, 0)
+        header_row.addWidget(section_header)
+        header_row.addStretch()
+        section_layout.addLayout(header_row)
+
         card = QFrame()
         card.setObjectName("studioCard")
         layout = QVBoxLayout(card)
         layout.setContentsMargins(18, 16, 18, 18)
         layout.setSpacing(12)
         title_row = QHBoxLayout()
-        title_row.addWidget(IconLabel(symbol, color, 20))
-        heading = QLabel()
-        heading.setObjectName("studioTitle")
-        self._text_bindings.append((heading, title_key))
-        title_row.addWidget(heading, 1)
-        layout.addLayout(title_row)
+        title_row.setSpacing(12)
+        title_row.addWidget(SquircleIconBadge(symbol, color, box_size=34, icon_size=17))
         muted = QLabel()
         muted.setObjectName("studioMuted")
         muted.setWordWrap(True)
         self._text_bindings.append((muted, caption_key))
-        layout.addWidget(muted)
+        title_row.addWidget(muted, 1)
+        layout.addLayout(title_row)
+        divider = QFrame()
+        divider.setObjectName("studioDivider")
+        divider.setFixedHeight(1)
+        layout.addWidget(divider)
         form = QFormLayout()
         form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
         form.setRowWrapPolicy(QFormLayout.WrapLongRows)
         form.setHorizontalSpacing(16)
-        form.setVerticalSpacing(10)
+        form.setVerticalSpacing(12)
         layout.addLayout(form)
-        card.form = form
-        return card
+        section_layout.addWidget(card)
+        section.form = form
+        return section
 
     def _add_form_row(self, form: QFormLayout, label_key: str, field: Any) -> None:
         label = QLabel()
@@ -280,7 +295,7 @@ class SettingsDialog(QDialog):
         self.spin_max_mb.valueChanged.connect(self._update_size_hint)
         self.spin_target_mb.valueChanged.connect(self._update_size_hint)
         self._update_size_hint()
-        self.chk_split_oversize = QCheckBox()
+        self.chk_split_oversize = IOSToggleSwitch()
         self._add_form_row(layout, "settings.oversized_videos", self.chk_split_oversize)
 
     def _update_size_hint(self, *_ignored) -> None:
@@ -319,11 +334,11 @@ class SettingsDialog(QDialog):
 
     def _setup_maintenance_tab(self) -> None:
         layout = self.tab_storage.form
-        self.chk_notifications = QCheckBox()
+        self.chk_notifications = IOSToggleSwitch()
         self._add_form_row(layout, "settings.notifications_row", self.chk_notifications)
-        self.chk_autostart = QCheckBox()
+        self.chk_autostart = IOSToggleSwitch()
         self._add_form_row(layout, "settings.autostart_row", self.chk_autostart)
-        self.chk_start_minimized = QCheckBox()
+        self.chk_start_minimized = IOSToggleSwitch()
         self._add_form_row(layout, "settings.start_minimized_row", self.chk_start_minimized)
 
     def retranslate_ui(self) -> None:
@@ -335,7 +350,8 @@ class SettingsDialog(QDialog):
         self.btn_discard.setText(tr("settings.discard"))
         self.btn_save.setText(tr("settings.save"))
         for widget, key in self._text_bindings:
-            widget.setText(tr(key))
+            text = tr(key)
+            widget.setText(text.upper() if widget.objectName() == "studioSectionHeader" else text)
         with QSignalBlocker(self.combo_theme):
             for idx in range(self.combo_theme.count()):
                 key = self.combo_theme.itemData(idx)

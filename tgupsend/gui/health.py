@@ -125,10 +125,10 @@ class HealthPanel(QWidget):
         card = QFrame()
         card.setObjectName("studioCard")
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(16, 14, 16, 14)
-        card_layout.setSpacing(10)
+        card_layout.setContentsMargins(18, 16, 18, 16)
+        card_layout.setSpacing(12)
         self._form = QFormLayout()
-        self._form.setSpacing(8)
+        self._form.setSpacing(10)
         card_layout.addLayout(self._form)
         self._values: dict[str, QLabel] = {}
         self._row_labels: dict[str, QLabel] = {}

@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 from tgupsend.core.config import redact_log_text
 from tgupsend.core.db import QUEUE_PAGE_SIZE
 from tgupsend.core.i18n import get_diagnoses, tr
-from tgupsend.gui.studio import AMBER, CORAL, GREEN, MUTED, PRIMARY, icon, set_tone, theme_color, ui_mono_font
+from tgupsend.gui.studio import AMBER, CORAL, GREEN, IOSToggleSwitch, MUTED, PRIMARY, icon, set_tone, theme_color, ui_mono_font
 
 _ACTION_KEYS = ("retry", "reencode", "reprocess", "ignore", "reconcile")
 _STATUS_TONE = {"retry": AMBER, "recoverable_failure": AMBER, "permanent_failure": CORAL,
@@ -76,7 +76,7 @@ class RecoveryPanel(QWidget):
         filter_row.setSpacing(10)
         self.category = QComboBox()
         self.category.addItem(tr("recovery.all_categories"), "")
-        self.archive = QCheckBox()
+        self.archive = IOSToggleSwitch()
         self.select_all = QPushButton()
         self.select_all.setCursor(Qt.PointingHandCursor)
         filter_row.addWidget(self.category, 1)
@@ -93,7 +93,7 @@ class RecoveryPanel(QWidget):
         self.table.setWordWrap(False)
         self.table.setMinimumHeight(150)
         self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(max(38, self.table.fontMetrics().height() + 12))
+        self.table.verticalHeader().setDefaultSectionSize(max(42, self.table.fontMetrics().height() + 16))
         self.table.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         for index, width in enumerate((180, 90, 155, 180, 155), 1):
