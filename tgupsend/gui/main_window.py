@@ -301,9 +301,10 @@ class MainWindow(QMainWindow):
         row.addStretch()
         badge = _label("", "studioNavBadge")
         set_tone(badge, badge_tone)
+        badge.setFixedHeight(20)
         badge.setAttribute(Qt.WA_TransparentForMouseEvents)
         badge.setVisible(False)
-        row.addWidget(badge)
+        row.addWidget(badge, 0, Qt.AlignVCenter)
         self._nav_buttons[tab_index] = button
         self._nav_badges[tab_index] = badge
         self._nav_meta[tab_index] = (icon_kind, label_key)
@@ -578,10 +579,14 @@ class MainWindow(QMainWindow):
         return table
 
     def _init_queue_tab(self) -> None:
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
+        tab = QScrollArea()
+        tab.setWidgetResizable(True)
+        tab.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        content = QWidget()
+        layout = QVBoxLayout(content)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
+        tab.setWidget(content)
 
         self._pipeline_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         self._pipeline_layout.setSpacing(12)
