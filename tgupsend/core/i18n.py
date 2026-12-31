@@ -386,8 +386,8 @@ STRINGS: Dict[str, Dict[str, str]] = {
     },
     "settings.upload_order": {"pt_BR": "Ordem de Envio:", "en": "Upload Order:"},
     "settings.order_help": {
-        "pt_BR": "Prioridade: atende à ordem das pastas e às prioridades manuais. Sequencial por pasta: aguarda o próximo arquivo na ordem. Produtiva: usa outra pasta quando a preferida precisa esperar. Você pode mudar o modo durante o monitoramento.",
-        "en": "Priority: follows folder order and manual priorities. Sequential by folder: waits for the next file in order. Productive: uses another folder when the preferred folder has to wait. You can switch modes while monitoring.",
+        "pt_BR": "Prioridade: atende à ordem das pastas e às prioridades manuais. Sequencial por pasta: conclui a pasta atual inteira antes de avançar para a próxima, enviando primeiro os arquivos diretos e deixando os de compressão por último na mesma pasta. Produtiva: usa outra pasta quando a preferida precisa esperar. Você pode mudar o modo durante o monitoramento.",
+        "en": "Priority: follows folder order and manual priorities. Sequential by folder: finishes the current folder completely before moving to the next, sending direct files first and keeping files that need compression last within the same folder. Productive: uses another folder when the preferred folder has to wait. You can switch modes while monitoring.",
     },
     "settings.delay": {"pt_BR": "Intervalo Entre Envios:", "en": "Delay Between Uploads:"},
     "settings.stable_secs": {
@@ -669,8 +669,8 @@ STRINGS: Dict[str, Dict[str, str]] = {
     "main.cmd.order": {"pt_BR": "Alterando ordem…", "en": "Changing order…"},
     "main.upload_order.a11y": {"pt_BR": "Ordem de envio", "en": "Upload order"},
     "main.upload_order.strict_tip": {
-        "pt_BR": "O modo sequencial por pasta ignora prioridades manuais.",
-        "en": "Sequential by folder ignores manual priorities.",
+        "pt_BR": "Sequencial por pasta conclui a pasta atual inteira (arquivos diretos primeiro e compressão por último na mesma pasta) e ignora prioridades manuais.",
+        "en": "Sequential by folder finishes the current folder completely (direct files first, compression last within the same folder) and ignores manual priorities.",
     },
     "main.upload_order.failed": {
         "pt_BR": "Não foi possível mudar a ordem de envio para {mode}.",

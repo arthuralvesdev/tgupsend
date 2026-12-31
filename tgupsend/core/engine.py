@@ -1177,7 +1177,9 @@ class UploaderEngine:
             timeout = None
             if self._initial_scan_done.is_set() and not self.pause_event.is_set():
                 try:
-                    job = self.db.claim(self.destination, encoding=True, oldest=streak == 7)
+                    with self._sync:
+                        mode = self.upload_order
+                    job = self.db.claim(self.destination, encoding=True, oldest=streak == 7, mode=mode)
                     if job is not None:
                         streak = (streak + 1) % 8
                         self._wake.set()
@@ -1191,7 +1193,7 @@ class UploaderEngine:
                                               filename=Path(job.path).name, compressed_path=path, final_mb=size / MIB)
                         self._wake.set()
                         continue
-                    deadline = self.db.next_encoding_due(self.destination)
+                    deadline = self.db.next_encoding_due(self.destination, mode=mode)
                     if deadline is not None:
                         timeout = max(0, deadline - time.time())
                 except Exception as exc:
@@ -1279,10 +1281,12 @@ class UploaderEngine:
                             self._delivery_choice = choice = self.db.claim_delivery(self.destination, self.upload_order)
                         if old_preference != choice.preferred_folder:
                             self._mark_folders(folder for folder in (old_preference, choice.preferred_folder) if folder)
+                            self._encode_wake.set()
                         if job := choice.job:
                             forecast = self.db.claim_delivery(self.destination, self.upload_order, peek=True, excluding=job.id)
                             self._delivery_status("checking", job.path, next_path=forecast.path)
                             self._run_job(job)
+                            self._encode_wake.set()
                             if self._connection != "connected":
                                 next_connect = min(next_connect, time.monotonic() + 1)
                             available = time.monotonic() + self.delay

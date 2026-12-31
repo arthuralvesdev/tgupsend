@@ -836,29 +836,78 @@ class SentFilesDB:
         if manual_only:
             filters.append("AND priority>0")
         stage = "upload" if lane == _DELIVERY else "convert"
-        if oldest:
+        if oldest and folder is None:
             order = "next_attempt,rowid"
             index = f"jobs_{stage}_ready"
         elif folder is not None:
-            order = "priority DESC,next_attempt,rowid"
-            index = "jobs_upload_folder_priority"
+            order = "next_attempt,rowid" if oldest else "priority DESC,next_attempt,rowid"
+            index = "jobs_upload_folder_priority" if lane == _DELIVERY and not oldest else None
         else:
             order = "priority DESC,next_attempt,rowid"
             index = f"jobs_{stage}_priority"
-        return conn.execute(f"""SELECT rowid,path,folder FROM jobs INDEXED BY {index}
+        indexed_by = f" INDEXED BY {index}" if index else ""
+        return conn.execute(f"""SELECT rowid,path,folder FROM jobs{indexed_by}
                         WHERE destination=? AND next_attempt<=?
                         AND {lane} {' '.join(filters)} ORDER BY {order} LIMIT 1""", params).fetchone()
 
-    def claim(self, destination: str, *, encoding: bool = False, oldest: bool = False) -> Job | None:
+    @staticmethod
+    def _resolve_strict_folder(conn, destination: str, *, peek: bool = False, excluding: str | None = None) -> str | None:
+        policy = conn.execute("SELECT strict_folder FROM queue_schedule WHERE destination=?", (destination,)).fetchone()
+        current = policy["strict_folder"] if policy else None
+        filters, params = (" AND id<>?", (excluding,)) if excluding is not None else ("", ())
+        if current is not None:
+            still_open = conn.execute(
+                f"SELECT 1 FROM jobs WHERE destination=? AND folder=? AND {_STRICT_OPEN}{filters} LIMIT 1",
+                (destination, current, *params),
+            ).fetchone()
+            if still_open is not None:
+                return current
+        row = conn.execute(
+            f"SELECT folder FROM jobs WHERE destination=? AND {_STRICT_OPEN}{filters} ORDER BY rowid LIMIT 1",
+            (destination, *params),
+        ).fetchone()
+        selected = row["folder"] if row else None
+        if not peek and selected != current:
+            if policy is None:
+                conn.execute(
+                    "INSERT INTO queue_schedule(destination, strict_folder) VALUES (?, ?)",
+                    (destination, selected),
+                )
+            else:
+                conn.execute(
+                    "UPDATE queue_schedule SET strict_folder=? WHERE destination=?",
+                    (selected, destination),
+                )
+        return selected
+
+    def claim(
+        self, destination: str, *, encoding: bool = False, oldest: bool = False, mode: str | None = None,
+    ) -> Job | None:
         with self._connect(write=True) as conn:
             pause = conn.execute("SELECT paused FROM queue_schedule WHERE destination=?", (destination,)).fetchone()
             if pause and pause["paused"]:
                 return None
-            row = self._candidate(conn, destination, _ENCODE if encoding else _DELIVERY, time.time(), oldest=oldest)
+            folder = None
+            if encoding and mode == "folder":
+                folder = self._resolve_strict_folder(conn, destination, peek=False)
+                if folder is None or self._folder_paused(conn, destination, folder):
+                    return None
+                oldest = True
+            row = self._candidate(
+                conn, destination, _ENCODE if encoding else _DELIVERY, time.time(),
+                folder=folder, oldest=oldest,
+            )
             return self._take(conn, row, encoding=encoding) if row else None
 
-    def next_encoding_due(self, destination: str) -> float | None:
+    def next_encoding_due(self, destination: str, *, mode: str | None = None) -> float | None:
         with self._connect() as conn:
+            if mode == "folder":
+                folder = self._resolve_strict_folder(conn, destination, peek=True)
+                if folder is None:
+                    return None
+                row = conn.execute(f"""SELECT next_attempt FROM jobs WHERE destination=? AND folder=? AND {_ENCODE}
+                                       ORDER BY next_attempt LIMIT 1""", (destination, folder)).fetchone()
+                return row["next_attempt"] if row else None
             row = conn.execute(f"""SELECT next_attempt FROM jobs WHERE destination=? AND {_ENCODE}
                                    ORDER BY next_attempt LIMIT 1""", (destination,)).fetchone()
             return row["next_attempt"] if row else None
@@ -928,17 +977,15 @@ class SentFilesDB:
         columns = f"""rowid,path,folder,state,encoding,next_attempt,
                       CASE WHEN {_DELIVERY} THEN 1 ELSE 0 END AS eligible"""
         filters, params = (" AND id<>?", (excluding,)) if excluding is not None else ("", ())
-        head = None
-        if folder is not None:
-            head = conn.execute(f"""SELECT {columns} FROM jobs WHERE destination=? AND folder=?
-                                AND {_STRICT_OPEN}{filters} ORDER BY rowid LIMIT 1""", (destination, folder, *params)).fetchone()
-        if head is None:
-            head = conn.execute(f"""SELECT {columns} FROM jobs WHERE destination=? AND {_STRICT_OPEN}
-                               {filters} ORDER BY rowid LIMIT 1""", (destination, *params)).fetchone()
-            selected_folder = head["folder"] if head else None
-            if not peek and selected_folder != folder:
-                conn.execute("UPDATE queue_schedule SET strict_folder=? WHERE destination=?", (selected_folder, destination))
-            folder = selected_folder
+        folder = self._resolve_strict_folder(conn, destination, peek=peek, excluding=excluding)
+        if folder is None:
+            return self._flexible_wait(conn, destination, None, now)
+        head = conn.execute(
+            f"""SELECT {columns} FROM jobs WHERE destination=? AND folder=?
+                AND {_STRICT_OPEN}{filters}
+                ORDER BY CASE WHEN encoding='direct' THEN 0 ELSE 1 END, rowid LIMIT 1""",
+            (destination, folder, *params),
+        ).fetchone()
         if head is None:
             return self._flexible_wait(conn, destination, None, now)
         path, state, due = head["path"], head["state"], head["next_attempt"]
