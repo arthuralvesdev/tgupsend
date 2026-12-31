@@ -68,7 +68,7 @@ class TestStudioThemesAndTokens(TestCase):
         qss = app.styleSheet()
         self.assertIn("QTabBar {", qss)
         self.assertIn("border-radius: 16px;", qss)
-        self.assertIn("border-radius: 15px;", qss)
+        self.assertIn("border-radius: 14px;", qss)
         self.assertIn("QFrame#studioIconBadge", qss)
         self.assertIn('rescanning="true"', qss)
         self.assertIn('newFolder="true"', qss)

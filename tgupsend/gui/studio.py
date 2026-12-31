@@ -458,7 +458,7 @@ QLabel#studioMuted { color: $muted; }
 QLabel#studioLabel { color: $outline; font-weight: 600; }
 QLabel#studioSectionHeader { color: $muted; font-weight: 600; letter-spacing: 0.6px; }
 QFrame#studioDivider { background: $divider; }
-QPushButton { background: $control; color: $text; border: none; border-radius: 15px; padding: 7px 15px; font-weight: 600; }
+QPushButton { background: $control; color: $text; border: none; border-radius: 14px; min-height: 20px; padding: 6px 15px; font-weight: 600; }
 QPushButton:hover { background: $hover; }
 QPushButton:pressed { background: $raised; }
 QPushButton[primary="true"] { background: $primary; color: $on_primary; border: none; }
@@ -487,6 +487,9 @@ QPlainTextEdit:focus, QLineEdit:focus, QAbstractSpinBox:focus, QComboBox:focus {
 QLineEdit:disabled, QAbstractSpinBox:disabled, QComboBox:disabled { background: $raised; color: $outline; }
 QComboBox { padding-right: 26px; }
 QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 22px; border: none; background: transparent; }
+QComboBox::down-arrow { width: 0; height: 0; border-left: 4px solid transparent; border-right: 4px solid transparent; border-top: 5px solid $muted; margin-right: 8px; }
+QComboBox::down-arrow:hover { border-top-color: $text; }
+QComboBox::down-arrow:disabled { border-top-color: $outline; }
 QCheckBox { spacing: 8px; color: $text; }
 QCheckBox:disabled { color: $outline; }
 QCheckBox::indicator { width: 16px; height: 16px; border: 1.5px solid $outline; border-radius: 5px; background: $inset; }
