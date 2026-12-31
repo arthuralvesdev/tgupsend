@@ -279,6 +279,7 @@ class MainWindow(QMainWindow):
         self._health_timer.timeout.connect(self._refresh_health)
         self.tabs.currentChanged.connect(self._workspace_changed)
         self._reset_folders()
+        self._workspace_changed(self.tabs.currentIndex())
         self._refresh_controls()
         self._refresh_history_table()
         self._refresh_queue_table()
@@ -289,129 +290,177 @@ class MainWindow(QMainWindow):
             return tr("main.folder_single", folder=folders[0])
         return tr("main.folders_multi", count=len(folders), names=", ".join(os.path.basename(f) or f for f in folders))
 
+    def _add_nav_item(self, tab_index: int, icon_kind: str, label_key: str, badge_tone: str = MUTED) -> QPushButton:
+        button = QPushButton(tr(label_key))
+        button.setObjectName("studioNavItem")
+        button.setCursor(Qt.PointingHandCursor)
+        button.setIcon(icon(icon_kind, MUTED))
+        button.clicked.connect(lambda _checked=False, idx=tab_index: self.tabs.setCurrentIndex(idx))
+        row = QHBoxLayout(button)
+        row.setContentsMargins(0, 0, 8, 0)
+        row.addStretch()
+        badge = _label("", "studioNavBadge")
+        set_tone(badge, badge_tone)
+        badge.setAttribute(Qt.WA_TransparentForMouseEvents)
+        badge.setVisible(False)
+        row.addWidget(badge)
+        self._nav_buttons[tab_index] = button
+        self._nav_badges[tab_index] = badge
+        self._nav_meta[tab_index] = (icon_kind, label_key)
+        return button
+
+    def _update_nav_badge(self, tab_index: int, count: int) -> None:
+        badge = self._nav_badges.get(tab_index)
+        if badge is None:
+            return
+        badge.setText(str(count) if count > 0 else "")
+        badge.setVisible(count > 0)
+
+    def _update_page_header(self) -> None:
+        index = self.tabs.currentIndex()
+        meta = self._nav_meta.get(index)
+        if meta is not None:
+            self.lbl_page_title.setText(tr(meta[1]))
+        show_folder_context = index in (0, 1)
+        self.lbl_folder_info.setVisible(show_folder_context)
+        self.btn_rescan.setVisible(show_folder_context)
+
     def _init_ui(self) -> None:
         central = QWidget(self)
         central.setObjectName("studioCanvas")
         self.setCentralWidget(central)
-        shell = QVBoxLayout(central)
+        shell = QHBoxLayout(central)
         shell.setContentsMargins(0, 0, 0, 0)
         shell.setSpacing(0)
-        self._header = QFrame()
-        self._header.setObjectName("studioHeader")
-        self._header_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, self._header)
-        self._header_layout.setContentsMargins(20, 14, 20, 14)
-        self._header_layout.setSpacing(10)
+
+        # Left Apple HIG Sidebar (iPadOS / macOS Split View)
+        self.sidebar = QFrame()
+        self.sidebar.setObjectName("studioSidebar")
+        self.sidebar.setFixedWidth(232)
+        side = QVBoxLayout(self.sidebar)
+        side.setContentsMargins(14, 16, 14, 14)
+        side.setSpacing(10)
+
         brand_row = QHBoxLayout()
-        brand_row.setSpacing(12)
-        mark = SquircleIconBadge("send", PRIMARY, box_size=36, icon_size=20)
-        brand_row.addWidget(mark)
+        brand_row.setSpacing(10)
+        brand_row.addWidget(SquircleIconBadge("send", PRIMARY, box_size=36, icon_size=20))
         brand = QVBoxLayout()
         brand.setSpacing(1)
         brand.addWidget(_label("tgupsend", "studioBrand"))
         self.lbl_subtitle = _label(tr("main.subtitle"), "studioMuted")
+        self.lbl_subtitle.setFont(ui_font(11))
         brand.addWidget(self.lbl_subtitle)
-        brand_row.addLayout(brand)
-        line = QFrame()
-        line.setObjectName("studioDivider")
-        line.setFixedSize(1, 24)
-        brand_row.addWidget(line)
+        brand_row.addLayout(brand, 1)
+        side.addLayout(brand_row)
+
         self.lbl_status_badge = _label(f"● {_status_text('idle').upper()}", "studioStatus")
         self.lbl_status_badge.setFont(ui_font(11))
-        brand_row.addWidget(self.lbl_status_badge)
-        brand_row.addWidget(_symbol("folder", OUTLINE, 16))
-        self.lbl_folder_info = ElidedLabel(self._get_folder_info_text())
-        self.lbl_folder_info.setFont(ui_font(11))
-        self.lbl_folder_info.setMinimumWidth(105)
-        brand_row.addWidget(self.lbl_folder_info, 1)
-        self._header_layout.addLayout(brand_row)
+        self.lbl_status_badge.setAlignment(Qt.AlignCenter)
+        side.addWidget(self.lbl_status_badge)
 
-        controls = QHBoxLayout()
-        controls.setSpacing(8)
         self.btn_start = self._button(tr("main.btn.start"), self._on_start_clicked, primary=True)
         self.btn_start.setIcon(icon("play", "on_primary"))
-        self.btn_preview = self._button(tr("main.btn.preview"), self._on_preview_clicked)
-        self.btn_rescan = self._button(tr("main.btn.rescan"), self._on_rescan_clicked)
-        self.btn_rescan.setIcon(self._rescan_icon())
-        self.btn_rescan.setToolTip(tr("main.btn.rescan_tip"))
+        side.addWidget(self.btn_start)
+        secondary_controls = QHBoxLayout()
+        secondary_controls.setSpacing(8)
         self.btn_pause = self._button(tr("main.btn.pause"), self._on_pause_clicked)
         self.btn_pause.setIcon(icon("pause", MUTED))
         self.btn_stop = self._button(tr("main.btn.stop"), self._on_stop_clicked, danger=True)
         self.btn_stop.setIcon(icon("stop", CORAL))
-        self.btn_settings = self._button(tr("main.btn.settings"), self._on_settings_clicked)
-        self.btn_settings.setIcon(icon("settings", MUTED))
-        for button in (self.btn_start, self.btn_preview, self.btn_rescan, self.btn_pause, self.btn_stop, self.btn_settings):
-            controls.addWidget(button)
-        self._header_layout.addLayout(controls)
-        shell.addWidget(self._header)
+        secondary_controls.addWidget(self.btn_pause, 1)
+        secondary_controls.addWidget(self.btn_stop, 1)
+        side.addLayout(secondary_controls)
 
+        top_div = QFrame()
+        top_div.setObjectName("studioDivider")
+        top_div.setFixedHeight(1)
+        side.addWidget(top_div)
+
+        self._nav_buttons: dict[int, QPushButton] = {}
+        self._nav_badges: dict[int, QLabel] = {}
+        self._nav_meta: dict[int, tuple[str, str]] = {}
+
+        self.lbl_nav_operation = _label(tr("main.sidebar.operation"), "studioSectionHeader")
+        side.addWidget(self.lbl_nav_operation)
+        nav_ops = QVBoxLayout()
+        nav_ops.setSpacing(3)
+        nav_ops.addWidget(self._add_nav_item(0, "queue", "main.tab.queue", PRIMARY))
+        nav_ops.addWidget(self._add_nav_item(1, "folder", "main.tab.folders", MUTED))
+        nav_ops.addWidget(self._add_nav_item(5, "alert", "recovery.title", CORAL))
+        side.addLayout(nav_ops)
+
+        side.addSpacing(6)
+        self.lbl_nav_activity = _label(tr("main.sidebar.activity"), "studioSectionHeader")
+        side.addWidget(self.lbl_nav_activity)
+        nav_act = QVBoxLayout()
+        nav_act.setSpacing(3)
+        nav_act.addWidget(self._add_nav_item(3, "history", "main.tab.history", MUTED))
+        nav_act.addWidget(self._add_nav_item(2, "logs", "main.tab.logs", MUTED))
+        nav_act.addWidget(self._add_nav_item(4, "info", "main.tab.health", MUTED))
+        side.addLayout(nav_act)
+
+        side.addStretch(1)
+
+        bottom_div = QFrame()
+        bottom_div.setObjectName("studioDivider")
+        bottom_div.setFixedHeight(1)
+        side.addWidget(bottom_div)
+
+        footer_nav = QVBoxLayout()
+        footer_nav.setSpacing(3)
+        self.btn_preview = self._button(tr("main.btn.preview"), self._on_preview_clicked)
+        self.btn_preview.setObjectName("studioSidebarAction")
+        self.btn_preview.setIcon(icon("folder", MUTED))
+        self.btn_settings = self._button(tr("main.btn.settings"), self._on_settings_clicked)
+        self.btn_settings.setObjectName("studioSidebarAction")
+        self.btn_settings.setIcon(icon("settings", MUTED))
+        footer_nav.addWidget(self.btn_preview)
+        footer_nav.addWidget(self.btn_settings)
+        side.addLayout(footer_nav)
+
+        self.lbl_connection = ElidedLabel(tr("main.sb.connection", status=_status_text("not connected").lower()))
+        self.lbl_connection.setFont(ui_font(11))
+        side.addWidget(self.lbl_connection)
+        shell.addWidget(self.sidebar)
+
+        # Right Split View Workspace
         workspace = QWidget()
         root = QVBoxLayout(workspace)
-        root.setContentsMargins(16, 12, 16, 12)
-        root.setSpacing(10)
-        self._pipeline_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight)
-        self._pipeline_layout.setSpacing(12)
-        (self.box_upload, self.lbl_upload_file, self.bar_upload, self.lbl_upload_stats,
-         self.lbl_upload_metric, self.lbl_upload_context) = self._telemetry_card(
-            tr("main.card.upload_title"), "upload", PRIMARY, tr("main.card.upload_empty"),
-        )
-        (self.box_compression, self.lbl_comp_file, self.bar_compression, self.lbl_comp_stats,
-         self.lbl_comp_metric, self.lbl_comp_context) = self._telemetry_card(
-            tr("main.card.comp_title"), "movie", GREEN, tr("main.card.comp_empty"),
-        )
-        self.bar_compression.setObjectName("studioEncodeProgress")
-        self._pipeline_layout.addWidget(self.box_upload, 1)
-        self._pipeline_layout.addWidget(self.box_compression, 1)
-        root.addLayout(self._pipeline_layout)
+        root.setContentsMargins(22, 16, 22, 14)
+        root.setSpacing(12)
 
-        ops_strip = QFrame()
-        ops_strip.setObjectName("studioCard")
-        ops_layout = QVBoxLayout(ops_strip)
-        ops_layout.setContentsMargins(12, 6, 12, 6)
-        ops_layout.setSpacing(6)
-        delivery_row = QHBoxLayout()
-        delivery_row.setSpacing(8)
-        delivery_row.addWidget(_symbol("send", PRIMARY, 16))
-        self.lbl_delivery = ElidedLabel()
-        delivery_row.addWidget(self.lbl_delivery, 1)
-        self.combo_upload_order = QComboBox()
-        self.lbl_delivery_order = _label("", "studioMuted")
-        self.lbl_delivery_order.setBuddy(self.combo_upload_order)
-        delivery_row.addWidget(self.lbl_delivery_order)
-        for mode in UPLOAD_ORDERS:
-            self.combo_upload_order.addItem("", mode)
-        self._render_upload_order_choices()
-        self.combo_upload_order.activated.connect(self._on_upload_order_activated)
-        delivery_row.addWidget(self.combo_upload_order)
-        ops_layout.addLayout(delivery_row)
-        self._refresh_delivery_status()
+        self._page_header = QFrame()
+        self._page_header.setObjectName("studioPageHeader")
+        header_row = QHBoxLayout(self._page_header)
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(12)
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        self.lbl_page_title = _label(tr("main.tab.queue"), "studioPageTitle")
+        title_col.addWidget(self.lbl_page_title)
+        self.lbl_folder_info = ElidedLabel(self._get_folder_info_text())
+        self.lbl_folder_info.setObjectName("studioMuted")
+        self.lbl_folder_info.setFont(ui_font(11))
+        title_col.addWidget(self.lbl_folder_info)
+        header_row.addLayout(title_col, 1)
 
-        ops_divider = QFrame()
-        ops_divider.setObjectName("studioDivider")
-        ops_divider.setFixedHeight(1)
-        ops_layout.addWidget(ops_divider)
-
-        strip = QHBoxLayout()
-        strip.setSpacing(8)
-        strip.addWidget(_symbol("check", GREEN, 16))
-        self.lbl_readiness = ElidedLabel(tr("main.readiness.idle"))
-        strip.addWidget(self.lbl_readiness, 1)
-        self.lbl_queue_total = _label(tr("main.queue_total", count=0, noun=tr("main.job_plural")), "studioMuted")
-        self.lbl_queue_total.setFont(ui_font(11))
-        strip.addWidget(self.lbl_queue_total)
-        ops_layout.addLayout(strip)
-        root.addWidget(ops_strip)
+        self.btn_rescan = self._button(tr("main.btn.rescan"), self._on_rescan_clicked)
+        self.btn_rescan.setIcon(self._rescan_icon())
+        self.btn_rescan.setToolTip(tr("main.btn.rescan_tip"))
+        header_row.addWidget(self.btn_rescan, alignment=Qt.AlignVCenter)
+        root.addWidget(self._page_header)
 
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(False)
-        self.tabs.tabBar().setDrawBase(False)
-        self.tabs.tabBar().setExpanding(False)
+        self.tabs.tabBar().hide()
         root.addWidget(self.tabs, 1)
         self._init_queue_tab()
         self._init_folders_tab()
 
         tab_logs = QWidget()
         logs = QVBoxLayout(tab_logs)
-        logs.setContentsMargins(0, 12, 0, 0)
+        logs.setContentsMargins(0, 0, 0, 0)
+        logs.setSpacing(10)
         self.log_viewer = QPlainTextEdit()
         self.log_viewer.setReadOnly(True)
         self.log_viewer.setMaximumBlockCount(1000)
@@ -434,28 +483,20 @@ class MainWindow(QMainWindow):
         self.recovery_panel = RecoveryPanel(self.worker)
         self.tabs.addTab(self.recovery_panel, icon("alert", AMBER), tr("recovery.title"))
 
-        body = QScrollArea()
-        body.setWidgetResizable(True)
-        body.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        body.setWidget(workspace)
-        shell.addWidget(body, 1)
+        shell.addWidget(workspace, 1)
 
         self.status_bar = QStatusBar(self)
         self.setStatusBar(self.status_bar)
         self.status_bar.setSizeGripEnabled(False)
-        self.lbl_connection = _label(tr("main.sb.connection", status=_status_text("not connected").lower()))
-        self.status_bar.addWidget(self.lbl_connection)
-        self.lbl_sb_sent_count = _label(tr("main.sb.sent_count_plural", count=0))
+        self.lbl_sb_sent_count = _label(tr("main.sb.sent_count_plural", count=0), "studioMuted")
         self.lbl_sb_sent_count.setFont(ui_font(11))
         self.status_bar.addPermanentWidget(self.lbl_sb_sent_count)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         if hasattr(self, "_pipeline_layout"):
-            self._pipeline_layout.setDirection(QBoxLayout.TopToBottom if self.width() < 900 else QBoxLayout.LeftToRight)
-            compact = self.width() < 1040
-            self._header_layout.setDirection(QBoxLayout.TopToBottom if compact else QBoxLayout.LeftToRight)
-            self._header.setMinimumHeight(self._header_layout.sizeHint().height())
+            self._pipeline_layout.setDirection(QBoxLayout.TopToBottom if self.width() < 980 else QBoxLayout.LeftToRight)
+            compact = self.width() < 1100
             header = self.table_jobs.horizontalHeader()
             mode = QHeaderView.Fixed if compact else QHeaderView.Stretch
             if header.sectionResizeMode(0) != mode:
@@ -539,8 +580,62 @@ class MainWindow(QMainWindow):
     def _init_queue_tab(self) -> None:
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        layout.setContentsMargins(0, 12, 0, 0)
-        layout.setSpacing(12)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+
+        self._pipeline_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._pipeline_layout.setSpacing(12)
+        (self.box_upload, self.lbl_upload_file, self.bar_upload, self.lbl_upload_stats,
+         self.lbl_upload_metric, self.lbl_upload_context) = self._telemetry_card(
+            tr("main.card.upload_title"), "upload", PRIMARY, tr("main.card.upload_empty"),
+        )
+        (self.box_compression, self.lbl_comp_file, self.bar_compression, self.lbl_comp_stats,
+         self.lbl_comp_metric, self.lbl_comp_context) = self._telemetry_card(
+            tr("main.card.comp_title"), "movie", GREEN, tr("main.card.comp_empty"),
+        )
+        self.bar_compression.setObjectName("studioEncodeProgress")
+        self._pipeline_layout.addWidget(self.box_upload, 1)
+        self._pipeline_layout.addWidget(self.box_compression, 1)
+        layout.addLayout(self._pipeline_layout)
+
+        self.ops_strip = QFrame()
+        self.ops_strip.setObjectName("studioCard")
+        ops_layout = QVBoxLayout(self.ops_strip)
+        ops_layout.setContentsMargins(14, 8, 14, 8)
+        ops_layout.setSpacing(6)
+        delivery_row = QHBoxLayout()
+        delivery_row.setSpacing(8)
+        delivery_row.addWidget(_symbol("send", PRIMARY, 16))
+        self.lbl_delivery = ElidedLabel()
+        delivery_row.addWidget(self.lbl_delivery, 1)
+        self.combo_upload_order = QComboBox()
+        self.lbl_delivery_order = _label("", "studioMuted")
+        self.lbl_delivery_order.setBuddy(self.combo_upload_order)
+        delivery_row.addWidget(self.lbl_delivery_order)
+        for mode in UPLOAD_ORDERS:
+            self.combo_upload_order.addItem("", mode)
+        self._render_upload_order_choices()
+        self.combo_upload_order.activated.connect(self._on_upload_order_activated)
+        delivery_row.addWidget(self.combo_upload_order)
+        ops_layout.addLayout(delivery_row)
+        self._refresh_delivery_status()
+
+        ops_divider = QFrame()
+        ops_divider.setObjectName("studioDivider")
+        ops_divider.setFixedHeight(1)
+        ops_layout.addWidget(ops_divider)
+
+        strip = QHBoxLayout()
+        strip.setSpacing(8)
+        strip.addWidget(_symbol("check", GREEN, 16))
+        self.lbl_readiness = ElidedLabel(tr("main.readiness.idle"))
+        strip.addWidget(self.lbl_readiness, 1)
+        self.lbl_queue_total = _label(tr("main.queue_total", count=0, noun=tr("main.job_plural")), "studioMuted")
+        self.lbl_queue_total.setFont(ui_font(11))
+        strip.addWidget(self.lbl_queue_total)
+        ops_layout.addLayout(strip)
+        layout.addWidget(self.ops_strip)
+
         filters = QHBoxLayout()
         self.queue_search = QLineEdit()
         self.queue_search.setPlaceholderText(tr("main.queue.search_placeholder"))
@@ -692,7 +787,7 @@ class MainWindow(QMainWindow):
     def _init_folders_tab(self) -> None:
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        layout.setContentsMargins(0, 12, 0, 0)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
         self.folders_rescan_banner = QFrame()
         self.folders_rescan_banner.setObjectName("studioRescanBanner")
@@ -758,9 +853,10 @@ class MainWindow(QMainWindow):
         self.btn_folders_previous.setEnabled(self._folder_offset > 0)
         self.btn_folders_next.setEnabled(end < total)
         self.tabs.setTabText(1, tr("main.tab.folders_count", count=total) if total else tr("main.tab.folders"))
+        self._update_nav_badge(1, total)
 
     def _arrange_folders(self) -> None:
-        columns = 1 if self.width() < 900 else 2
+        columns = 1 if self.width() < 980 else 2
         if columns != self._folder_columns:
             self._folder_columns = columns
             for index, card in enumerate(self._folder_cards.values()):
@@ -1118,10 +1214,15 @@ class MainWindow(QMainWindow):
         self.btn_folders_next.setText(tr("common.next"))
         self._render_rescan_feedback()
         self.btn_reset_folder_priority.setText(tr("main.folders.reset_priority"))
+        self.lbl_nav_operation.setText(tr("main.sidebar.operation"))
+        self.lbl_nav_activity.setText(tr("main.sidebar.activity"))
+        for idx, (_icon_kind, label_key) in self._nav_meta.items():
+            self._nav_buttons[idx].setText(tr(label_key))
         self.tabs.setTabText(2, tr("main.tab.logs"))
         self.tabs.setTabText(3, tr("main.tab.history"))
         self.tabs.setTabText(4, tr("main.tab.health"))
         self.tabs.setTabText(5, tr("recovery.title"))
+        self._update_page_header()
         self.btn_clear_logs.setText(tr("main.btn.clear_logs"))
 
         self.queue_search.setPlaceholderText(tr("main.queue.search_placeholder"))
@@ -1561,6 +1662,8 @@ class MainWindow(QMainWindow):
         noun = tr("main.job_singular") if pending == 1 else tr("main.job_plural")
         self.lbl_queue_total.setText(tr("main.queue_total", count=pending, noun=noun))
         self.tabs.setTabText(0, tr("main.tab.queue_count", count=pending) if pending else tr("main.tab.queue"))
+        self._update_nav_badge(0, pending)
+        self._update_nav_badge(5, int(payload.get("failed", 0)))
 
     @Slot(dict)
     def _on_job_changed(self, job: dict) -> None:
@@ -2043,7 +2146,13 @@ class MainWindow(QMainWindow):
         self.log_viewer.appendPlainText(self._log_line(text, level, ts))
         self.log_viewer.moveCursor(QTextCursor.End)
 
-    def _workspace_changed(self, _index: int) -> None:
+    def _workspace_changed(self, index: int) -> None:
+        for tab_idx, button in self._nav_buttons.items():
+            active = tab_idx == index
+            set_dynamic_property(button, "active", active)
+            icon_kind = self._nav_meta[tab_idx][0]
+            button.setIcon(icon(icon_kind, PRIMARY if active else MUTED))
+        self._update_page_header()
         if self.tabs.currentWidget() is self.health_panel:
             self._refresh_health()
             self._health_timer.start()

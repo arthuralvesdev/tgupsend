@@ -469,6 +469,8 @@ STRINGS: Dict[str, Dict[str, str]] = {
     "main.tab.logs": {"pt_BR": "Logs ao Vivo", "en": "Live Logs"},
     "main.tab.history": {"pt_BR": "Histórico de Envios", "en": "Sent History"},
     "main.tab.health": {"pt_BR": "Saúde", "en": "Health"},
+    "main.sidebar.operation": {"pt_BR": "OPERAÇÃO", "en": "OPERATION"},
+    "main.sidebar.activity": {"pt_BR": "ACOMPANHAMENTO", "en": "ACTIVITY"},
     "main.btn.clear_logs": {"pt_BR": "Limpar Logs", "en": "Clear Logs"},
     "main.sb.connection": {"pt_BR": "● Telegram: {status}", "en": "● Telegram: {status}"},
     "main.sb.sent_count_single": {"pt_BR": "{count} arquivo enviado", "en": "{count} file(s) sent"},

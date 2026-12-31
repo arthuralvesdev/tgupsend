@@ -420,18 +420,19 @@ def apply_theme(app, theme="dark"):
     tones = "\n".join(
         f'QLabel[tone="{tone}"], QLabel#studioMuted[tone="{tone}"] {{ color: {colors[tone]}; }}'
         f'QLabel#studioStatus[tone="{tone}"] {{ color: {colors[tone]}; background: {tint_map[tone]}; border: none; }}'
+        f'QLabel#studioNavBadge[tone="{tone}"] {{ color: {colors[tone]}; background: {tint_map[tone]}; }}'
         f'QFrame#studioIconBadge[tone="{tone}"] {{ background: {tint_map[tone]}; }}'
         f'QFrame#studioRescanBanner[tone="{tone}"] {{ background: {tint_map[tone]}; }}'
         for tone in _TONES
     )
     app.setStyleSheet(_STYLES.substitute(colors) + tones + f"""
 QLabel#studioBrand {{ font-size: {_font_size(17)}; }}
-QLabel#studioHeading {{ font-size: {_font_size(22)}; }}
+QLabel#studioHeading, QLabel#studioPageTitle {{ font-size: {_font_size(22)}; font-weight: 700; }}
 QLabel#studioTitle {{ font-size: {_font_size(14)}; }}
 QLabel#studioMetricHero {{ font-size: {_font_size(20)}; font-weight: 700; }}
 QLabel#studioMuted {{ font-size: {_font_size(12)}; }}
 QLabel#studioLabel, QLabel#studioSectionHeader, QHeaderView::section {{ font-size: {_font_size(11)}; }}
-QLabel#studioNewBadge {{ font-size: {_font_size(10)}; }}
+QLabel#studioNewBadge, QLabel#studioNavBadge {{ font-size: {_font_size(10)}; }}
 """)
 
 
@@ -440,7 +441,16 @@ QMainWindow, QWidget#studioCanvas { background: $canvas; }
 QDialog { background: $canvas; }
 QFrame#studioHeader, QStatusBar { background: $surface; }
 QFrame#studioHeader { border-bottom: 1px solid $divider; }
-QStatusBar { border-top: 1px solid $divider; padding: 6px 18px; }
+QFrame#studioSidebar { background: $surface; border-right: 1px solid $divider; }
+QFrame#studioPageHeader { background: transparent; border: none; }
+QPushButton#studioNavItem { background: transparent; color: $text; border: none; border-radius: 10px; padding: 8px 10px; text-align: left; font-weight: 500; }
+QPushButton#studioNavItem:hover { background: $raised; }
+QPushButton#studioNavItem[active="true"] { background: $brand; color: $primary; font-weight: 600; }
+QPushButton#studioSidebarAction { background: transparent; color: $muted; border: none; border-radius: 10px; padding: 7px 10px; text-align: left; font-weight: 500; }
+QPushButton#studioSidebarAction:hover { background: $raised; color: $text; }
+QPushButton#studioSidebarAction:disabled { background: transparent; color: $outline; }
+QLabel#studioNavBadge { background: $control; color: $muted; border: none; border-radius: 9px; padding: 1px 7px; font-weight: 600; }
+QStatusBar { border-top: 1px solid $divider; padding: 5px 18px; }
 QStatusBar::item { border: none; }
 #studioCard { background: $surface; border: 1px solid $card_border; border-radius: 16px; }
 #studioCard[newFolder="true"] { border: 1.5px solid $green; }
