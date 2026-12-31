@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.10.0
+
+- Redesign the desktop interface in an **iOS Craft / Apple HIG** visual system across **Light**, **Dark**, and absolute-black **Dark OLED** (`#000000`), replacing heavy borders with tonal surface elevation, hairline dividers, pill controls, squircle icon badges, and iOS Inset Grouped settings.
+- Introduce an **Apple Sidebar (iPadOS / macOS Split View)** layout grouping Operation (`Queue`, `Folders`, `Error Center`) and Activity (`Sent History`, `Live Logs`, `Health`) with dynamic count badges, contextual page headers, and Live Activity upload/compression cards focused on the Queue workspace.
+- Add animated **Recheck folders** feedback (continuous vector refresh rotation with concurrent-click protection and clean reset across all exit paths) plus an inline Folders discovery banner clearly reporting newly found folders (highlighted with a `New` / `Nova` pill badge) or confirming when no new folders were found, in both stopped and live modes (`pt_BR` and `en`).
+- Add motion primitives (`ProgressAnimator`, `RotatingIconController`, `fade_in_widget`) and a custom animated `IOSToggleSwitch` respecting system/environment `prefers_reduced_motion()`.
+- Fix FFmpeg video compression to use VFR frame sync (`-fps_mode vfr` / `-vsync vfr`) instead of passthrough for variable-frame-rate sources (PR #29).
+
 ## 3.9.2
 
 - Stop sending a desktop toast notification on every individual completed upload.
