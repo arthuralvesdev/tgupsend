@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.10.1
+
+- In **Sequential by folder** (`upload_order = "folder"`) mode, enforce strict folder isolation across both delivery and FFmpeg encoding so neither uploader nor encoder touches another folder before the active folder finishes completely.
+- Within the active folder in **Sequential by folder** mode, always send direct (non-compression) files first in deterministic order and leave files requiring compression (pending, encoding, or already compressed) for last inside that same folder, while still encoding videos of the active folder in parallel.
+
 ## 3.10.0
 
 - Redesign the desktop interface in an **iOS Craft / Apple HIG** visual system across **Light**, **Dark**, and absolute-black **Dark OLED** (`#000000`), replacing heavy borders with tonal surface elevation, hairline dividers, pill controls, squircle icon badges, and iOS Inset Grouped settings.
