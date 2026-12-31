@@ -469,6 +469,8 @@ STRINGS: Dict[str, Dict[str, str]] = {
     "main.tab.logs": {"pt_BR": "Logs ao Vivo", "en": "Live Logs"},
     "main.tab.history": {"pt_BR": "Histórico de Envios", "en": "Sent History"},
     "main.tab.health": {"pt_BR": "Saúde", "en": "Health"},
+    "main.sidebar.operation": {"pt_BR": "OPERAÇÃO", "en": "OPERATION"},
+    "main.sidebar.activity": {"pt_BR": "ACOMPANHAMENTO", "en": "ACTIVITY"},
     "main.btn.clear_logs": {"pt_BR": "Limpar Logs", "en": "Clear Logs"},
     "main.sb.connection": {"pt_BR": "● Telegram: {status}", "en": "● Telegram: {status}"},
     "main.sb.sent_count_single": {"pt_BR": "{count} arquivo enviado", "en": "{count} file(s) sent"},
@@ -753,10 +755,12 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "en": "Could not recheck folders. See Live Logs.",
     },
     "main.btn.rescan": {"pt_BR": "Reverificar pastas", "en": "Recheck folders"},
+    "main.btn.rescanning": {"pt_BR": "Reverificando…", "en": "Rechecking…"},
     "main.btn.rescan_tip": {
         "pt_BR": "Reverifica as pastas monitoradas, remove da fila arquivos ou pastas apagadas e busca novos arquivos.",
         "en": "Recheck monitored folders, remove deleted files or folders from the queue, and scan for new files.",
     },
+    "main.folders.new_badge": {"pt_BR": "Nova", "en": "New"},
     "main.rescan.started": {
         "pt_BR": "Reverificando pastas monitoradas…",
         "en": "Rechecking monitored folders…",
@@ -772,6 +776,50 @@ STRINGS: Dict[str, Dict[str, str]] = {
     "main.rescan.no_missing": {
         "pt_BR": "Pastas reverificadas: nenhum item ausente encontrado na fila.",
         "en": "Folders rechecked: no missing items found in the queue.",
+    },
+    "main.rescan.new_folders_single": {
+        "pt_BR": "1 nova pasta encontrada",
+        "en": "1 new folder found",
+    },
+    "main.rescan.new_folders_plural": {
+        "pt_BR": "{count} novas pastas encontradas",
+        "en": "{count} new folders found",
+    },
+    "main.rescan.no_new_folders": {
+        "pt_BR": "Nenhuma pasta nova encontrada",
+        "en": "No new folders found",
+    },
+    "main.rescan.detail.new_files_single": {
+        "pt_BR": "1 arquivo novo",
+        "en": "1 new file",
+    },
+    "main.rescan.detail.new_files_plural": {
+        "pt_BR": "{count} arquivos novos",
+        "en": "{count} new files",
+    },
+    "main.rescan.detail.pending_single": {
+        "pt_BR": "1 pendente",
+        "en": "1 pending",
+    },
+    "main.rescan.detail.pending_plural": {
+        "pt_BR": "{count} pendentes",
+        "en": "{count} pending",
+    },
+    "main.rescan.detail.removed_single": {
+        "pt_BR": "1 item ausente removido",
+        "en": "1 missing item removed",
+    },
+    "main.rescan.detail.removed_plural": {
+        "pt_BR": "{count} itens ausentes removidos",
+        "en": "{count} missing items removed",
+    },
+    "main.rescan.detail.removed_folders_single": {
+        "pt_BR": "1 pasta removida",
+        "en": "1 folder removed",
+    },
+    "main.rescan.detail.removed_folders_plural": {
+        "pt_BR": "{count} pastas removidas",
+        "en": "{count} folders removed",
     },
 }
 

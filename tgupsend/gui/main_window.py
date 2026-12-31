@@ -65,9 +65,10 @@ from tgupsend.gui.worker import EngineWorker
 from tgupsend.gui.settings_dialog import SettingsDialog
 from tgupsend.gui.preview import LibraryPreviewDialog
 from tgupsend.gui.tray import AppTrayIcon, create_default_app_icon
+from tgupsend.gui.motion import ProgressAnimator, RotatingIconController, fade_in_widget
 from tgupsend.gui.studio import (
-    AMBER, CORAL, GREEN, MUTED, OUTLINE, PRIMARY, ElidedLabel, IconLabel as _symbol, apply_theme,
-    icon, set_tone, theme_color, ui_font,
+    AMBER, CORAL, GREEN, MUTED, OUTLINE, PRIMARY, ElidedLabel, IconLabel as _symbol, SquircleIconBadge,
+    apply_theme, icon, set_dynamic_property, set_tone, theme_color, ui_font,
 )
 
 
@@ -85,6 +86,7 @@ _FOLDER_PAGE_SIZE = 48
 class _FolderCard:
     frame: QFrame
     status: QLabel
+    new_badge: QLabel
     counts: QLabel
     pause: QPushButton
     prioritize: QPushButton
@@ -226,6 +228,12 @@ class MainWindow(QMainWindow):
         self._pending_job_controls: set[str] = set()
         self._pending_folder_controls: set[str] = set()
         self._rescan_pending = False
+        self._rescan_known_folders: set[str] = set()
+        self._rescan_added_folders: set[str] = set()
+        self._rescan_removed_folders: set[str] = set()
+        self._rescan_new_folders: set[str] = set()
+        self._rescan_feedback: dict[str, Any] | None = None
+        self._pending_rescan_report: dict[str, Any] | None = None
         self._previous_order: str | None = None
         self._folder_cards: dict[str, _FolderCard] = {}
         self._folder_payloads: dict[str, dict] = {}
@@ -252,6 +260,14 @@ class MainWindow(QMainWindow):
 
         self.setWindowIcon(create_default_app_icon())
         self._init_ui()
+        self._rescan_animator = RotatingIconController(
+            (self.btn_rescan, self.btn_folders_rescan, self.lbl_rescan_icon),
+            self._rescan_icon,
+            size=16,
+            parent=self,
+        )
+        self._upload_bar_animator = ProgressAnimator(self.bar_upload, parent=self)
+        self._compression_bar_animator = ProgressAnimator(self.bar_compression, parent=self)
         self._connect_signals()
         self._history_timer = QTimer(self)
         self._history_timer.setSingleShot(True)
@@ -263,6 +279,7 @@ class MainWindow(QMainWindow):
         self._health_timer.timeout.connect(self._refresh_health)
         self.tabs.currentChanged.connect(self._workspace_changed)
         self._reset_folders()
+        self._workspace_changed(self.tabs.currentIndex())
         self._refresh_controls()
         self._refresh_history_table()
         self._refresh_queue_table()
@@ -273,117 +290,178 @@ class MainWindow(QMainWindow):
             return tr("main.folder_single", folder=folders[0])
         return tr("main.folders_multi", count=len(folders), names=", ".join(os.path.basename(f) or f for f in folders))
 
+    def _add_nav_item(self, tab_index: int, icon_kind: str, label_key: str, badge_tone: str = MUTED) -> QPushButton:
+        button = QPushButton(tr(label_key))
+        button.setObjectName("studioNavItem")
+        button.setCursor(Qt.PointingHandCursor)
+        button.setIcon(icon(icon_kind, MUTED))
+        button.clicked.connect(lambda _checked=False, idx=tab_index: self.tabs.setCurrentIndex(idx))
+        row = QHBoxLayout(button)
+        row.setContentsMargins(0, 0, 8, 0)
+        row.addStretch()
+        badge = _label("", "studioNavBadge")
+        set_tone(badge, badge_tone)
+        badge.setFixedHeight(20)
+        badge.setAttribute(Qt.WA_TransparentForMouseEvents)
+        badge.setVisible(False)
+        row.addWidget(badge, 0, Qt.AlignVCenter)
+        self._nav_buttons[tab_index] = button
+        self._nav_badges[tab_index] = badge
+        self._nav_meta[tab_index] = (icon_kind, label_key)
+        return button
+
+    def _update_nav_badge(self, tab_index: int, count: int) -> None:
+        badge = self._nav_badges.get(tab_index)
+        if badge is None:
+            return
+        badge.setText(str(count) if count > 0 else "")
+        badge.setVisible(count > 0)
+
+    def _update_page_header(self) -> None:
+        index = self.tabs.currentIndex()
+        meta = self._nav_meta.get(index)
+        if meta is not None:
+            self.lbl_page_title.setText(tr(meta[1]))
+        show_folder_context = index in (0, 1)
+        self.lbl_folder_info.setVisible(show_folder_context)
+        self.btn_rescan.setVisible(show_folder_context)
+
     def _init_ui(self) -> None:
         central = QWidget(self)
         central.setObjectName("studioCanvas")
         self.setCentralWidget(central)
-        shell = QVBoxLayout(central)
+        shell = QHBoxLayout(central)
         shell.setContentsMargins(0, 0, 0, 0)
         shell.setSpacing(0)
-        self._header = QFrame()
-        self._header.setObjectName("studioHeader")
-        self._header_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, self._header)
-        self._header_layout.setContentsMargins(20, 12, 20, 12)
-        self._header_layout.setSpacing(8)
+
+        # Left Apple HIG Sidebar (iPadOS / macOS Split View)
+        self.sidebar = QFrame()
+        self.sidebar.setObjectName("studioSidebar")
+        self.sidebar.setFixedWidth(232)
+        side = QVBoxLayout(self.sidebar)
+        side.setContentsMargins(14, 16, 14, 14)
+        side.setSpacing(10)
+
         brand_row = QHBoxLayout()
-        brand_row.setSpacing(12)
-        mark = _symbol("send", size=20)
-        mark.setFixedSize(32, 32)
-        mark.setObjectName("studioMark")
-        brand_row.addWidget(mark)
+        brand_row.setSpacing(10)
+        brand_row.addWidget(SquircleIconBadge("send", PRIMARY, box_size=36, icon_size=20))
         brand = QVBoxLayout()
         brand.setSpacing(1)
         brand.addWidget(_label("tgupsend", "studioBrand"))
         self.lbl_subtitle = _label(tr("main.subtitle"), "studioMuted")
+        self.lbl_subtitle.setFont(ui_font(11))
         brand.addWidget(self.lbl_subtitle)
-        brand_row.addLayout(brand)
-        line = QFrame()
-        line.setObjectName("studioDivider")
-        line.setFixedSize(1, 24)
-        brand_row.addWidget(line)
+        brand_row.addLayout(brand, 1)
+        side.addLayout(brand_row)
+
         self.lbl_status_badge = _label(f"● {_status_text('idle').upper()}", "studioStatus")
         self.lbl_status_badge.setFont(ui_font(11))
-        brand_row.addWidget(self.lbl_status_badge)
-        brand_row.addWidget(_symbol("folder", OUTLINE, 16))
-        self.lbl_folder_info = ElidedLabel(self._get_folder_info_text())
-        self.lbl_folder_info.setFont(ui_font(11))
-        self.lbl_folder_info.setMinimumWidth(105)
-        brand_row.addWidget(self.lbl_folder_info, 1)
-        self._header_layout.addLayout(brand_row)
+        self.lbl_status_badge.setAlignment(Qt.AlignCenter)
+        side.addWidget(self.lbl_status_badge)
 
-        controls = QHBoxLayout()
-        self.btn_start = self._button(tr("main.btn.start"), self._on_start_clicked, QStyle.SP_MediaPlay, primary=True)
+        self.btn_start = self._button(tr("main.btn.start"), self._on_start_clicked, primary=True)
+        self.btn_start.setIcon(icon("play", "on_primary"))
+        side.addWidget(self.btn_start)
+        secondary_controls = QHBoxLayout()
+        secondary_controls.setSpacing(8)
+        self.btn_pause = self._button(tr("main.btn.pause"), self._on_pause_clicked)
+        self.btn_pause.setIcon(icon("pause", MUTED))
+        self.btn_stop = self._button(tr("main.btn.stop"), self._on_stop_clicked, danger=True)
+        self.btn_stop.setIcon(icon("stop", CORAL))
+        secondary_controls.addWidget(self.btn_pause, 1)
+        secondary_controls.addWidget(self.btn_stop, 1)
+        side.addLayout(secondary_controls)
+
+        top_div = QFrame()
+        top_div.setObjectName("studioDivider")
+        top_div.setFixedHeight(1)
+        side.addWidget(top_div)
+
+        self._nav_buttons: dict[int, QPushButton] = {}
+        self._nav_badges: dict[int, QLabel] = {}
+        self._nav_meta: dict[int, tuple[str, str]] = {}
+
+        self.lbl_nav_operation = _label(tr("main.sidebar.operation"), "studioSectionHeader")
+        side.addWidget(self.lbl_nav_operation)
+        nav_ops = QVBoxLayout()
+        nav_ops.setSpacing(3)
+        nav_ops.addWidget(self._add_nav_item(0, "queue", "main.tab.queue", PRIMARY))
+        nav_ops.addWidget(self._add_nav_item(1, "folder", "main.tab.folders", MUTED))
+        nav_ops.addWidget(self._add_nav_item(5, "alert", "recovery.title", CORAL))
+        side.addLayout(nav_ops)
+
+        side.addSpacing(6)
+        self.lbl_nav_activity = _label(tr("main.sidebar.activity"), "studioSectionHeader")
+        side.addWidget(self.lbl_nav_activity)
+        nav_act = QVBoxLayout()
+        nav_act.setSpacing(3)
+        nav_act.addWidget(self._add_nav_item(3, "history", "main.tab.history", MUTED))
+        nav_act.addWidget(self._add_nav_item(2, "logs", "main.tab.logs", MUTED))
+        nav_act.addWidget(self._add_nav_item(4, "info", "main.tab.health", MUTED))
+        side.addLayout(nav_act)
+
+        side.addStretch(1)
+
+        bottom_div = QFrame()
+        bottom_div.setObjectName("studioDivider")
+        bottom_div.setFixedHeight(1)
+        side.addWidget(bottom_div)
+
+        footer_nav = QVBoxLayout()
+        footer_nav.setSpacing(3)
         self.btn_preview = self._button(tr("main.btn.preview"), self._on_preview_clicked)
-        self.btn_rescan = self._button(tr("main.btn.rescan"), self._on_rescan_clicked, QStyle.SP_BrowserReload)
-        self.btn_rescan.setToolTip(tr("main.btn.rescan_tip"))
-        self.btn_pause = self._button(tr("main.btn.pause"), self._on_pause_clicked, QStyle.SP_MediaPause)
-        self.btn_stop = self._button(tr("main.btn.stop"), self._on_stop_clicked, QStyle.SP_MediaStop, danger=True)
+        self.btn_preview.setObjectName("studioSidebarAction")
+        self.btn_preview.setIcon(icon("folder", MUTED))
         self.btn_settings = self._button(tr("main.btn.settings"), self._on_settings_clicked)
+        self.btn_settings.setObjectName("studioSidebarAction")
         self.btn_settings.setIcon(icon("settings", MUTED))
-        for button in (self.btn_start, self.btn_preview, self.btn_rescan, self.btn_pause, self.btn_stop, self.btn_settings):
-            controls.addWidget(button)
-        self._header_layout.addLayout(controls)
-        shell.addWidget(self._header)
+        footer_nav.addWidget(self.btn_preview)
+        footer_nav.addWidget(self.btn_settings)
+        side.addLayout(footer_nav)
 
+        self.lbl_connection = ElidedLabel(tr("main.sb.connection", status=_status_text("not connected").lower()))
+        self.lbl_connection.setFont(ui_font(11))
+        side.addWidget(self.lbl_connection)
+        shell.addWidget(self.sidebar)
+
+        # Right Split View Workspace
         workspace = QWidget()
         root = QVBoxLayout(workspace)
-        root.setContentsMargins(20, 16, 20, 16)
-        root.setSpacing(16)
-        self._pipeline_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight)
-        self._pipeline_layout.setSpacing(16)
-        (self.box_upload, self.lbl_upload_file, self.bar_upload, self.lbl_upload_stats,
-         self.lbl_upload_metric, self.lbl_upload_context) = self._telemetry_card(
-            tr("main.card.upload_title"), "upload", PRIMARY, tr("main.card.upload_empty"),
-        )
-        (self.box_compression, self.lbl_comp_file, self.bar_compression, self.lbl_comp_stats,
-         self.lbl_comp_metric, self.lbl_comp_context) = self._telemetry_card(
-            tr("main.card.comp_title"), "movie", GREEN, tr("main.card.comp_empty"),
-        )
-        self.bar_compression.setObjectName("studioEncodeProgress")
-        self._pipeline_layout.addWidget(self.box_upload, 1)
-        self._pipeline_layout.addWidget(self.box_compression, 1)
-        root.addLayout(self._pipeline_layout)
+        root.setContentsMargins(22, 16, 22, 14)
+        root.setSpacing(12)
 
-        delivery = QFrame()
-        delivery.setObjectName("studioCard")
-        delivery_row = QHBoxLayout(delivery)
-        delivery_row.setContentsMargins(12, 8, 12, 8)
-        delivery_row.addWidget(_symbol("send", PRIMARY))
-        self.lbl_delivery = ElidedLabel()
-        delivery_row.addWidget(self.lbl_delivery, 1)
-        self.combo_upload_order = QComboBox()
-        self.lbl_delivery_order = _label("", "studioMuted")
-        self.lbl_delivery_order.setBuddy(self.combo_upload_order)
-        delivery_row.addWidget(self.lbl_delivery_order)
-        for mode in UPLOAD_ORDERS:
-            self.combo_upload_order.addItem("", mode)
-        self._render_upload_order_choices()
-        self.combo_upload_order.activated.connect(self._on_upload_order_activated)
-        delivery_row.addWidget(self.combo_upload_order)
-        root.addWidget(delivery)
-        self._refresh_delivery_status()
+        self._page_header = QFrame()
+        self._page_header.setObjectName("studioPageHeader")
+        header_row = QHBoxLayout(self._page_header)
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(12)
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        self.lbl_page_title = _label(tr("main.tab.queue"), "studioPageTitle")
+        title_col.addWidget(self.lbl_page_title)
+        self.lbl_folder_info = ElidedLabel(self._get_folder_info_text())
+        self.lbl_folder_info.setObjectName("studioMuted")
+        self.lbl_folder_info.setFont(ui_font(11))
+        title_col.addWidget(self.lbl_folder_info)
+        header_row.addLayout(title_col, 1)
 
-        readiness = QFrame()
-        readiness.setObjectName("studioCard")
-        strip = QHBoxLayout(readiness)
-        strip.setContentsMargins(12, 8, 12, 8)
-        strip.addWidget(_symbol("check", GREEN))
-        self.lbl_readiness = ElidedLabel(tr("main.readiness.idle"))
-        strip.addWidget(self.lbl_readiness, 1)
-        self.lbl_queue_total = _label(tr("main.queue_total", count=0, noun=tr("main.job_plural")), "studioMuted")
-        self.lbl_queue_total.setFont(ui_font(11))
-        strip.addWidget(self.lbl_queue_total)
-        root.addWidget(readiness)
+        self.btn_rescan = self._button(tr("main.btn.rescan"), self._on_rescan_clicked)
+        self.btn_rescan.setIcon(self._rescan_icon())
+        self.btn_rescan.setToolTip(tr("main.btn.rescan_tip"))
+        header_row.addWidget(self.btn_rescan, alignment=Qt.AlignVCenter)
+        root.addWidget(self._page_header)
 
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(False)
+        self.tabs.tabBar().hide()
         root.addWidget(self.tabs, 1)
         self._init_queue_tab()
         self._init_folders_tab()
 
         tab_logs = QWidget()
         logs = QVBoxLayout(tab_logs)
-        logs.setContentsMargins(0, 12, 0, 0)
+        logs.setContentsMargins(0, 0, 0, 0)
+        logs.setSpacing(10)
         self.log_viewer = QPlainTextEdit()
         self.log_viewer.setReadOnly(True)
         self.log_viewer.setMaximumBlockCount(1000)
@@ -404,30 +482,22 @@ class MainWindow(QMainWindow):
         self.health_panel.request_refresh.connect(self._refresh_health)
         self.tabs.addTab(self.health_panel, icon("info", MUTED), tr("main.tab.health"))
         self.recovery_panel = RecoveryPanel(self.worker)
-        self.tabs.addTab(self.recovery_panel, icon("info", AMBER), tr("recovery.title"))
+        self.tabs.addTab(self.recovery_panel, icon("alert", AMBER), tr("recovery.title"))
 
-        body = QScrollArea()
-        body.setWidgetResizable(True)
-        body.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        body.setWidget(workspace)
-        shell.addWidget(body, 1)
+        shell.addWidget(workspace, 1)
 
         self.status_bar = QStatusBar(self)
         self.setStatusBar(self.status_bar)
         self.status_bar.setSizeGripEnabled(False)
-        self.lbl_connection = _label(tr("main.sb.connection", status=_status_text("not connected").lower()))
-        self.status_bar.addWidget(self.lbl_connection)
-        self.lbl_sb_sent_count = _label(tr("main.sb.sent_count_plural", count=0))
+        self.lbl_sb_sent_count = _label(tr("main.sb.sent_count_plural", count=0), "studioMuted")
         self.lbl_sb_sent_count.setFont(ui_font(11))
         self.status_bar.addPermanentWidget(self.lbl_sb_sent_count)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         if hasattr(self, "_pipeline_layout"):
-            self._pipeline_layout.setDirection(QBoxLayout.TopToBottom if self.width() < 900 else QBoxLayout.LeftToRight)
-            compact = self.width() < 1040
-            self._header_layout.setDirection(QBoxLayout.TopToBottom if compact else QBoxLayout.LeftToRight)
-            self._header.setMinimumHeight(self._header_layout.sizeHint().height())
+            self._pipeline_layout.setDirection(QBoxLayout.TopToBottom if self.width() < 980 else QBoxLayout.LeftToRight)
+            compact = self.width() < 1100
             header = self.table_jobs.horizontalHeader()
             mode = QHeaderView.Fixed if compact else QHeaderView.Stretch
             if header.sectionResizeMode(0) != mode:
@@ -451,27 +521,26 @@ class MainWindow(QMainWindow):
         view = QFrame()
         view.setObjectName("studioCard")
         layout = QVBoxLayout(view)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(8)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
         header = QHBoxLayout()
-        header.addWidget(_symbol(symbol, accent, 20))
+        header.setSpacing(12)
+        header.addWidget(SquircleIconBadge(symbol, accent, box_size=36, icon_size=18))
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
         title_label = _label(title, "studioTitle")
-        header.addWidget(title_label)
+        title_col.addWidget(title_label)
         view.title_label = title_label
-        header.addStretch()
-        percentage = _label("0%")
-        percentage.setFont(ui_font())
+        name = ElidedLabel(empty)
+        name.setObjectName("studioMuted")
+        name.setFont(ui_font(12))
+        title_col.addWidget(name)
+        header.addLayout(title_col, 1)
+        percentage = _label("0%", "studioMetricHero")
+        percentage.setFont(ui_font(20))
         set_tone(percentage, accent)
         header.addWidget(percentage)
         layout.addLayout(header)
-        detail = QHBoxLayout()
-        name = ElidedLabel(empty)
-        name.setFont(ui_font())
-        metric = _label("", "studioMuted")
-        metric.setFont(ui_font(11))
-        detail.addWidget(name, 1)
-        detail.addWidget(metric)
-        layout.addLayout(detail)
         progress = QProgressBar()
         progress.setRange(0, 100)
         progress.setValue(0)
@@ -480,11 +549,16 @@ class MainWindow(QMainWindow):
         progress.valueChanged.connect(lambda value: percentage.setText(f"{value}%"))
         layout.addWidget(progress)
         bottom = QHBoxLayout()
+        bottom.setSpacing(8)
         context = _label("", "studioMuted")
+        metric = _label("", "studioMuted")
+        metric.setFont(ui_font(11))
         stats = ElidedLabel(_status_text("idle"))
+        stats.setObjectName("studioMuted")
         stats.setFont(ui_font(11))
         stats.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         bottom.addWidget(context)
+        bottom.addWidget(metric)
         bottom.addWidget(stats, 1)
         layout.addLayout(bottom)
         return view, name, progress, stats, metric, context
@@ -498,17 +572,75 @@ class MainWindow(QMainWindow):
         table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         table.setShowGrid(False)
         table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        table.verticalHeader().setDefaultSectionSize(max(41, table.fontMetrics().height() + 12))
+        table.verticalHeader().setDefaultSectionSize(max(42, table.fontMetrics().height() + 16))
         table.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         table.verticalHeader().hide()
         table.horizontalHeader().setStretchLastSection(True)
         return table
 
     def _init_queue_tab(self) -> None:
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-        layout.setContentsMargins(0, 12, 0, 0)
-        layout.setSpacing(12)
+        tab = QScrollArea()
+        tab.setWidgetResizable(True)
+        tab.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+        tab.setWidget(content)
+
+        self._pipeline_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._pipeline_layout.setSpacing(12)
+        (self.box_upload, self.lbl_upload_file, self.bar_upload, self.lbl_upload_stats,
+         self.lbl_upload_metric, self.lbl_upload_context) = self._telemetry_card(
+            tr("main.card.upload_title"), "upload", PRIMARY, tr("main.card.upload_empty"),
+        )
+        (self.box_compression, self.lbl_comp_file, self.bar_compression, self.lbl_comp_stats,
+         self.lbl_comp_metric, self.lbl_comp_context) = self._telemetry_card(
+            tr("main.card.comp_title"), "movie", GREEN, tr("main.card.comp_empty"),
+        )
+        self.bar_compression.setObjectName("studioEncodeProgress")
+        self._pipeline_layout.addWidget(self.box_upload, 1)
+        self._pipeline_layout.addWidget(self.box_compression, 1)
+        layout.addLayout(self._pipeline_layout)
+
+        self.ops_strip = QFrame()
+        self.ops_strip.setObjectName("studioCard")
+        ops_layout = QVBoxLayout(self.ops_strip)
+        ops_layout.setContentsMargins(14, 8, 14, 8)
+        ops_layout.setSpacing(6)
+        delivery_row = QHBoxLayout()
+        delivery_row.setSpacing(8)
+        delivery_row.addWidget(_symbol("send", PRIMARY, 16))
+        self.lbl_delivery = ElidedLabel()
+        delivery_row.addWidget(self.lbl_delivery, 1)
+        self.combo_upload_order = QComboBox()
+        self.lbl_delivery_order = _label("", "studioMuted")
+        self.lbl_delivery_order.setBuddy(self.combo_upload_order)
+        delivery_row.addWidget(self.lbl_delivery_order)
+        for mode in UPLOAD_ORDERS:
+            self.combo_upload_order.addItem("", mode)
+        self._render_upload_order_choices()
+        self.combo_upload_order.activated.connect(self._on_upload_order_activated)
+        delivery_row.addWidget(self.combo_upload_order)
+        ops_layout.addLayout(delivery_row)
+        self._refresh_delivery_status()
+
+        ops_divider = QFrame()
+        ops_divider.setObjectName("studioDivider")
+        ops_divider.setFixedHeight(1)
+        ops_layout.addWidget(ops_divider)
+
+        strip = QHBoxLayout()
+        strip.setSpacing(8)
+        strip.addWidget(_symbol("check", GREEN, 16))
+        self.lbl_readiness = ElidedLabel(tr("main.readiness.idle"))
+        strip.addWidget(self.lbl_readiness, 1)
+        self.lbl_queue_total = _label(tr("main.queue_total", count=0, noun=tr("main.job_plural")), "studioMuted")
+        self.lbl_queue_total.setFont(ui_font(11))
+        strip.addWidget(self.lbl_queue_total)
+        ops_layout.addLayout(strip)
+        layout.addWidget(self.ops_strip)
+
         filters = QHBoxLayout()
         self.queue_search = QLineEdit()
         self.queue_search.setPlaceholderText(tr("main.queue.search_placeholder"))
@@ -535,14 +667,24 @@ class MainWindow(QMainWindow):
         self.lbl_queue_progress = _label("", "studioMuted")
         self.lbl_queue_bytes = _label("", "studioMuted")
         self.lbl_queue_eta = _label("", "studioMuted")
-        layout.addWidget(self.lbl_encoding_queue)
-        layout.addWidget(self.lbl_upload_queue)
-        layout.addWidget(self.lbl_queue_progress)
-        layout.addWidget(self.lbl_queue_bytes)
-        layout.addWidget(self.lbl_queue_eta)
+        metrics_strip = QFrame()
+        metrics_strip.setObjectName("studioMetricStrip")
+        metrics_grid = QGridLayout(metrics_strip)
+        metrics_grid.setContentsMargins(10, 6, 10, 6)
+        metrics_grid.setHorizontalSpacing(16)
+        metrics_grid.setVerticalSpacing(4)
+        metrics_grid.addWidget(self.lbl_queue_progress, 0, 0)
+        metrics_grid.addWidget(self.lbl_queue_bytes, 0, 1)
+        metrics_grid.addWidget(self.lbl_queue_eta, 0, 2)
+        metrics_grid.addWidget(self.lbl_encoding_queue, 1, 0)
+        metrics_grid.addWidget(self.lbl_upload_queue, 1, 1, 1, 2)
+        for col in range(3):
+            metrics_grid.setColumnStretch(col, 1)
         for label in (self.lbl_encoding_queue, self.lbl_upload_queue, self.lbl_queue_progress,
                       self.lbl_queue_bytes, self.lbl_queue_eta):
+            label.setFont(ui_font(11))
             label.setWordWrap(True)
+        layout.addWidget(metrics_strip)
         self.table_jobs = self._table([tr(f"main.queue.col.{column}") for column in _QUEUE_COLUMNS])
         self.table_jobs.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table_jobs.setMinimumHeight(166)
@@ -620,9 +762,11 @@ class MainWindow(QMainWindow):
         panel.addWidget(inset)
 
         actions = QHBoxLayout()
-        self.btn_job_pause = self._button(tr("main.job.pause"), self._toggle_job_pause, QStyle.SP_MediaPause)
+        self.btn_job_pause = self._button(tr("main.job.pause"), self._toggle_job_pause)
+        self.btn_job_pause.setIcon(icon("pause", MUTED))
         self.btn_job_cancel = self._button(tr("main.job.cancel"), lambda: self._submit_job_control("cancel"), danger=True)
-        self.btn_job_retry = self._button(tr("main.job.retry"), lambda: self._submit_job_control("retry"), QStyle.SP_BrowserReload)
+        self.btn_job_retry = self._button(tr("main.job.retry"), lambda: self._submit_job_control("retry"))
+        self.btn_job_retry.setIcon(icon("refresh", PRIMARY))
         self.btn_job_priority = QPushButton(tr("main.job.priority"))
         self.btn_job_priority.setCursor(Qt.PointingHandCursor)
         priority_menu = QMenu(self.btn_job_priority)
@@ -649,11 +793,26 @@ class MainWindow(QMainWindow):
         tab = QWidget()
         layout = QVBoxLayout(tab)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+        self.folders_rescan_banner = QFrame()
+        self.folders_rescan_banner.setObjectName("studioRescanBanner")
+        banner_row = QHBoxLayout(self.folders_rescan_banner)
+        banner_row.setContentsMargins(12, 8, 12, 8)
+        banner_row.setSpacing(8)
+        self.lbl_rescan_icon = QLabel()
+        self.lbl_rescan_icon.setFixedSize(16, 16)
+        self.lbl_rescan_icon.setAlignment(Qt.AlignCenter)
+        banner_row.addWidget(self.lbl_rescan_icon)
+        self.lbl_rescan_status = _label("", "studioMuted")
+        self.lbl_rescan_status.setWordWrap(True)
+        banner_row.addWidget(self.lbl_rescan_status, 1)
+        self.folders_rescan_banner.setVisible(False)
+        layout.addWidget(self.folders_rescan_banner)
         self._folder_scroll = QScrollArea()
         self._folder_scroll.setWidgetResizable(True)
         content = QWidget()
         self._folder_grid = QGridLayout(content)
-        self._folder_grid.setContentsMargins(0, 12, 0, 0)
+        self._folder_grid.setContentsMargins(0, 0, 0, 0)
         self._folder_grid.setSpacing(12)
         self._folder_grid.setAlignment(Qt.AlignTop)
         self._folder_scroll.setWidget(content)
@@ -662,7 +821,8 @@ class MainWindow(QMainWindow):
         self.btn_folders_previous = self._button(tr("common.previous"), lambda: self._turn_folder_page(-1))
         self.btn_folders_next = self._button(tr("common.next"), lambda: self._turn_folder_page(1))
         self.lbl_folders_page = _label("", "studioMuted")
-        self.btn_folders_rescan = self._button(tr("main.btn.rescan"), self._on_rescan_clicked, QStyle.SP_BrowserReload)
+        self.btn_folders_rescan = self._button(tr("main.btn.rescan"), self._on_rescan_clicked)
+        self.btn_folders_rescan.setIcon(self._rescan_icon())
         self.btn_folders_rescan.setToolTip(tr("main.btn.rescan_tip"))
         self.btn_reset_folder_priority = self._button(tr("main.folders.reset_priority"), self._reset_folder_priority)
         for widget in (self.btn_folders_previous, self.btn_folders_next, self.lbl_folders_page):
@@ -698,9 +858,10 @@ class MainWindow(QMainWindow):
         self.btn_folders_previous.setEnabled(self._folder_offset > 0)
         self.btn_folders_next.setEnabled(end < total)
         self.tabs.setTabText(1, tr("main.tab.folders_count", count=total) if total else tr("main.tab.folders"))
+        self._update_nav_badge(1, total)
 
     def _arrange_folders(self) -> None:
-        columns = 1 if self.width() < 900 else 2
+        columns = 1 if self.width() < 980 else 2
         if columns != self._folder_columns:
             self._folder_columns = columns
             for index, card in enumerate(self._folder_cards.values()):
@@ -737,6 +898,7 @@ class MainWindow(QMainWindow):
         self.worker.view_reset.connect(self._reset_queue_view)
         self.worker.job_control_finished.connect(self._on_job_control_finished)
         self.worker.folder_control_finished.connect(self._on_folder_control_finished)
+        self.worker.rescan_report.connect(self._on_rescan_report)
         self.worker.rescan_finished.connect(self._on_rescan_finished)
         self.worker.upload_order_finished.connect(self._on_upload_order_finished)
         self.worker.history_updated.connect(self._show_history)
@@ -775,31 +937,183 @@ class MainWindow(QMainWindow):
             self._on_config_updated(self.cfg | {"excluded_paths": dialog.excluded_paths})
         dialog.deleteLater()
 
-    def _on_rescan_clicked(self) -> None:
-        if not self.btn_rescan.isEnabled():
+    @staticmethod
+    def _rescan_icon():
+        return icon("refresh", PRIMARY)
+
+    def _sync_rescan_buttons(self) -> None:
+        label = tr("main.btn.rescanning") if self._rescan_pending else tr("main.btn.rescan")
+        tip = tr("main.btn.rescan_tip")
+        for button in (self.btn_rescan, self.btn_folders_rescan):
+            button.setText(label)
+            button.setToolTip(tip)
+            set_dynamic_property(button, "rescanning", self._rescan_pending)
+
+    def _set_rescan_pending(self, pending: bool) -> None:
+        self._rescan_pending = pending
+        if pending:
+            self._rescan_animator.start()
+        else:
+            self._rescan_animator.stop()
+        self._sync_rescan_buttons()
+
+    def _clear_new_folder_highlights(self) -> None:
+        if not self._rescan_new_folders:
             return
-        self._rescan_pending = True
+        previous = set(self._rescan_new_folders)
+        self._rescan_new_folders.clear()
+        for key in previous:
+            if (card := self._folder_cards.get(key)) is not None:
+                self._render_folder_card(card)
+
+    def _format_rescan_summary(self, feedback: dict[str, Any]) -> str:
+        state = feedback.get("state")
+        if state == "running":
+            return tr("main.rescan.started")
+        if state == "error":
+            return feedback.get("error") or tr("worker.rescan_error")
+        new_folders = int(feedback.get("new_folders", 0))
+        if new_folders == 1:
+            headline = tr("main.rescan.new_folders_single")
+        elif new_folders > 1:
+            headline = tr("main.rescan.new_folders_plural", count=new_folders)
+        else:
+            headline = tr("main.rescan.no_new_folders")
+        parts = [headline]
+        new_files = int(feedback.get("new_files", 0))
+        pending = int(feedback.get("pending", 0))
+        removed = int(feedback.get("removed", 0))
+        removed_folders = int(feedback.get("removed_folders", 0))
+        if new_files == 1:
+            parts.append(tr("main.rescan.detail.new_files_single"))
+        elif new_files > 1:
+            parts.append(tr("main.rescan.detail.new_files_plural", count=new_files))
+        elif pending == 1:
+            parts.append(tr("main.rescan.detail.pending_single"))
+        elif pending > 1:
+            parts.append(tr("main.rescan.detail.pending_plural", count=pending))
+        if removed == 1:
+            parts.append(tr("main.rescan.detail.removed_single"))
+        elif removed > 1:
+            parts.append(tr("main.rescan.detail.removed_plural", count=removed))
+        if removed_folders == 1:
+            parts.append(tr("main.rescan.detail.removed_folders_single"))
+        elif removed_folders > 1:
+            parts.append(tr("main.rescan.detail.removed_folders_plural", count=removed_folders))
+        return "  ·  ".join(parts)
+
+    def _render_rescan_feedback(self, *, animate: bool = False) -> None:
+        feedback = self._rescan_feedback
+        if not feedback:
+            self.folders_rescan_banner.setVisible(False)
+            return
+        state = feedback.get("state")
+        text = self._format_rescan_summary(feedback)
+        self.lbl_rescan_status.setText(text)
+        if state == "running":
+            tone = PRIMARY
+        elif state == "error":
+            tone = CORAL
+            self.lbl_rescan_icon.setPixmap(icon("alert", CORAL).pixmap(16, 16))
+        elif int(feedback.get("new_folders", 0)) > 0:
+            tone = GREEN
+            self.lbl_rescan_icon.setPixmap(icon("check", GREEN).pixmap(16, 16))
+        else:
+            tone = PRIMARY if int(feedback.get("new_files", 0)) > 0 or int(feedback.get("pending", 0)) > 0 else MUTED
+            self.lbl_rescan_icon.setPixmap(icon("info", tone).pixmap(16, 16))
+        set_tone(self.folders_rescan_banner, tone)
+        set_tone(self.lbl_rescan_status, tone)
+        was_visible = self.folders_rescan_banner.isVisible()
+        if animate and not was_visible:
+            fade_in_widget(self.folders_rescan_banner)
+        else:
+            self.folders_rescan_banner.setVisible(True)
+
+    def _complete_rescan_feedback(
+        self,
+        *,
+        new_keys: set[str],
+        new_files: int = 0,
+        pending: int = 0,
+        removed: int = 0,
+        removed_folders: int = 0,
+        total: int = 0,
+    ) -> None:
+        self._rescan_new_folders = set(new_keys)
+        for key in self._rescan_new_folders:
+            if (card := self._folder_cards.get(key)) is not None:
+                self._render_folder_card(card)
+        self._rescan_feedback = {
+            "state": "found" if self._rescan_new_folders else "none",
+            "new_folders": len(self._rescan_new_folders),
+            "new_files": new_files,
+            "pending": pending,
+            "removed": removed,
+            "removed_folders": removed_folders,
+            "total": total,
+        }
+        self._render_rescan_feedback()
+        self.status_bar.showMessage(self._format_rescan_summary(self._rescan_feedback), 7000)
+
+    def _on_rescan_clicked(self) -> None:
+        if not self.btn_rescan.isEnabled() or self._rescan_pending:
+            return
+        self._rescan_known_folders = set(self._folder_payloads.keys())
+        self._rescan_added_folders.clear()
+        self._rescan_removed_folders.clear()
+        self._pending_rescan_report = None
+        self._clear_new_folder_highlights()
+        self._rescan_feedback = {"state": "running"}
+        self._set_rescan_pending(True)
+        self._render_rescan_feedback(animate=True)
         self._refresh_controls()
         self.status_bar.showMessage(tr("main.rescan.started"), 5000)
         self.worker.rescan_folders()
 
+    @Slot(dict)
+    def _on_rescan_report(self, report: dict) -> None:
+        self._pending_rescan_report = report
+        discovered = report.get("folders") or {}
+        if not isinstance(discovered, dict):
+            return
+        watch_roots = {os.path.normcase(os.path.abspath(f)) for f in get_watch_folders(self._runtime_cfg)}
+        removed_keys = [key for key in list(self._folder_payloads) if key not in discovered and key not in watch_roots]
+        for key in removed_keys:
+            payload = self._folder_payloads.get(key)
+            if payload is not None:
+                self._on_folder_status({"folder": payload["folder"], "removed": True})
+        for payload in discovered.values():
+            if isinstance(payload, dict) and payload.get("folder"):
+                self._on_folder_status(payload)
+
     @Slot(bool, int, str)
     def _on_rescan_finished(self, live_running: bool, removed: int, error: str) -> None:
         if error:
-            self._rescan_pending = False
+            self._pending_rescan_report = None
+            self._set_rescan_pending(False)
+            self._rescan_feedback = {"state": "error", "error": error}
+            self._render_rescan_feedback()
             self._refresh_controls()
             self.status_bar.showMessage(error, 7000)
             return
         if live_running:
             return
-        self._rescan_pending = False
+        report = self._pending_rescan_report or {}
+        self._pending_rescan_report = None
+        new_keys = (set(self._folder_payloads) - self._rescan_known_folders) | (
+            self._rescan_added_folders & set(self._folder_payloads)
+        )
+        self._set_rescan_pending(False)
+        self._complete_rescan_feedback(
+            new_keys=new_keys,
+            new_files=int(report.get("new_files", 0)),
+            removed=removed,
+            removed_folders=len(self._rescan_removed_folders),
+            total=int(report.get("total_files", 0)),
+        )
         self._refresh_controls()
         self._schedule_queue_refresh()
         self.recovery_panel.refresh()
-        if removed:
-            self.status_bar.showMessage(tr("main.rescan.pruned", removed=removed), 7000)
-        else:
-            self.status_bar.showMessage(tr("main.rescan.no_missing"), 5000)
 
     def _refresh_upload_order(self) -> None:
         with self._block_signals(self.combo_upload_order):
@@ -884,8 +1198,7 @@ class MainWindow(QMainWindow):
         self.lbl_folder_info.setText(self._get_folder_info_text())
         self.btn_start.setText(tr("main.btn.start"))
         self.btn_preview.setText(tr("main.btn.preview"))
-        self.btn_rescan.setText(tr("main.btn.rescan"))
-        self.btn_rescan.setToolTip(tr("main.btn.rescan_tip"))
+        self._sync_rescan_buttons()
         self.btn_stop.setText(tr("main.btn.stop"))
         self.btn_settings.setText(tr("main.btn.settings"))
         self.box_upload.title_label.setText(tr("main.card.upload_title"))
@@ -904,13 +1217,17 @@ class MainWindow(QMainWindow):
         self._refresh_folder_page()
         self.btn_folders_previous.setText(tr("common.previous"))
         self.btn_folders_next.setText(tr("common.next"))
-        self.btn_folders_rescan.setText(tr("main.btn.rescan"))
-        self.btn_folders_rescan.setToolTip(tr("main.btn.rescan_tip"))
+        self._render_rescan_feedback()
         self.btn_reset_folder_priority.setText(tr("main.folders.reset_priority"))
+        self.lbl_nav_operation.setText(tr("main.sidebar.operation"))
+        self.lbl_nav_activity.setText(tr("main.sidebar.activity"))
+        for idx, (_icon_kind, label_key) in self._nav_meta.items():
+            self._nav_buttons[idx].setText(tr(label_key))
         self.tabs.setTabText(2, tr("main.tab.logs"))
         self.tabs.setTabText(3, tr("main.tab.history"))
         self.tabs.setTabText(4, tr("main.tab.health"))
         self.tabs.setTabText(5, tr("recovery.title"))
+        self._update_page_header()
         self.btn_clear_logs.setText(tr("main.btn.clear_logs"))
 
         self.queue_search.setPlaceholderText(tr("main.queue.search_placeholder"))
@@ -1006,7 +1323,11 @@ class MainWindow(QMainWindow):
         self._paused = paused
         self._engine_status = "paused" if paused else "running" if running else "stopped"
         if not running:
-            self._rescan_pending = False
+            if self._rescan_pending:
+                self._set_rescan_pending(False)
+                if self._rescan_feedback and self._rescan_feedback.get("state") == "running":
+                    self._rescan_feedback = None
+                    self._render_rescan_feedback()
             self._set_connection("not connected")
             self.lbl_readiness.setText(tr("main.readiness.idle"))
             if command == "start" and not self._delivery_payload:
@@ -1031,7 +1352,11 @@ class MainWindow(QMainWindow):
             self._running = status != "stopped"
             self._paused = status == "paused"
             if not self._running:
-                self._rescan_pending = False
+                if self._rescan_pending:
+                    self._set_rescan_pending(False)
+                    if self._rescan_feedback and self._rescan_feedback.get("state") == "running":
+                        self._rescan_feedback = None
+                        self._render_rescan_feedback()
                 self._set_connection("not connected")
             self._refresh_controls()
 
@@ -1063,6 +1388,7 @@ class MainWindow(QMainWindow):
         self.combo_upload_order.setEnabled(available)
         self.btn_pause.setEnabled(available and self._running)
         self.btn_pause.setText(tr("main.btn.resume") if self._paused else tr("main.btn.pause"))
+        self.btn_pause.setIcon(icon("play", PRIMARY) if self._paused else icon("pause", MUTED))
         self.btn_stop.setEnabled(available and self._running)
         self.btn_settings.setEnabled(available)
         self.btn_refresh_hist.setEnabled(available and not self._history_pending)
@@ -1087,7 +1413,14 @@ class MainWindow(QMainWindow):
         self._job_activity.clear()
         self._pending_job_controls.clear()
         self._pending_folder_controls.clear()
-        self._rescan_pending = False
+        self._set_rescan_pending(False)
+        self._rescan_known_folders.clear()
+        self._rescan_added_folders.clear()
+        self._rescan_removed_folders.clear()
+        self._rescan_new_folders.clear()
+        self._pending_rescan_report = None
+        self._rescan_feedback = None
+        self._render_rescan_feedback()
         self._delivery_payload = {}
         self._refresh_delivery_status()
         self.table_jobs.setRowCount(0)
@@ -1099,10 +1432,10 @@ class MainWindow(QMainWindow):
         self._upload_path = self._compression_path = self._readiness_path = ""
         self.lbl_upload_file.setText(tr("main.card.upload_empty"))
         self.lbl_upload_stats.setText(_status_text("idle"))
-        self.bar_upload.setValue(0)
+        self._upload_bar_animator.set_value(0)
         self.lbl_comp_file.setText(tr("main.card.comp_empty"))
         self.lbl_comp_stats.setText(_status_text("idle"))
-        self.bar_compression.setValue(0)
+        self._compression_bar_animator.set_value(0)
         for label in (self.lbl_upload_metric, self.lbl_upload_context, self.lbl_comp_metric, self.lbl_comp_context):
             label.clear()
         self.lbl_readiness.setText(tr("main.readiness.idle"))
@@ -1128,6 +1461,9 @@ class MainWindow(QMainWindow):
                 return
             del self._folder_payloads[key]
             self._pending_folder_controls.discard(key)
+            self._rescan_new_folders.discard(key)
+            if self._rescan_pending:
+                self._rescan_removed_folders.add(key)
             if self._pinned_folder == key:
                 self._pinned_folder = None
             total = len(self._folder_payloads)
@@ -1136,6 +1472,8 @@ class MainWindow(QMainWindow):
             self._show_folder_page()
             return
         is_new = key not in self._folder_payloads
+        if is_new and self._rescan_pending:
+            self._rescan_added_folders.add(key)
         self._folder_payloads[key] = payload
         previous_pin = self._pinned_folder
         if payload.get("manual_preferred"):
@@ -1160,11 +1498,16 @@ class MainWindow(QMainWindow):
         frame.setObjectName("studioCard")
         layout = QVBoxLayout(frame)
         layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
         heading = QHBoxLayout()
-        heading.addWidget(_symbol("folder"))
+        heading.setSpacing(10)
+        heading.addWidget(SquircleIconBadge("folder", PRIMARY, box_size=34, icon_size=17))
         name = ElidedLabel(os.path.basename(os.path.normpath(path)) or path)
         name.setObjectName("studioTitle")
         heading.addWidget(name, 1)
+        new_badge = _label(tr("main.folders.new_badge"), "studioNewBadge")
+        new_badge.setVisible(False)
+        heading.addWidget(new_badge)
         status_label = _label("")
         status_label.setFont(ui_font(11))
         heading.addWidget(status_label)
@@ -1183,12 +1526,17 @@ class MainWindow(QMainWindow):
         actions.addStretch()
         layout.addLayout(actions)
         self._folder_grid.addWidget(frame, *divmod(len(self._folder_cards), self._folder_columns))
-        card = self._folder_cards[key] = _FolderCard(frame, status_label, counts_label, pause, prioritize, payload)
+        card = self._folder_cards[key] = _FolderCard(frame, status_label, new_badge, counts_label, pause, prioritize, payload)
         self._render_folder_card(card)
         self._refresh_folder_controls(key, card)
 
     def _render_folder_card(self, card: _FolderCard) -> None:
         payload = card.payload
+        key = os.path.normcase(payload["folder"])
+        is_new_folder = key in self._rescan_new_folders
+        card.new_badge.setText(tr("main.folders.new_badge"))
+        card.new_badge.setVisible(is_new_folder)
+        set_dynamic_property(card.frame, "newFolder", is_new_folder)
         state = "paused" if payload.get("paused") else payload.get("status") or ""
         status = _status_text(state)
         strict = self.cfg["upload_order"] == "folder"
@@ -1319,6 +1667,8 @@ class MainWindow(QMainWindow):
         noun = tr("main.job_singular") if pending == 1 else tr("main.job_plural")
         self.lbl_queue_total.setText(tr("main.queue_total", count=pending, noun=noun))
         self.tabs.setTabText(0, tr("main.tab.queue_count", count=pending) if pending else tr("main.tab.queue"))
+        self._update_nav_badge(0, pending)
+        self._update_nav_badge(5, int(payload.get("failed", 0)))
 
     @Slot(dict)
     def _on_job_changed(self, job: dict) -> None:
@@ -1629,7 +1979,7 @@ class MainWindow(QMainWindow):
         self.lbl_upload_file.setText(filename)
         self.lbl_upload_context.setText(tr("main.upload.preparing"))
         self.lbl_upload_metric.setText(f"{_size_text(0)} / {_size_text(size)}")
-        self.bar_upload.setValue(0)
+        self._upload_bar_animator.set_value(0)
         text = tr("main.upload.starting", ftype=ftype)
         self.lbl_upload_stats.setText(text)
         self._set_job_activity(path, text)
@@ -1644,7 +1994,7 @@ class MainWindow(QMainWindow):
         if eta is not None:
             text += f" · ETA {eta}"
         if path == self._upload_path:
-            self.bar_upload.setValue(pct)
+            self._upload_bar_animator.set_value(pct)
             self.lbl_upload_metric.setText(transfer)
             self.lbl_upload_context.setText(tr("main.upload.transferring"))
             self.lbl_upload_stats.setText(text)
@@ -1653,7 +2003,7 @@ class MainWindow(QMainWindow):
     @Slot(str, str, object)
     def _on_upload_finished(self, path: str, filename: str, size: int) -> None:
         if path == self._upload_path:
-            self.bar_upload.setValue(100)
+            self._upload_bar_animator.set_value(100)
             self.lbl_upload_metric.setText(_size_text(size))
             self.lbl_upload_context.setText(tr("main.upload.confirmed"))
             self.lbl_upload_stats.setText(tr("main.upload.completed"))
@@ -1711,7 +2061,7 @@ class MainWindow(QMainWindow):
         self.lbl_comp_file.setText(filename)
         self.lbl_comp_metric.setText(f"{size_mb:.0f} → {target_mb:.0f} MiB")
         self.lbl_comp_context.setText(tr("main.comp.encoding"))
-        self.bar_compression.setValue(0)
+        self._compression_bar_animator.set_value(0)
         self._set_compression_stats(tr("main.comp.compressing"))
 
     @Slot(str, str)
@@ -1733,13 +2083,13 @@ class MainWindow(QMainWindow):
         self, path: str, filename: str, pct: int, speed: str, eta: str, bar: str
     ) -> None:
         if path == self._compression_path:
-            self.bar_compression.setValue(pct)
+            self._compression_bar_animator.set_value(pct)
             self._set_compression_stats(f"{speed.removesuffix('x')}x {eta}".strip() if speed else eta or tr("main.comp.compressing"))
 
     @Slot(str, str, str, float)
     def _on_compression_finished(self, path: str, filename: str, comp_path: str, final_mb: float) -> None:
         if path == self._compression_path:
-            self.bar_compression.setValue(100)
+            self._compression_bar_animator.set_value(100)
             self.lbl_comp_context.setText(tr("main.comp.finished"))
             self._set_compression_stats(tr("main.comp.finished_stats", mb=final_mb))
 
@@ -1755,11 +2105,19 @@ class MainWindow(QMainWindow):
     def _on_scan_finished(self, total: int, skipped: int, pending: int) -> None:
         self._append_log(tr("main.log.scan_finished", total=total, skipped=skipped, pending=pending))
         if self._rescan_pending:
-            self._rescan_pending = False
+            new_keys = (set(self._folder_payloads) - self._rescan_known_folders) | (
+                self._rescan_added_folders & set(self._folder_payloads)
+            )
+            self._set_rescan_pending(False)
+            self._complete_rescan_feedback(
+                new_keys=new_keys,
+                pending=pending,
+                removed_folders=len(self._rescan_removed_folders),
+                total=total,
+            )
             self._refresh_controls()
             self._schedule_queue_refresh()
             self.recovery_panel.refresh()
-            self.status_bar.showMessage(tr("main.rescan.finished", total=total, pending=pending), 6500)
 
     @Slot(str, str, int, int)
     def _on_folder_started(self, path: str, name: str, pending: int, sent: int) -> None:
@@ -1793,7 +2151,13 @@ class MainWindow(QMainWindow):
         self.log_viewer.appendPlainText(self._log_line(text, level, ts))
         self.log_viewer.moveCursor(QTextCursor.End)
 
-    def _workspace_changed(self, _index: int) -> None:
+    def _workspace_changed(self, index: int) -> None:
+        for tab_idx, button in self._nav_buttons.items():
+            active = tab_idx == index
+            set_dynamic_property(button, "active", active)
+            icon_kind = self._nav_meta[tab_idx][0]
+            button.setIcon(icon(icon_kind, PRIMARY if active else MUTED))
+        self._update_page_header()
         if self.tabs.currentWidget() is self.health_panel:
             self._refresh_health()
             self._health_timer.start()
@@ -1894,6 +2258,9 @@ class MainWindow(QMainWindow):
             return
         if not self._closing:
             self._closing = True
+            self._set_rescan_pending(False)
+            self._upload_bar_animator.stop()
+            self._compression_bar_animator.stop()
             self._history_timer.stop()
             self._queue_timer.stop()
             self._health_timer.stop()

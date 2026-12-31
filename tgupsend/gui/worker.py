@@ -7,16 +7,19 @@ import logging
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QObject, Signal
 
-from tgupsend.core.config import close_logging, get_watch_folders, read_operation_logs, setup_logging
+from tgupsend.core.config import (
+    PathExclusions, close_logging, get_ignored_folders, get_watch_folders, read_operation_logs, setup_logging,
+)
 from tgupsend.core.db import (
     InstallationLock, SentFilesDB, destination_key, read_queue_page, read_queue_timing,
     read_recovery_history, read_recovery_page,
 )
-from tgupsend.core.engine import UploaderEngine
+from tgupsend.core.engine import SUPPORTED, UploaderEngine, is_ignored_path
 from tgupsend.core.events import EventEmitter
 from tgupsend.core.i18n import tr
 from tgupsend.gui.signals import EngineSignals, QtEventBridge
@@ -34,6 +37,7 @@ class EngineWorker(QObject):
     view_reset = Signal()
     job_control_finished = Signal(object, str, bool)  # id, action, applied
     folder_control_finished = Signal(str, str, bool)  # folder, action, applied
+    rescan_report = Signal(dict)
     rescan_finished = Signal(bool, int, str)  # live_running, removed_count, error
     upload_order_finished = Signal(str, bool)
     history_updated = Signal(int, list, int, int, int, str)
@@ -139,18 +143,85 @@ class EngineWorker(QObject):
                 self.rescan_finished.emit(True, 0, "")
                 return
             path = self.cfg["db_file"]
+            dest = destination_key(self.cfg)
+            watch_folders = [os.path.abspath(root) for root in get_watch_folders(self.cfg)]
             removed = 0
+            db: Optional[SentFilesDB] = None
             if os.path.isfile(path):
                 with InstallationLock(path, self.cfg["telegram_session_name"]):
                     db = SentFilesDB(path)
-                    cancelled, _ = db.prune_missing(destination_key(self.cfg), get_watch_folders(self.cfg))
+                    cancelled, _ = db.prune_missing(dest, watch_folders)
                     removed = len(cancelled)
                     for job_id in cancelled:
                         db.delete_job_upload_checkpoints(job_id)
+            report = self._scan_stopped_folders(watch_folders, db, dest)
+            report["removed"] = removed
+            self.rescan_report.emit(report)
             self.rescan_finished.emit(False, removed, "")
         except Exception:
             logger.exception("Desktop could not recheck folders")
             self.rescan_finished.emit(False, 0, tr("worker.rescan_error"))
+
+    def _scan_stopped_folders(
+        self,
+        watch_folders: list[str],
+        db: Optional[SentFilesDB],
+        dest: str,
+    ) -> dict[str, Any]:
+        ignored = get_ignored_folders(self.cfg)
+        excluded = PathExclusions(self.cfg.get("excluded_paths"))
+        root_keys = {os.path.normcase(root) for root in watch_folders}
+        discovered: dict[str, dict[str, Any]] = {
+            os.path.normcase(root): {"folder": root, "status": "watch_root", "counts": {}}
+            for root in watch_folders
+        }
+        total_files = 0
+        new_files = 0
+        for root in watch_folders:
+            if not os.path.isdir(root) or is_ignored_path(root, ignored) or root in excluded:
+                continue
+            for directory, dirs, files in os.walk(root):
+                dirs[:] = [
+                    name for name in dirs
+                    if name.casefold() not in ignored and os.path.join(directory, name) not in excluded
+                ]
+                eligible = []
+                for name in files:
+                    if Path(name).suffix.lower() not in SUPPORTED:
+                        continue
+                    file_path = os.path.join(directory, name)
+                    if file_path in excluded or os.path.islink(file_path):
+                        continue
+                    eligible.append(file_path)
+                if not eligible:
+                    continue
+                total_files += len(eligible)
+                key = os.path.normcase(directory)
+                counts = db.folder_status(dest, directory) if db is not None else {}
+                tracked_count = sum(counts.values())
+                untracked = max(0, len(eligible) - tracked_count)
+                new_files += untracked
+                display_counts = dict(counts)
+                if untracked:
+                    display_counts["waiting"] = display_counts.get("waiting", 0) + untracked
+                if display_counts.get("waiting") or display_counts.get("retry"):
+                    status = "waiting"
+                elif display_counts.get("sent"):
+                    status = "completed"
+                elif key in root_keys:
+                    status = "watch_root"
+                else:
+                    status = "waiting"
+                discovered[key] = {
+                    "folder": directory,
+                    "status": status,
+                    "counts": display_counts,
+                }
+        return {
+            "folders": discovered,
+            "total_files": total_files,
+            "new_files": new_files,
+        }
 
     def _control_folder(self, folder: str, action: str) -> None:
         applied = False

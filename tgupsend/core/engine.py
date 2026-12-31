@@ -250,6 +250,9 @@ def run_initial_scan(uploader, watch_folder, tracker, stop_event=None) -> None:
                         batch.clear()
     if batch:
         pending += batch_notify(batch)
+    flush_folders = getattr(uploader, "_flush_dirty_folders", None)
+    if flush_folders is not None:
+        flush_folders()
     uploader.emitter.emit(EventType.SCAN_FINISHED, total=total, skipped=total - pending, pending=pending)
 
 
@@ -572,6 +575,17 @@ class UploaderEngine:
         with self._sync:
             self._dirty_folders.update(dict.fromkeys(folders))
         self._scan_wake.set()
+
+    def _flush_dirty_folders(self) -> None:
+        while True:
+            with self._sync:
+                folders = tuple(islice(self._dirty_folders, 128))
+                for folder in folders:
+                    del self._dirty_folders[folder]
+            if not folders:
+                break
+            for folder in folders:
+                self._publish_folder(folder)
 
     def _emit_queue_snapshot(self) -> None:
         with self._sync:

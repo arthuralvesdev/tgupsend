@@ -10,11 +10,12 @@ from datetime import datetime, timezone
 from typing import Any
 
 from PySide6.QtCore import QIODevice, QSaveFile, Qt, Signal
-from PySide6.QtWidgets import QFileDialog, QFormLayout, QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget
 
 from tgupsend.core.config import get_watch_folders
 from tgupsend.core.compressor import SUBPROCESS_EXTRA
 from tgupsend.core.i18n import STRINGS, tr
+from tgupsend.gui.studio import PRIMARY, icon
 
 
 _HEALTH_FIELDS = (
@@ -119,8 +120,16 @@ class HealthPanel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 12, 0, 0)
+        layout.setSpacing(12)
+        card = QFrame()
+        card.setObjectName("studioCard")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(18, 16, 18, 16)
+        card_layout.setSpacing(12)
         self._form = QFormLayout()
-        layout.addLayout(self._form)
+        self._form.setSpacing(10)
+        card_layout.addLayout(self._form)
         self._values: dict[str, QLabel] = {}
         self._row_labels: dict[str, QLabel] = {}
         for key in _HEALTH_FIELDS:
@@ -131,14 +140,23 @@ class HealthPanel(QWidget):
             self._values[key] = value
             row_label = self._form.labelForField(value)
             if isinstance(row_label, QLabel):
+                row_label.setObjectName("studioMuted")
                 self._row_labels[key] = row_label
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
         self.refresh_button = QPushButton(tr("common.refresh"))
+        self.refresh_button.setCursor(Qt.PointingHandCursor)
+        self.refresh_button.setIcon(icon("refresh", PRIMARY))
         self.refresh_button.clicked.connect(self.request_refresh.emit)
-        layout.addWidget(self.refresh_button)
+        actions.addWidget(self.refresh_button)
         self.export_button = QPushButton(tr("health.export_json"))
+        self.export_button.setCursor(Qt.PointingHandCursor)
         self.export_button.clicked.connect(self._export)
         self.export_button.setEnabled(False)
-        layout.addWidget(self.export_button)
+        actions.addWidget(self.export_button)
+        actions.addStretch()
+        card_layout.addLayout(actions)
+        layout.addWidget(card)
         layout.addStretch(1)
         self._snapshot: dict[str, Any] = {}
         self._raw_snapshot: dict[str, Any] = {}
