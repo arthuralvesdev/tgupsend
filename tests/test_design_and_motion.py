@@ -332,3 +332,68 @@ class TestRescanAnimationAndRecoveryUI(TestCase):
         panel._finished(1, 1, "")
         self.assertFalse(panel.feedback.isHidden())
         self.assertEqual(panel.feedback.property("tone"), GREEN)
+
+    def test_apple_sidebar_navigation_contextual_visibility_and_i18n(self):
+        self.window.show()
+        QCoreApplication.processEvents()
+
+        self.assertEqual(self.window.sidebar.objectName(), "studioSidebar")
+        self.assertTrue(self.window.tabs.tabBar().isHidden())
+        self.assertEqual(self.window.lbl_nav_operation.text(), "OPERATION")
+        self.assertEqual(self.window.lbl_nav_activity.text(), "ACTIVITY")
+        self.assertEqual(self.window.tabs.currentIndex(), 0)
+        self.assertTrue(self.window._nav_buttons[0].property("active"))
+        self.assertEqual(self.window.lbl_page_title.text(), "Queue")
+        self.assertTrue(self.window.box_upload.isVisible())
+        self.assertTrue(self.window.box_compression.isVisible())
+        self.assertTrue(self.window.ops_strip.isVisible())
+        self.assertTrue(self.window.btn_rescan.isVisible())
+
+        # Navigate to Folders via sidebar: telemetry cards hidden, rescan button visible
+        self.window._nav_buttons[1].click()
+        QCoreApplication.processEvents()
+        self.assertEqual(self.window.tabs.currentIndex(), 1)
+        self.assertTrue(self.window._nav_buttons[1].property("active"))
+        self.assertFalse(self.window._nav_buttons[0].property("active"))
+        self.assertEqual(self.window.lbl_page_title.text(), "Folders")
+        self.assertFalse(self.window.box_upload.isVisible())
+        self.assertFalse(self.window.box_compression.isVisible())
+        self.assertFalse(self.window.ops_strip.isVisible())
+        self.assertTrue(self.window.btn_rescan.isVisible())
+
+        # Navigate to Error Center and Health: telemetry cards and rescan button hidden
+        self.window._nav_buttons[5].click()
+        QCoreApplication.processEvents()
+        self.assertEqual(self.window.tabs.currentIndex(), 5)
+        self.assertEqual(self.window.lbl_page_title.text(), "Error Center")
+        self.assertFalse(self.window.box_upload.isVisible())
+        self.assertFalse(self.window.btn_rescan.isVisible())
+
+        self.window._nav_buttons[4].click()
+        QCoreApplication.processEvents()
+        self.assertEqual(self.window.tabs.currentIndex(), 4)
+        self.assertEqual(self.window.lbl_page_title.text(), "Health")
+        self.assertFalse(self.window.box_upload.isVisible())
+        self.assertFalse(self.window.btn_rescan.isVisible())
+
+        # Badges update from queue status payload
+        self.window.worker.emitter.emit(
+            EventType.QUEUE_STATUS,
+            counts={"waiting": 4, "permanent_failure": 2},
+            total=6,
+            sent=0,
+            failed=2,
+            paused=0,
+        )
+        QCoreApplication.processEvents()
+        self.assertEqual(self.window._nav_badges[0].text(), "6")
+        self.assertEqual(self.window._nav_badges[5].text(), "2")
+
+        # Dynamic language switch updates sidebar groups, nav labels, and page title
+        self.window._save_language("pt_BR")
+        self.assertEqual(self.window.lbl_nav_operation.text(), "OPERAÇÃO")
+        self.assertEqual(self.window.lbl_nav_activity.text(), "ACOMPANHAMENTO")
+        self.assertEqual(self.window._nav_buttons[0].text(), "Fila")
+        self.assertEqual(self.window._nav_buttons[1].text(), "Pastas")
+        self.assertEqual(self.window.lbl_page_title.text(), "Saúde")
+
