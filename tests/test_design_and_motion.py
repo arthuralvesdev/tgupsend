@@ -18,6 +18,7 @@ from tgupsend.core.config import DEFAULT_CONFIG, save_config
 from tgupsend.core.events import EventType
 from tgupsend.core.i18n import get_language, set_language
 from tgupsend.gui.main_window import MainWindow
+from tgupsend.gui.settings_dialog import SettingsDialog
 from tgupsend.gui.motion import (
     ProgressAnimator,
     RotatingIconController,
@@ -28,7 +29,9 @@ from tgupsend.gui.motion import (
 from tgupsend.gui.studio import (
     CORAL,
     GREEN,
+    IOSToggleSwitch,
     PRIMARY,
+    SquircleIconBadge,
     apply_theme,
     icon,
     theme_color,
@@ -46,21 +49,61 @@ class TestStudioThemesAndTokens(TestCase):
         apply_theme(app, "dark_oled")
         self.assertEqual(theme_color("canvas").name(), "#000000")
         self.assertEqual(app.palette().color(QPalette.Window).name(), "#000000")
-        self.assertEqual(theme_color("surface").name(), "#0b0c0e")
-        self.assertEqual(theme_color("text").name(), "#eef0f3")
+        self.assertEqual(theme_color("surface").name(), "#141416")
+        self.assertEqual(theme_color("text").name(), "#ffffff")
+        self.assertEqual(theme_color("primary").name(), "#0a84ff")
+        self.assertEqual(theme_color("green").name(), "#30d158")
 
         apply_theme(app, "dark")
-        self.assertEqual(theme_color("canvas").name(), "#111316")
-        self.assertEqual(theme_color("surface").name(), "#181b20")
+        self.assertEqual(theme_color("canvas").name(), "#0e0e10")
+        self.assertEqual(theme_color("surface").name(), "#1c1c1e")
 
         apply_theme(app, "light")
-        self.assertEqual(theme_color("canvas").name(), "#f3f5f8")
+        self.assertEqual(theme_color("canvas").name(), "#f2f2f7")
         self.assertEqual(theme_color("surface").name(), "#ffffff")
-        self.assertEqual(theme_color("text").name(), "#16202a")
-        self.assertIn("QCheckBox::indicator", app.styleSheet())
-        self.assertIn("QComboBox::drop-down", app.styleSheet())
-        self.assertIn('rescanning="true"', app.styleSheet())
-        self.assertIn('newFolder="true"', app.styleSheet())
+        self.assertEqual(theme_color("text").name(), "#000000")
+        self.assertEqual(theme_color("primary").name(), "#007aff")
+        self.assertEqual(theme_color("green").name(), "#34c759")
+
+        qss = app.styleSheet()
+        self.assertIn("QTabBar {", qss)
+        self.assertIn("border-radius: 16px;", qss)
+        self.assertIn("border-radius: 15px;", qss)
+        self.assertIn("QFrame#studioIconBadge", qss)
+        self.assertIn('rescanning="true"', qss)
+        self.assertIn('newFolder="true"', qss)
+
+    def test_ios_toggle_switch_behavior_and_reduced_motion(self):
+        self.addCleanup(set_reduced_motion_override, None)
+        toggle = IOSToggleSwitch("Notifications")
+        self.addCleanup(toggle.deleteLater)
+        self.assertFalse(toggle.isChecked())
+        self.assertEqual(toggle.thumb_position, 0.0)
+
+        set_reduced_motion_override(True)
+        toggle.show()
+        toggle.setChecked(True)
+        self.assertTrue(toggle.isChecked())
+        self.assertEqual(toggle.thumb_position, 1.0)
+
+        toggle.click()
+        self.assertFalse(toggle.isChecked())
+        self.assertEqual(toggle.thumb_position, 0.0)
+
+        dialog = SettingsDialog(DEFAULT_CONFIG)
+        self.addCleanup(dialog.close)
+        for widget in (
+            dialog.chk_split_oversize,
+            dialog.chk_notifications,
+            dialog.chk_autostart,
+            dialog.chk_start_minimized,
+        ):
+            self.assertIsInstance(widget, IOSToggleSwitch)
+
+        badge = SquircleIconBadge("upload", PRIMARY)
+        self.addCleanup(badge.deleteLater)
+        self.assertEqual(badge.objectName(), "studioIconBadge")
+        self.assertEqual(badge.property("tone"), PRIMARY)
 
     def test_unified_vector_icons_render_across_themes(self):
         for theme in ("dark", "dark_oled", "light"):
@@ -278,6 +321,7 @@ class TestRescanAnimationAndRecoveryUI(TestCase):
 
     def test_recovery_panel_header_alignment_and_action_hierarchy(self):
         panel = self.window.recovery_panel
+        self.assertIsInstance(panel.archive, IOSToggleSwitch)
         self.assertEqual(
             panel.table.horizontalHeader().defaultAlignment(),
             Qt.AlignLeft | Qt.AlignVCenter,
