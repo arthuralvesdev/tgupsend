@@ -488,14 +488,17 @@ class EngineRecoveryTests(unittest.TestCase):
 
     def test_encoder_advances_while_sequential_delivery_is_busy(self):
         first = self.media("one/first.mp4", b"a" * 1500)
+        second = self.media("one/second.mp4", b"c" * 1500)
         next_video = self.media("two/next.mp4", b"b" * 1500)
         photo = self.media("one/photo.png", pixel_png(30))
         unblock_first_encode, unblock_upload = Event(), Event()
+        encoded_order: list[str] = []
 
         def compress(path, *, work_root, **kwargs):
+            encoded_order.append(path)
             if path == first:
                 self.assertTrue(unblock_first_encode.wait(DEADLINE))
-            else:
+            elif path == second:
                 await_event(EventType.UPLOAD_STARTED, path=first)
             output = Path(work_root) / f"encoded-{Path(path).name}"
             output.write_bytes(b"encoded")
@@ -513,20 +516,30 @@ class EngineRecoveryTests(unittest.TestCase):
         engine, await_event, _ = self.engine(max_file_size_mb=1024 / MIB, upload_order="folder")
         self.addCleanup(unblock_first_encode.set)
         self.addCleanup(unblock_upload.set)
-        self.stage(engine, first, next_video, photo)
+        self.stage(engine, first, second, next_video, photo)
 
-        await_event(EventType.QUEUE_STATUS, encoding_pending=1, upload_pending=1,
-                    counts={"compressing": 1, "waiting": 2})
-        self.deliver.assert_not_called()
+        # Direct photo in folder "one" is delivered first while one/first.mp4 encodes in parallel.
+        await_event(EventType.COMPRESSION_STARTED, path=first)
+        await_event(EventType.UPLOAD_FINISHED, path=photo)
+        self.assertEqual([Path(call.args[0]).name for call in self.deliver.call_args_list], ["photo.png"])
+        self.assertNotIn(next_video, encoded_order)
+
+        # Once one/first.mp4 starts uploading, encoder advances within folder "one" to one/second.mp4
+        # and still never touches two/next.mp4.
         unblock_first_encode.set()
-        await_event(EventType.COMPRESSION_FINISHED, path=next_video)
-        self.deliver.assert_called_once()
-        self.assertEqual({job.path: job.encoding for job in engine.list_jobs()}[next_video], "staged")
+        await_event(EventType.COMPRESSION_FINISHED, path=second)
+        jobs_mid = {job.path: job for job in engine.list_jobs()}
+        self.assertEqual(jobs_mid[second].encoding, "staged")
+        self.assertEqual(jobs_mid[next_video].encoding, "pending")
+        self.assertNotIn(next_video, encoded_order)
+
+        # After folder "one" finishes completely, engine immediately encodes and delivers two/next.mp4.
         unblock_upload.set()
         await_event(EventType.UPLOAD_FINISHED, path=next_video)
         engine.stop()
+        self.assertEqual(encoded_order, [first, second, next_video])
         self.assertEqual([Path(call.args[0]).name for call in self.deliver.call_args_list],
-                         ["encoded-first.mp4", "photo.png", "encoded-next.mp4"])
+                         ["photo.png", "encoded-first.mp4", "encoded-second.mp4", "encoded-next.mp4"])
 
     def test_small_file_is_sent_while_first_video_encodes_and_second_video_waits(self):
         first = self.media("first.mp4", b"a" * 1500)
