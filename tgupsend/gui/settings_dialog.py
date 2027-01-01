@@ -29,12 +29,15 @@ from PySide6.QtWidgets import (
     QLabel,
     QMessageBox,
     QCheckBox,
+    QHeaderView,
+    QTableWidget,
+    QTableWidgetItem,
 )
 from telethon.sessions import MemorySession
 
 from tgupsend.core.config import (
     DEFAULT_CONFIG, LANGUAGES, THEMES, UPLOAD_ORDERS, get_configured_watch_folders,
-    normalize_upload_order, register_log_secrets, validate_config,
+    normalize_upload_order, parse_topic_id, register_log_secrets, validate_config,
 )
 from tgupsend.core.client import TelegramMTProtoBot
 from tgupsend.core.autostart import set_autostart, is_autostart_enabled
@@ -253,14 +256,46 @@ class SettingsDialog(QDialog):
         self.input_session_name = QLineEdit()
         self.input_session_name.setPlaceholderText("telegram_uploader")
         field(2, 0, "settings.session_name", self.input_session_name)
+        self.input_topic_id = QLineEdit()
+        self.input_topic_id.setFont(ui_font())
+        field(2, 1, "settings.topic_id", self.input_topic_id)
         test_row = QHBoxLayout()
         self.btn_test_conn = QPushButton()
+        self.btn_test_conn.setCursor(Qt.PointingHandCursor)
         self.btn_test_conn.clicked.connect(self._on_test_connection)
         self.lbl_conn_result = QLabel("")
         test_row.addWidget(self.btn_test_conn)
         test_row.addWidget(self.lbl_conn_result)
         test_row.addStretch()
-        form.addLayout(test_row, 5, 1)
+        form.addLayout(test_row, 6, 0, 1, 2)
+
+        routes_box = QVBoxLayout()
+        routes_box.setSpacing(6)
+        self.table_folder_routes = QTableWidget(0, 3)
+        self.table_folder_routes.setShowGrid(False)
+        self.table_folder_routes.verticalHeader().hide()
+        self.table_folder_routes.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.table_folder_routes.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.table_folder_routes.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.table_folder_routes.setColumnWidth(2, 100)
+        self.table_folder_routes.setFixedHeight(104)
+        self.table_folder_routes.itemSelectionChanged.connect(self._update_route_buttons)
+        routes_box.addWidget(self.table_folder_routes)
+        route_actions = QHBoxLayout()
+        route_actions.setSpacing(8)
+        self.btn_add_route = QPushButton()
+        self.btn_add_route.setCursor(Qt.PointingHandCursor)
+        self.btn_add_route.clicked.connect(self._on_add_route)
+        self.btn_remove_route = QPushButton()
+        self.btn_remove_route.setCursor(Qt.PointingHandCursor)
+        self.btn_remove_route.setProperty("danger", True)
+        self.btn_remove_route.setEnabled(False)
+        self.btn_remove_route.clicked.connect(self._on_remove_route)
+        route_actions.addWidget(self.btn_add_route)
+        route_actions.addWidget(self.btn_remove_route)
+        route_actions.addStretch()
+        routes_box.addLayout(route_actions)
+        self._add_form_row(self.tab_telegram.form, "settings.folder_routes", routes_box)
 
     def _setup_storage_tab(self) -> None:
         layout = self.tab_storage.form
@@ -367,6 +402,14 @@ class SettingsDialog(QDialog):
         )
         self.input_api_id.setPlaceholderText(tr("settings.api_id_placeholder"))
         self.input_api_hash.setPlaceholderText(tr("settings.api_hash_placeholder"))
+        self.input_topic_id.setPlaceholderText(tr("settings.topic_id_placeholder"))
+        self.table_folder_routes.setHorizontalHeaderLabels([
+            tr("settings.route_col_folder"),
+            tr("settings.route_col_chat"),
+            tr("settings.route_col_topic"),
+        ])
+        self.btn_add_route.setText(tr("settings.add_route"))
+        self.btn_remove_route.setText(tr("settings.remove_route"))
         self.btn_test_conn.setText(tr("settings.test_conn"))
         self.input_watch_folder.setPlaceholderText(tr("settings.watch_folder_placeholder"))
         self.btn_browse_folder.setText(tr("settings.add_folder"))
@@ -407,6 +450,18 @@ class SettingsDialog(QDialog):
         self.input_api_id.setText(str(self.cfg.get("telegram_api_id", "")))
         self.input_api_hash.setText(str(self.cfg.get("telegram_api_hash", "")))
         self.input_session_name.setText(str(self.cfg.get("telegram_session_name", "telegram_uploader")))
+        raw_topic = self.cfg.get("topic_id")
+        self.input_topic_id.setText("" if raw_topic in (None, "") else str(raw_topic))
+        self.table_folder_routes.setRowCount(0)
+        routes = self.cfg.get("folder_routes")
+        if isinstance(routes, dict):
+            for folder_key, route in routes.items():
+                if not isinstance(route, dict):
+                    continue
+                chat_val = "" if route.get("chat_id") in (None, "") else str(route.get("chat_id"))
+                topic_val = "" if route.get("topic_id") in (None, "") else str(route.get("topic_id"))
+                self.add_folder_route_row(str(folder_key), chat_val, topic_val)
+        self._update_route_buttons()
 
         watch_folders = get_configured_watch_folders(self.cfg)
         self.input_watch_folder.setText("; ".join(watch_folders))
@@ -436,13 +491,67 @@ class SettingsDialog(QDialog):
         self.chk_autostart.setChecked(bool(self.cfg.get("autostart_on_boot", is_autostart_enabled())))
         self.chk_start_minimized.setChecked(bool(self.cfg.get("start_minimized", False)))
 
+    def _update_route_buttons(self) -> None:
+        self.btn_remove_route.setEnabled(self.table_folder_routes.currentRow() >= 0)
+
+    def add_folder_route_row(self, folder: str = "", chat_id: str = "", topic_id: str = "") -> int:
+        row = self.table_folder_routes.rowCount()
+        self.table_folder_routes.insertRow(row)
+        self.table_folder_routes.setItem(row, 0, QTableWidgetItem(folder))
+        self.table_folder_routes.setItem(row, 1, QTableWidgetItem(chat_id))
+        self.table_folder_routes.setItem(row, 2, QTableWidgetItem(topic_id))
+        return row
+
+    def _on_add_route(self) -> None:
+        row = self.add_folder_route_row()
+        self.table_folder_routes.setCurrentCell(row, 0)
+        self._update_route_buttons()
+
+    def _on_remove_route(self) -> None:
+        row = self.table_folder_routes.currentRow()
+        if row >= 0:
+            self.table_folder_routes.removeRow(row)
+            self._update_route_buttons()
+
+    def _collect_folder_routes(self) -> Dict[str, Dict[str, Any]]:
+        routes: Dict[str, Dict[str, Any]] = {}
+        for row in range(self.table_folder_routes.rowCount()):
+            folder_item = self.table_folder_routes.item(row, 0)
+            chat_item = self.table_folder_routes.item(row, 1)
+            topic_item = self.table_folder_routes.item(row, 2)
+            folder = folder_item.text().strip() if folder_item else ""
+            if not folder:
+                continue
+            entry: Dict[str, Any] = {}
+            chat_text = chat_item.text().strip() if chat_item else ""
+            if chat_text:
+                entry["chat_id"] = chat_text
+            topic_text = topic_item.text().strip() if topic_item else ""
+            if topic_text:
+                try:
+                    entry["topic_id"] = parse_topic_id(topic_text)
+                except ValueError:
+                    entry["topic_id"] = topic_text
+            routes[folder] = entry
+        return routes
+
     def get_config_dict(self) -> Dict[str, Any]:
         """Collects current dialog values into a dictionary."""
         folders = [p.strip() for p in self.input_watch_folder.text().split(";") if p.strip()] or ["./monitorar"]
+        topic_text = self.input_topic_id.text().strip()
+        if not topic_text:
+            topic_value: Any = None
+        else:
+            try:
+                topic_value = parse_topic_id(topic_text)
+            except ValueError:
+                topic_value = topic_text
         return {
             **self.cfg,
             "bot_token": self.input_bot_token.text().strip(),
             "chat_id": self.input_chat_id.text().strip(),
+            "topic_id": topic_value,
+            "folder_routes": self._collect_folder_routes(),
             "telegram_api_id": self.input_api_id.text().strip(),
             "telegram_api_hash": self.input_api_hash.text().strip(),
             "telegram_session_name": self.input_session_name.text().strip() or "telegram_uploader",
