@@ -12,6 +12,7 @@ import tempfile
 import time
 from collections import deque
 from contextlib import contextmanager
+from datetime import datetime
 from itertools import islice
 from pathlib import Path
 from threading import Event as ThreadEvent, Lock, Thread, current_thread
@@ -23,7 +24,7 @@ from tgupsend.core.client import DeliveryError, TelegramMTProtoBot
 from tgupsend.core.compressor import CompressionError, VideoCompressor
 from tgupsend.core.config import (
     UPLOAD_ORDERS, PathExclusions, get_ignored_folders, get_watch_folders, normalize_upload_order,
-    redact_log_text, register_log_secrets,
+    redact_log_text, register_log_secrets, render_caption_template,
 )
 from tgupsend.core.db import DeliveryChoice, InstallationLock, Job, SentFilesDB, destination_key, read_rate_samples
 from tgupsend.core.events import EventEmitter, EventType
@@ -755,9 +756,23 @@ class UploaderEngine:
         return Path(path).parent.name
 
     def _caption(self, job: Job, caption_suffix: str = "") -> str:
-        filename = Path(job.path).name + caption_suffix
+        source = Path(job.path)
+        filename = source.name + caption_suffix
         folder = self._main_folder_name(job.path)
-        return f"📁 {folder}\n{filename}" if folder else filename
+        template = str(self.cfg.get("caption_template") or "").strip()
+        if not template:
+            return f"📁 {folder}\n{filename}" if folder else filename
+        subfolder = source.parent.name if source.parent.name != folder else ""
+        size_mb = (job.size / MIB) if job.size and job.size > 0 else 0.0
+        return render_caption_template(
+            template,
+            main_folder=folder,
+            subfolder=subfolder,
+            filename=filename,
+            stem=source.stem + caption_suffix,
+            size_mb=size_mb,
+            date=datetime.now().strftime("%Y-%m-%d"),
+        )
 
     def _send(self, job: Job, path: str, kind: str, cancel: ThreadEvent, operation_id: str, before_commit,
               caption_suffix: str = "") -> int:

@@ -80,6 +80,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "upload_order": "priority",
     "excluded_paths": [],
     "upload_workers": 4,
+    "caption_template": "",
+    "group_photos_as_album": False,
     "enable_notifications": True,
     "ignored_folders": ["Screens"],
     "autostart_on_boot": False,
@@ -265,6 +267,34 @@ def redact_log_text(text: str) -> str:
     return pattern.sub(_REDACTED, text) if pattern is not None else text
 
 
+_CAPTION_PLACEHOLDER_RE = re.compile(r"\{([a-z_]+)\}")
+
+
+def render_caption_template(
+    template: str,
+    *,
+    main_folder: str = "",
+    subfolder: str = "",
+    filename: str = "",
+    stem: str = "",
+    size_mb: float = 0.0,
+    date: str = "",
+) -> str:
+    """Safely substitute supported caption placeholders without eval or format-string injection."""
+    values = {
+        "main_folder": str(main_folder),
+        "subfolder": str(subfolder),
+        "filename": str(filename),
+        "stem": str(stem),
+        "size_mb": f"{float(size_mb):.1f}",
+        "date": str(date),
+    }
+    return _CAPTION_PLACEHOLDER_RE.sub(
+        lambda match: values.get(match.group(1), match.group(0)),
+        template,
+    )
+
+
 def _limit_errors(cfg: Dict[str, Any]) -> List[str]:
     errors: List[str] = []
     sizes = {}
@@ -314,6 +344,10 @@ def _limit_errors(cfg: Dict[str, Any]) -> List[str]:
             )
     if not isinstance(cfg.get("split_oversize", DEFAULT_CONFIG["split_oversize"]), bool):
         errors.append("Parameter 'split_oversize' must be true or false.")
+    if not isinstance(cfg.get("caption_template", DEFAULT_CONFIG["caption_template"]), str):
+        errors.append("Parameter 'caption_template' must be a string.")
+    if not isinstance(cfg.get("group_photos_as_album", DEFAULT_CONFIG["group_photos_as_album"]), bool):
+        errors.append("Parameter 'group_photos_as_album' must be true or false.")
     if normalize_upload_order(cfg.get("upload_order", DEFAULT_CONFIG["upload_order"])) not in UPLOAD_ORDERS:
         errors.append("Parameter 'upload_order' must be 'priority', 'folder', or 'productive'.")
     exclusions = cfg.get("excluded_paths", [])
