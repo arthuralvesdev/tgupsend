@@ -30,12 +30,16 @@ from PySide6.QtWidgets import (
     QLabel,
     QMessageBox,
     QCheckBox,
+    QHeaderView,
+    QTableWidget,
+    QTableWidgetItem,
 )
 from telethon.sessions import MemorySession
 
 from tgupsend.core.config import (
     DEFAULT_CONFIG, DEFAULT_PROXY, LANGUAGES, PROXY_SCHEMES, THEMES, UPLOAD_ORDERS,
-    get_configured_watch_folders, normalize_upload_order, register_log_secrets, validate_config,
+    get_configured_watch_folders, normalize_upload_order, parse_topic_id, register_log_secrets,
+    validate_config,
 )
 from tgupsend.core.client import TelegramMTProtoBot
 from tgupsend.core.autostart import set_autostart, is_autostart_enabled
@@ -255,14 +259,46 @@ class SettingsDialog(QDialog):
         self.input_session_name = QLineEdit()
         self.input_session_name.setPlaceholderText("telegram_uploader")
         field(2, 0, "settings.session_name", self.input_session_name)
+        self.input_topic_id = QLineEdit()
+        self.input_topic_id.setFont(ui_font())
+        field(2, 1, "settings.topic_id", self.input_topic_id)
         test_row = QHBoxLayout()
         self.btn_test_conn = QPushButton()
+        self.btn_test_conn.setCursor(Qt.PointingHandCursor)
         self.btn_test_conn.clicked.connect(self._on_test_connection)
         self.lbl_conn_result = QLabel("")
         test_row.addWidget(self.btn_test_conn)
         test_row.addWidget(self.lbl_conn_result)
         test_row.addStretch()
-        form.addLayout(test_row, 5, 1)
+        form.addLayout(test_row, 6, 0, 1, 2)
+
+        routes_box = QVBoxLayout()
+        routes_box.setSpacing(6)
+        self.table_folder_routes = QTableWidget(0, 3)
+        self.table_folder_routes.setShowGrid(False)
+        self.table_folder_routes.verticalHeader().hide()
+        self.table_folder_routes.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.table_folder_routes.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.table_folder_routes.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.table_folder_routes.setColumnWidth(2, 100)
+        self.table_folder_routes.setFixedHeight(104)
+        self.table_folder_routes.itemSelectionChanged.connect(self._update_route_buttons)
+        routes_box.addWidget(self.table_folder_routes)
+        route_actions = QHBoxLayout()
+        route_actions.setSpacing(8)
+        self.btn_add_route = QPushButton()
+        self.btn_add_route.setCursor(Qt.PointingHandCursor)
+        self.btn_add_route.clicked.connect(self._on_add_route)
+        self.btn_remove_route = QPushButton()
+        self.btn_remove_route.setCursor(Qt.PointingHandCursor)
+        self.btn_remove_route.setProperty("danger", True)
+        self.btn_remove_route.setEnabled(False)
+        self.btn_remove_route.clicked.connect(self._on_remove_route)
+        route_actions.addWidget(self.btn_add_route)
+        route_actions.addWidget(self.btn_remove_route)
+        route_actions.addStretch()
+        routes_box.addLayout(route_actions)
+        self._add_form_row(self.tab_telegram.form, "settings.folder_routes", routes_box)
 
         self.chk_proxy_enabled = IOSToggleSwitch()
         self.chk_proxy_enabled.toggled.connect(self._update_proxy_inputs)
@@ -366,6 +402,31 @@ class SettingsDialog(QDialog):
         self.spin_workers = QSpinBox()
         self.spin_workers.setRange(1, 16)
         self._add_form_row(layout, "settings.upload_workers", self.spin_workers)
+        self.input_caption_template = QLineEdit()
+        self._add_form_row(layout, "settings.caption_template", self.input_caption_template)
+        self.chk_group_album = IOSToggleSwitch()
+        self._add_form_row(layout, "settings.group_album_row", self.chk_group_album)
+        self.spin_max_kbps = QSpinBox()
+        self.spin_max_kbps.setRange(0, 1_000_000)
+        self.spin_max_kbps.setSuffix(" KB/s")
+        self._add_form_row(layout, "settings.max_upload_kbps", self.spin_max_kbps)
+        self.chk_schedule_enabled = IOSToggleSwitch()
+        self.chk_schedule_enabled.toggled.connect(self._update_schedule_inputs)
+        self._add_form_row(layout, "settings.schedule_row", self.chk_schedule_enabled)
+        sched_row = QHBoxLayout()
+        sched_row.setSpacing(8)
+        self.input_schedule_start = QLineEdit()
+        self.input_schedule_start.setPlaceholderText("00:00")
+        self.input_schedule_start.setMaxLength(5)
+        self.lbl_schedule_to = QLabel()
+        self.lbl_schedule_to.setObjectName("studioMuted")
+        self.input_schedule_end = QLineEdit()
+        self.input_schedule_end.setPlaceholderText("23:59")
+        self.input_schedule_end.setMaxLength(5)
+        sched_row.addWidget(self.input_schedule_start)
+        sched_row.addWidget(self.lbl_schedule_to)
+        sched_row.addWidget(self.input_schedule_end)
+        self._add_form_row(layout, "settings.schedule_window_row", sched_row)
         self.spin_delay = QDoubleSpinBox()
         self.spin_delay.setRange(0.0, 30.0)
         self.spin_delay.setSingleStep(0.5)
@@ -417,6 +478,14 @@ class SettingsDialog(QDialog):
         )
         self.input_api_id.setPlaceholderText(tr("settings.api_id_placeholder"))
         self.input_api_hash.setPlaceholderText(tr("settings.api_hash_placeholder"))
+        self.input_topic_id.setPlaceholderText(tr("settings.topic_id_placeholder"))
+        self.table_folder_routes.setHorizontalHeaderLabels([
+            tr("settings.route_col_folder"),
+            tr("settings.route_col_chat"),
+            tr("settings.route_col_topic"),
+        ])
+        self.btn_add_route.setText(tr("settings.add_route"))
+        self.btn_remove_route.setText(tr("settings.remove_route"))
         self.btn_test_conn.setText(tr("settings.test_conn"))
         self.chk_proxy_enabled.setText(tr("settings.proxy_enabled_chk"))
         self.input_proxy_host.setPlaceholderText(tr("settings.proxy_host_placeholder"))
@@ -425,6 +494,13 @@ class SettingsDialog(QDialog):
         self.btn_browse_folder.setText(tr("settings.add_folder"))
         self.btn_remove_folder.setText(tr("settings.remove_folder"))
         self.spin_workers.setToolTip(tr("settings.upload_workers_tip"))
+        self.input_caption_template.setPlaceholderText(tr("settings.caption_template_placeholder"))
+        self.input_caption_template.setToolTip(tr("settings.caption_template_tip"))
+        self.chk_group_album.setText(tr("settings.group_album_chk"))
+        self.spin_max_kbps.setSpecialValueText(tr("settings.max_upload_kbps_unlimited"))
+        self.spin_max_kbps.setToolTip(tr("settings.max_upload_kbps_tip"))
+        self.chk_schedule_enabled.setText(tr("settings.schedule_enabled_chk"))
+        self.lbl_schedule_to.setText(tr("settings.schedule_to"))
         if self._folders_feedback_key:
             self.lbl_folders_feedback.setText(tr(self._folders_feedback_key))
         self.input_ignored_folders.setPlaceholderText(tr("settings.ignored_placeholder"))
@@ -474,6 +550,18 @@ class SettingsDialog(QDialog):
         self.input_proxy_user.setText(str(proxy_cfg.get("username", "")))
         self.input_proxy_pass.setText(str(proxy_cfg.get("password", "")))
         self._update_proxy_inputs()
+        raw_topic = self.cfg.get("topic_id")
+        self.input_topic_id.setText("" if raw_topic in (None, "") else str(raw_topic))
+        self.table_folder_routes.setRowCount(0)
+        routes = self.cfg.get("folder_routes")
+        if isinstance(routes, dict):
+            for folder_key, route in routes.items():
+                if not isinstance(route, dict):
+                    continue
+                chat_val = "" if route.get("chat_id") in (None, "") else str(route.get("chat_id"))
+                topic_val = "" if route.get("topic_id") in (None, "") else str(route.get("topic_id"))
+                self.add_folder_route_row(str(folder_key), chat_val, topic_val)
+        self._update_route_buttons()
 
         watch_folders = get_configured_watch_folders(self.cfg)
         self.list_watch_folders.clear()
@@ -501,6 +589,13 @@ class SettingsDialog(QDialog):
         self.combo_upload_order.setCurrentIndex(order_index)
         workers_val = int(self.cfg.get("upload_workers", DEFAULT_CONFIG["upload_workers"]))
         self.spin_workers.setValue(max(1, min(16, workers_val)))
+        self.input_caption_template.setText(str(self.cfg.get("caption_template", "")))
+        self.chk_group_album.setChecked(bool(self.cfg.get("group_photos_as_album", False)))
+        self.spin_max_kbps.setValue(max(0, int(self.cfg.get("max_upload_kbps", 0))))
+        self.chk_schedule_enabled.setChecked(bool(self.cfg.get("schedule_enabled", False)))
+        self.input_schedule_start.setText(str(self.cfg.get("schedule_start", DEFAULT_CONFIG["schedule_start"])))
+        self.input_schedule_end.setText(str(self.cfg.get("schedule_end", DEFAULT_CONFIG["schedule_end"])))
+        self._update_schedule_inputs()
         self.spin_delay.setValue(float(self.cfg.get("delay_between_uploads", 1.0)))
         self.spin_stable_secs.setValue(float(self.cfg.get("file_stable_seconds", 10.0)))
         self.spin_stable_checks.setValue(int(self.cfg.get("file_stable_checks", 3)))
@@ -519,6 +614,55 @@ class SettingsDialog(QDialog):
             self.input_proxy_pass,
         ):
             widget.setEnabled(enabled)
+
+    def _update_schedule_inputs(self) -> None:
+        enabled = self.chk_schedule_enabled.isChecked()
+        self.input_schedule_start.setEnabled(enabled)
+        self.input_schedule_end.setEnabled(enabled)
+
+    def _update_route_buttons(self) -> None:
+        self.btn_remove_route.setEnabled(self.table_folder_routes.currentRow() >= 0)
+
+    def add_folder_route_row(self, folder: str = "", chat_id: str = "", topic_id: str = "") -> int:
+        row = self.table_folder_routes.rowCount()
+        self.table_folder_routes.insertRow(row)
+        self.table_folder_routes.setItem(row, 0, QTableWidgetItem(folder))
+        self.table_folder_routes.setItem(row, 1, QTableWidgetItem(chat_id))
+        self.table_folder_routes.setItem(row, 2, QTableWidgetItem(topic_id))
+        return row
+
+    def _on_add_route(self) -> None:
+        row = self.add_folder_route_row()
+        self.table_folder_routes.setCurrentCell(row, 0)
+        self._update_route_buttons()
+
+    def _on_remove_route(self) -> None:
+        row = self.table_folder_routes.currentRow()
+        if row >= 0:
+            self.table_folder_routes.removeRow(row)
+            self._update_route_buttons()
+
+    def _collect_folder_routes(self) -> Dict[str, Dict[str, Any]]:
+        routes: Dict[str, Dict[str, Any]] = {}
+        for row in range(self.table_folder_routes.rowCount()):
+            folder_item = self.table_folder_routes.item(row, 0)
+            chat_item = self.table_folder_routes.item(row, 1)
+            topic_item = self.table_folder_routes.item(row, 2)
+            folder = folder_item.text().strip() if folder_item else ""
+            if not folder:
+                continue
+            entry: Dict[str, Any] = {}
+            chat_text = chat_item.text().strip() if chat_item else ""
+            if chat_text:
+                entry["chat_id"] = chat_text
+            topic_text = topic_item.text().strip() if topic_item else ""
+            if topic_text:
+                try:
+                    entry["topic_id"] = parse_topic_id(topic_text)
+                except ValueError:
+                    entry["topic_id"] = topic_text
+            routes[folder] = entry
+        return routes
 
     def _watch_folder_items(self) -> list[str]:
         return [
@@ -572,10 +716,20 @@ class SettingsDialog(QDialog):
     def get_config_dict(self) -> Dict[str, Any]:
         """Collects current dialog values into a dictionary."""
         folders = self._watch_folder_items() or ["./monitorar"]
+        topic_text = self.input_topic_id.text().strip()
+        if not topic_text:
+            topic_value: Any = None
+        else:
+            try:
+                topic_value = parse_topic_id(topic_text)
+            except ValueError:
+                topic_value = topic_text
         return {
             **self.cfg,
             "bot_token": self.input_bot_token.text().strip(),
             "chat_id": self.input_chat_id.text().strip(),
+            "topic_id": topic_value,
+            "folder_routes": self._collect_folder_routes(),
             "telegram_api_id": self.input_api_id.text().strip(),
             "telegram_api_hash": self.input_api_hash.text().strip(),
             "telegram_session_name": self.input_session_name.text().strip() or "telegram_uploader",
@@ -597,6 +751,12 @@ class SettingsDialog(QDialog):
             "split_oversize": self.chk_split_oversize.isChecked(),
             "upload_order": self.combo_upload_order.currentData(),
             "upload_workers": int(self.spin_workers.value()),
+            "caption_template": self.input_caption_template.text().strip(),
+            "group_photos_as_album": self.chk_group_album.isChecked(),
+            "max_upload_kbps": int(self.spin_max_kbps.value()),
+            "schedule_enabled": self.chk_schedule_enabled.isChecked(),
+            "schedule_start": self.input_schedule_start.text().strip() or DEFAULT_CONFIG["schedule_start"],
+            "schedule_end": self.input_schedule_end.text().strip() or DEFAULT_CONFIG["schedule_end"],
             "delay_between_uploads": float(self.spin_delay.value()),
             "file_stable_seconds": float(self.spin_stable_secs.value()),
             "file_stable_checks": int(self.spin_stable_checks.value()),

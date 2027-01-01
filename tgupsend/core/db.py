@@ -15,6 +15,7 @@ from itertools import batched
 from pathlib import Path
 from uuid import uuid4
 
+from tgupsend.core.config import parse_topic_id
 from tgupsend.core.recovery import recovery_options
 
 
@@ -53,10 +54,16 @@ QUEUE_STATES = (
 BULK_RETRY_STATES = frozenset(("retry", "recoverable_failure", "permanent_failure"))
 
 
-def destination_key(cfg: dict) -> str:
+def destination_key(cfg: dict, *, chat_id: str | None = None, topic_id: Any = None) -> str:
     token_id = str(cfg.get("bot_token", "")).partition(":")[0]
-    chat = str(cfg.get("chat_id", "")).strip().casefold()
-    return hashlib.sha256(f"{token_id}/{chat}".encode()).hexdigest()
+    chat = str(cfg.get("chat_id", "") if chat_id is None else chat_id).strip().casefold()
+    raw_topic = cfg.get("topic_id") if topic_id is None else topic_id
+    try:
+        parsed_topic = parse_topic_id(raw_topic)
+    except ValueError:
+        parsed_topic = None
+    suffix = f"#topic:{parsed_topic}" if parsed_topic is not None else ""
+    return hashlib.sha256(f"{token_id}/{chat}{suffix}".encode()).hexdigest()
 
 
 @contextmanager

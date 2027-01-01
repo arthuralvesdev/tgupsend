@@ -5,13 +5,14 @@ Configuration management and logging setup for tgupsend.
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from collections import deque
 import logging
 from logging.handlers import RotatingFileHandler
 import math
 import os
+from pathlib import Path
 import re
 import sys
 import tempfile
@@ -72,6 +73,8 @@ DEFAULT_PROXY: Dict[str, Any] = {
 DEFAULT_CONFIG: Dict[str, Any] = {
     "bot_token": "YOUR_BOT_TOKEN_HERE",
     "chat_id": "YOUR_CHAT_ID_HERE",
+    "topic_id": None,
+    "folder_routes": {},
     "telegram_api_id": "YOUR_API_ID",
     "telegram_api_hash": "YOUR_API_HASH",
     "telegram_session_name": "telegram_uploader",
@@ -91,6 +94,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "upload_order": "priority",
     "excluded_paths": [],
     "upload_workers": 4,
+    "caption_template": "",
+    "group_photos_as_album": False,
+    "max_upload_kbps": 0,
+    "schedule_enabled": False,
+    "schedule_start": "00:00",
+    "schedule_end": "23:59",
     "enable_notifications": True,
     "ignored_folders": ["Screens"],
     "autostart_on_boot": False,
@@ -282,6 +291,155 @@ def redact_log_text(text: str) -> str:
     return pattern.sub(_REDACTED, text) if pattern is not None else text
 
 
+_CAPTION_PLACEHOLDER_RE = re.compile(r"\{([a-z_]+)\}")
+
+
+def render_caption_template(
+    template: str,
+    *,
+    main_folder: str = "",
+    subfolder: str = "",
+    filename: str = "",
+    stem: str = "",
+    size_mb: float = 0.0,
+    date: str = "",
+) -> str:
+    """Safely substitute supported caption placeholders without eval or format-string injection."""
+    values = {
+        "main_folder": str(main_folder),
+        "subfolder": str(subfolder),
+        "filename": str(filename),
+        "stem": str(stem),
+        "size_mb": f"{float(size_mb):.1f}",
+        "date": str(date),
+    }
+    return _CAPTION_PLACEHOLDER_RE.sub(
+        lambda match: values.get(match.group(1), match.group(0)),
+        template,
+    )
+
+
+_SCHEDULE_TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+
+def parse_schedule_time(value: Any) -> tuple[int, int]:
+    """Parse an 'HH:MM' 24-hour clock string into (hour, minute)."""
+    if not isinstance(value, str):
+        raise ValueError("schedule time must be an 'HH:MM' string")
+    match = _SCHEDULE_TIME_RE.match(value.strip())
+    if not match:
+        raise ValueError("schedule time must match HH:MM (00:00 to 23:59)")
+    return int(match.group(1)), int(match.group(2))
+
+
+def is_within_schedule(cfg: Dict[str, Any], now: Optional[datetime] = None) -> bool:
+    """Return True if uploads are currently allowed by the configured schedule window."""
+    if not cfg.get("schedule_enabled", False):
+        return True
+    try:
+        sh, sm = parse_schedule_time(cfg.get("schedule_start", DEFAULT_CONFIG["schedule_start"]))
+        eh, em = parse_schedule_time(cfg.get("schedule_end", DEFAULT_CONFIG["schedule_end"]))
+    except ValueError:
+        return True
+    current = now if now is not None else datetime.now()
+    now_min = current.hour * 60 + current.minute
+    start_min = sh * 60 + sm
+    end_min = eh * 60 + em
+    if start_min == end_min:
+        return True
+    if start_min < end_min:
+        return start_min <= now_min <= end_min
+    return now_min >= start_min or now_min <= end_min
+
+
+def seconds_until_schedule_start(cfg: Dict[str, Any], now: Optional[datetime] = None) -> float:
+    """Return seconds remaining until the next schedule_start when outside the window (0.0 if inside)."""
+    current = now if now is not None else datetime.now()
+    if is_within_schedule(cfg, current):
+        return 0.0
+    sh, sm = parse_schedule_time(cfg.get("schedule_start", DEFAULT_CONFIG["schedule_start"]))
+    target = current.replace(hour=sh, minute=sm, second=0, microsecond=0)
+    if target <= current:
+        target += timedelta(days=1)
+    return max(0.0, (target - current).total_seconds())
+
+
+def parse_topic_id(value: Any) -> Optional[int]:
+    """Parse an optional Telegram forum topic_id (positive integer or None)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("topic_id cannot be boolean")
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        parsed = int(stripped)
+    elif isinstance(value, int):
+        parsed = value
+    else:
+        raise ValueError("topic_id must be an integer")
+    if parsed <= 0:
+        raise ValueError("topic_id must be positive")
+    return parsed
+
+
+def resolve_folder_route(
+    cfg: Dict[str, Any],
+    folder_or_path: Optional[str | os.PathLike[str]] = None,
+) -> tuple[str, Optional[int]]:
+    """Resolve effective (chat_id, topic_id) for a folder/file with fallback to global settings."""
+    default_chat = str(cfg.get("chat_id", "")).strip()
+    try:
+        default_topic = parse_topic_id(cfg.get("topic_id"))
+    except ValueError:
+        default_topic = None
+    routes = cfg.get("folder_routes")
+    if not folder_or_path or not isinstance(routes, dict) or not routes:
+        return default_chat, default_topic
+
+    target_abs = os.path.abspath(os.fspath(folder_or_path))
+    target_path = Path(target_abs)
+    ancestors = [target_path, *target_path.parents]
+    ancestor_norms = [os.path.normcase(str(p)) for p in ancestors]
+    ancestor_names = [p.name.casefold() for p in ancestors if p.name]
+
+    matched_route: Optional[Dict[str, Any]] = None
+    path_routes: dict[str, Dict[str, Any]] = {}
+    name_routes: dict[str, Dict[str, Any]] = {}
+    for key, route in routes.items():
+        if not isinstance(key, str) or not key.strip() or not isinstance(route, dict):
+            continue
+        cleaned = key.strip()
+        if os.sep in cleaned or "/" in cleaned or (os.altsep and os.altsep in cleaned):
+            path_routes[os.path.normcase(os.path.abspath(cleaned))] = route
+        else:
+            name_routes[cleaned.casefold()] = route
+
+    for norm in ancestor_norms:
+        if norm in path_routes:
+            matched_route = path_routes[norm]
+            break
+    if matched_route is None:
+        for name in ancestor_names:
+            if name in name_routes:
+                matched_route = name_routes[name]
+                break
+
+    if matched_route is None:
+        return default_chat, default_topic
+
+    route_chat = _configured_text(matched_route.get("chat_id")) or default_chat
+    if "topic_id" in matched_route:
+        try:
+            route_topic = parse_topic_id(matched_route.get("topic_id"))
+        except ValueError:
+            route_topic = default_topic
+    else:
+        route_topic = default_topic
+    return route_chat, route_topic
+
+
 def _limit_errors(cfg: Dict[str, Any]) -> List[str]:
     errors: List[str] = []
     sizes = {}
@@ -289,6 +447,7 @@ def _limit_errors(cfg: Dict[str, Any]) -> List[str]:
         ("max_file_size_mb", float, False),
         ("target_size_mb", float, False),
         ("upload_workers", int, False),
+        ("max_upload_kbps", int, True),
         ("file_stable_checks", int, False),
         ("file_stable_seconds", float, False),
         ("reconciliation_interval_seconds", float, False),
@@ -331,6 +490,17 @@ def _limit_errors(cfg: Dict[str, Any]) -> List[str]:
             )
     if not isinstance(cfg.get("split_oversize", DEFAULT_CONFIG["split_oversize"]), bool):
         errors.append("Parameter 'split_oversize' must be true or false.")
+    if not isinstance(cfg.get("caption_template", DEFAULT_CONFIG["caption_template"]), str):
+        errors.append("Parameter 'caption_template' must be a string.")
+    if not isinstance(cfg.get("group_photos_as_album", DEFAULT_CONFIG["group_photos_as_album"]), bool):
+        errors.append("Parameter 'group_photos_as_album' must be true or false.")
+    if not isinstance(cfg.get("schedule_enabled", DEFAULT_CONFIG["schedule_enabled"]), bool):
+        errors.append("Parameter 'schedule_enabled' must be true or false.")
+    for sched_key in ("schedule_start", "schedule_end"):
+        try:
+            parse_schedule_time(cfg.get(sched_key, DEFAULT_CONFIG[sched_key]))
+        except ValueError:
+            errors.append(f"Parameter '{sched_key}' must be a valid 24-hour time in HH:MM format.")
     if normalize_upload_order(cfg.get("upload_order", DEFAULT_CONFIG["upload_order"])) not in UPLOAD_ORDERS:
         errors.append("Parameter 'upload_order' must be 'priority', 'folder', or 'productive'.")
     exclusions = cfg.get("excluded_paths", [])
@@ -353,6 +523,26 @@ def _limit_errors(cfg: Dict[str, Any]) -> List[str]:
             port = proxy_cfg.get("port")
             if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
                 errors.append("Parameter 'proxy.port' must be an integer between 1 and 65535.")
+    if "topic_id" in cfg and cfg["topic_id"] not in (None, ""):
+        try:
+            parse_topic_id(cfg["topic_id"])
+        except ValueError:
+            errors.append("Parameter 'topic_id' must be a positive integer or null.")
+    routes = cfg.get("folder_routes", {})
+    if not isinstance(routes, dict):
+        errors.append("Parameter 'folder_routes' must be a JSON object mapping folders to routes.")
+    else:
+        for folder_key, route in routes.items():
+            if not isinstance(folder_key, str) or not folder_key.strip() or not isinstance(route, dict):
+                errors.append("Parameter 'folder_routes' entries must map nonempty folder keys to route objects.")
+                break
+            if "chat_id" in route and route["chat_id"] not in (None, "") and not _configured_text(route["chat_id"]):
+                errors.append(f"Route '{folder_key}' has an invalid 'chat_id'.")
+            if "topic_id" in route and route["topic_id"] not in (None, ""):
+                try:
+                    parse_topic_id(route["topic_id"])
+                except ValueError:
+                    errors.append(f"Route '{folder_key}' parameter 'topic_id' must be a positive integer or null.")
     theme = cfg.get("theme", DEFAULT_CONFIG["theme"])
     if not isinstance(theme, str) or theme not in THEMES:
         errors.append("Parameter 'theme' must be 'light', 'dark', or 'dark_oled'.")
