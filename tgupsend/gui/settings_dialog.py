@@ -71,6 +71,7 @@ class SettingsDialog(QDialog):
 
         self._initial_cfg = dict(self.cfg)
         self._text_bindings: list[tuple[Any, str]] = []
+        self._conn_status_key: Optional[str] = None
         self._init_ui()
         self._load_values()
         self._loaded_values = self.get_config_dict()
@@ -376,6 +377,8 @@ class SettingsDialog(QDialog):
         self.chk_notifications.setText(tr("settings.notifications_chk"))
         self.chk_autostart.setText(tr("settings.autostart_chk"))
         self.chk_start_minimized.setText(tr("settings.start_minimized_chk"))
+        if self._conn_status_key:
+            self.lbl_conn_result.setText(tr(self._conn_status_key))
         self._update_size_hint()
 
     def set_saved_theme(self, theme: str) -> None:
@@ -488,11 +491,13 @@ class SettingsDialog(QDialog):
         data = self.get_config_dict()
         errors = validate_config(data)
         if errors:
-            self.lbl_conn_result.setText(tr("settings.invalid_config"))
+            self._conn_status_key = "settings.invalid_config"
+            self.lbl_conn_result.setText(tr(self._conn_status_key))
             QMessageBox.warning(self, tr("settings.invalid_config_title"), "\n".join(errors))
             return
 
-        self.lbl_conn_result.setText(tr("settings.connecting"))
+        self._conn_status_key = "settings.connecting"
+        self.lbl_conn_result.setText(tr(self._conn_status_key))
         self.btn_test_conn.setEnabled(False)
         register_log_secrets(data)
 
@@ -522,7 +527,8 @@ class SettingsDialog(QDialog):
 
     @Slot(bool)
     def _on_connection_test_finished(self, success: bool) -> None:
-        self.lbl_conn_result.setText(tr("settings.conn_success") if success else tr("settings.conn_failed"))
+        self._conn_status_key = "settings.conn_success" if success else "settings.conn_failed"
+        self.lbl_conn_result.setText(tr(self._conn_status_key))
         set_tone(self.lbl_conn_result, GREEN if success else CORAL)
         self.btn_test_conn.setEnabled(True)
 

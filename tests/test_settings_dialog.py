@@ -91,5 +91,23 @@ class TestSettingsDialog(unittest.TestCase):
         self.dialog.chk_start_minimized.setChecked(True)
         self.assertTrue(self.dialog.get_config_dict()["start_minimized"])
 
+    def test_connection_result_label_retranslates_on_language_switch(self):
+        set_language("en")
+        self.dialog.retranslate_ui()
+        self.dialog._on_connection_test_finished(True)
+        en_ok = self.dialog.lbl_conn_result.text()
+        self.assertTrue(en_ok)
+
+        set_language("pt_BR")
+        self.dialog.retranslate_ui()
+        pt_ok = self.dialog.lbl_conn_result.text()
+        self.assertNotEqual(pt_ok, en_ok)
+
+        self.dialog._on_connection_test_finished(False)
+        pt_fail = self.dialog.lbl_conn_result.text()
+        set_language("en")
+        self.dialog.retranslate_ui()
+        self.assertNotEqual(self.dialog.lbl_conn_result.text(), pt_fail)
+
 if __name__ == "__main__":
     unittest.main()

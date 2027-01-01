@@ -214,7 +214,7 @@ class RecoveryPanel(QWidget):
             self.table.setRowCount(len(self._rows))
             for index, row in enumerate(self._rows):
                 values = (os.path.basename(row["path"]) or row["path"], row["folder"],
-                          _stage_label(row["stage"]), diagnoses[row["diagnosis"]][0],
+                          _stage_label(row["stage"]), diagnoses.get(row["diagnosis"], diagnoses["unknown"])[0],
                           _stamp(row["created"]), _status_label(row["state"]))
                 for col, value in enumerate(values):
                     cell = QTableWidgetItem(value)
@@ -311,7 +311,8 @@ class RecoveryPanel(QWidget):
             return
         self._last_detail = (token, history, logs)
         row = rows[0]
-        label, advice = get_diagnoses()[row["diagnosis"]]
+        diagnoses = get_diagnoses()
+        label, advice = diagnoses.get(row["diagnosis"], diagnoses["unknown"])
         text = [
             row["path"],
             tr("recovery.detail.operation", id=row["id"], attempts=row["attempts"]),
