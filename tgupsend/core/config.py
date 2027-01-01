@@ -154,6 +154,11 @@ def get_ignored_folders(cfg: Optional[Dict[str, Any]] = None) -> Set[str]:
 
 
 _CREDENTIAL_KEYS = ("bot_token", "chat_id", "telegram_api_id", "telegram_api_hash")
+_ENV_CREDENTIAL_MAP = (
+    ("bot_token", "TGUPSEND_BOT_TOKEN"),
+    ("telegram_api_id", "TGUPSEND_API_ID"),
+    ("telegram_api_hash", "TGUPSEND_API_HASH"),
+)
 REQUIRED_CONFIG_KEYS = (*_CREDENTIAL_KEYS, "watch_folder")
 
 _REDACTED = "[REDACTED]"
@@ -180,21 +185,64 @@ def _configured_text(value: Any) -> str:
     return "" if text.startswith(("YOUR_", "SEU_")) else text
 
 
+def _env_credentials() -> Dict[str, str]:
+    values: Dict[str, str] = {}
+    for key, env_var in _ENV_CREDENTIAL_MAP:
+        raw = os.environ.get(env_var)
+        if raw is not None:
+            stripped = raw.strip()
+            if stripped:
+                values[key] = stripped
+    return values
+
+
+def _apply_env_overrides(cfg: Dict[str, Any], *, strict: bool = True) -> Dict[str, Any]:
+    env_vals = _env_credentials()
+    if not env_vals:
+        return cfg
+    register_log_secrets(env_vals)
+    if strict and "telegram_api_id" in env_vals:
+        try:
+            if int(env_vals["telegram_api_id"]) <= 0:
+                raise ValueError
+        except ValueError:
+            raise ConfigError("Environment variable 'TGUPSEND_API_ID' must be a positive integer.") from None
+    updated = dict(cfg)
+    updated.update(env_vals)
+    return updated
+
+
+def _harden_config_permissions(path: str) -> None:
+    if os.name != "posix":
+        return
+    try:
+        mode = os.stat(path).st_mode
+        if mode & 0o077:
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 def register_log_secrets(cfg: Dict[str, Any]) -> None:
     """Redact configured credentials, retaining old values for in-flight records after reload."""
     global _registered_pattern
     secrets = set()
-    for key in _CREDENTIAL_KEYS:
-        value = _configured_text(cfg.get(key))
-        if not value:
-            continue
-        secrets.update((value, quote(value, safe="", errors="surrogatepass"), repr(value)[1:-1]))
-        secrets.add(json.dumps(value)[1:-1])
-        if key in ("chat_id", "telegram_api_id"):
-            try:
-                secrets.add(str(int(value)))
-            except ValueError:
-                pass
+    sources = [cfg]
+    env_vals = _env_credentials()
+    if env_vals:
+        sources.append(env_vals)
+    for source in sources:
+        for key in _CREDENTIAL_KEYS:
+            value = _configured_text(source.get(key))
+            if not value:
+                continue
+            secrets.update((value, quote(value, safe="", errors="surrogatepass"), repr(value)[1:-1]))
+            secrets.add(json.dumps(value)[1:-1])
+            if key in ("chat_id", "telegram_api_id"):
+                try:
+                    secrets.add(str(int(value)))
+                except ValueError:
+                    pass
 
     with _secrets_lock:
         if secrets <= _registered_secrets:
@@ -285,9 +333,10 @@ def validate_config(cfg: Dict[str, Any]) -> List[str]:
     Validates configuration values.
     Returns a list of error descriptions (empty list means valid).
     """
+    effective = _apply_env_overrides(cfg, strict=False)
     errors: List[str] = []
     for key in _CREDENTIAL_KEYS:
-        value = _configured_text(cfg.get(key))
+        value = _configured_text(effective.get(key))
         if not value:
             errors.append(f"Required parameter not configured: '{key}'")
         elif key == "telegram_api_id":
@@ -297,14 +346,14 @@ def validate_config(cfg: Dict[str, Any]) -> List[str]:
             except ValueError:
                 errors.append("Parameter 'telegram_api_id' must be a positive integer.")
 
-    if not _watch_paths(cfg):
+    if not _watch_paths(effective):
         errors.append("Required parameter not configured: 'watch_folder' or 'watch_folders'")
 
-    return errors + _limit_errors(cfg)
+    return errors + _limit_errors(effective)
 
 
 def load_config(path: str | os.PathLike[str] = "config.json", create_default_if_missing: bool = True) -> Dict[str, Any]:
-    """Load a JSON object, applying defaults without requiring credentials on first launch."""
+    """Load a JSON object, applying defaults and optional env overrides without requiring credentials on first launch."""
     display_path = redact_log_text(os.fsdecode(path))
     merged = deepcopy(DEFAULT_CONFIG)
     try:
@@ -313,6 +362,8 @@ def load_config(path: str | os.PathLike[str] = "config.json", create_default_if_
     except FileNotFoundError:
         if create_default_if_missing:
             save_config(merged, path)
+        merged = _apply_env_overrides(merged, strict=True)
+        register_log_secrets(merged)
         return merged
     except json.JSONDecodeError as exc:
         raise ConfigError(
@@ -327,13 +378,37 @@ def load_config(path: str | os.PathLike[str] = "config.json", create_default_if_
 
     if not isinstance(cfg, dict):
         raise ConfigError(f"Configuration '{display_path}' must contain a JSON object.")
+    _harden_config_permissions(os.fspath(path))
     merged.update(cfg)
+    merged = _apply_env_overrides(merged, strict=True)
     register_log_secrets(merged)
     errors = _limit_errors(merged)
     if errors:
         raise ConfigError(f"Invalid settings in configuration '{redact_log_text(display_path)}': {' '.join(errors)}")
     merged["upload_order"] = normalize_upload_order(merged["upload_order"])
     return merged
+
+
+def _strip_env_injected_credentials(cfg: Dict[str, Any], destination: str) -> Dict[str, Any]:
+    env_vals = _env_credentials()
+    if not env_vals:
+        return cfg
+    on_disk: Dict[str, Any] = {}
+    if os.path.isfile(destination):
+        try:
+            with open(destination, "r", encoding="utf-8-sig") as stream:
+                loaded = json.load(stream)
+                if isinstance(loaded, dict):
+                    on_disk = loaded
+        except (OSError, ValueError):
+            on_disk = {}
+    sanitized = dict(cfg)
+    for key, env_value in env_vals.items():
+        if str(sanitized.get(key, "")).strip() == env_value:
+            disk_value = _configured_text(on_disk.get(key))
+            if disk_value != env_value:
+                sanitized[key] = on_disk.get(key, "")
+    return sanitized
 
 
 def save_config(cfg: Dict[str, Any], path: str | os.PathLike[str] = "config.json") -> None:
@@ -343,6 +418,7 @@ def save_config(cfg: Dict[str, Any], path: str | os.PathLike[str] = "config.json
     register_log_secrets(cfg)
     destination = os.path.abspath(os.fsdecode(path))
     display_path = redact_log_text(os.fsdecode(path))
+    to_persist = _strip_env_injected_credentials(cfg, destination)
     temporary_path = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -350,12 +426,16 @@ def save_config(cfg: Dict[str, Any], path: str | os.PathLike[str] = "config.json
             dir=os.path.dirname(destination), prefix=".tgupsend-config-", suffix=".tmp",
         ) as stream:
             temporary_path = stream.name
-            json.dump(cfg, stream, indent=4, ensure_ascii=False, allow_nan=False)
+            if os.name == "posix":
+                os.chmod(temporary_path, 0o600)
+            json.dump(to_persist, stream, indent=4, ensure_ascii=False, allow_nan=False)
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary_path, destination)
         temporary_path = None
+        if os.name == "posix":
+            os.chmod(destination, 0o600)
     except (TypeError, ValueError, RecursionError):
         raise ConfigError(f"Cannot save configuration '{display_path}': settings must be valid JSON.") from None
     except OSError as exc:
