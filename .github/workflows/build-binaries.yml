@@ -64,6 +64,14 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
+      - name: Install dependencies and run Windows regressions
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          python -m unittest discover -s tests -v
+
       - name: Build Windows artifacts
         run: .\build_windows.ps1 -SkipVenvCreation -RequireInstaller
 
@@ -81,7 +89,14 @@ jobs:
           $result = Start-Process -FilePath $exe.FullName -ArgumentList "--version" -Wait -PassThru
           if ($null -eq $result.ExitCode) { throw "tgupsend.exe did not report an exit code" }
           if ($result.ExitCode -ne 0) { exit $result.ExitCode }
-          "setup=dist/tgupsend-setup-v$expected.exe" >> $env:GITHUB_OUTPUT
+          $setupName = "tgupsend-setup-v$expected.exe"
+          foreach ($asset in @("tgupsend.exe", $setupName)) {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath "dist\$asset").Hash.ToLowerInvariant()
+            "$hash  $asset" | Set-Content -LiteralPath "dist\$asset.sha256" -Encoding Ascii -NoNewline
+            "`n" | Add-Content -LiteralPath "dist\$asset.sha256" -Encoding Ascii -NoNewline
+          }
+          "setup=dist/$setupName" >> $env:GITHUB_OUTPUT
+          "setup_sha256=dist/$setupName.sha256" >> $env:GITHUB_OUTPUT
 
       - name: Upload Windows release assets
         if: startsWith(github.ref, 'refs/tags/v')
@@ -90,7 +105,9 @@ jobs:
         run: |
           gh release upload "$env:GITHUB_REF_NAME" `
             "dist/tgupsend.exe" `
+            "dist/tgupsend.exe.sha256" `
             "${{ steps.windows-output.outputs.setup }}" `
+            "${{ steps.windows-output.outputs.setup_sha256 }}" `
             --repo "$env:GITHUB_REPOSITORY" --clobber
 
       - name: Upload Artifact
@@ -101,7 +118,9 @@ jobs:
           name: tgupsend-windows-x64
           path: |
             dist/tgupsend.exe
+            dist/tgupsend.exe.sha256
             ${{ steps.windows-output.outputs.setup }}
+            ${{ steps.windows-output.outputs.setup_sha256 }}
           if-no-files-found: error
           retention-days: 14
 
@@ -224,7 +243,9 @@ jobs:
           assets = {a["name"]: a["size"] for a in json.loads(sys.argv[2]).get("assets", [])}
           expected = [
               "tgupsend.exe",
+              "tgupsend.exe.sha256",
               f"tgupsend-setup-v{version}.exe",
+              f"tgupsend-setup-v{version}.exe.sha256",
               "tgupsend",
               "tgupsend-x86_64.AppImage",
               "tgupsend-x86_64.AppImage.sha256",
