@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGridLayout,
     QLineEdit,
+    QListWidget,
     QSpinBox,
     QDoubleSpinBox,
     QComboBox,
@@ -72,6 +73,7 @@ class SettingsDialog(QDialog):
         self._initial_cfg = dict(self.cfg)
         self._text_bindings: list[tuple[Any, str]] = []
         self._conn_status_key: Optional[str] = None
+        self._folders_feedback_key: Optional[str] = None
         self._init_ui()
         self._load_values()
         self._loaded_values = self.get_config_dict()
@@ -264,13 +266,33 @@ class SettingsDialog(QDialog):
 
     def _setup_storage_tab(self) -> None:
         layout = self.tab_storage.form
-        folder_row = QHBoxLayout()
-        self.input_watch_folder = QLineEdit()
+        folders_box = QVBoxLayout()
+        folders_box.setSpacing(6)
+        self.list_watch_folders = QListWidget()
+        self.list_watch_folders.setSelectionMode(QListWidget.SingleSelection)
+        self.list_watch_folders.setFixedHeight(96)
+        self.list_watch_folders.itemSelectionChanged.connect(self._update_folder_buttons)
+        folders_box.addWidget(self.list_watch_folders)
+        folder_actions = QHBoxLayout()
+        folder_actions.setSpacing(8)
         self.btn_browse_folder = QPushButton()
+        self.btn_browse_folder.setCursor(Qt.PointingHandCursor)
         self.btn_browse_folder.clicked.connect(self._on_browse_folder)
-        folder_row.addWidget(self.input_watch_folder)
-        folder_row.addWidget(self.btn_browse_folder)
-        self._add_form_row(layout, "settings.monitored_folders", folder_row)
+        self.btn_remove_folder = QPushButton()
+        self.btn_remove_folder.setCursor(Qt.PointingHandCursor)
+        self.btn_remove_folder.setProperty("danger", True)
+        self.btn_remove_folder.setEnabled(False)
+        self.btn_remove_folder.clicked.connect(self._on_remove_folder)
+        folder_actions.addWidget(self.btn_browse_folder)
+        folder_actions.addWidget(self.btn_remove_folder)
+        folder_actions.addStretch()
+        folders_box.addLayout(folder_actions)
+        self.lbl_folders_feedback = QLabel("")
+        self.lbl_folders_feedback.setObjectName("studioMuted")
+        self.lbl_folders_feedback.setWordWrap(True)
+        self.lbl_folders_feedback.setVisible(False)
+        folders_box.addWidget(self.lbl_folders_feedback)
+        self._add_form_row(layout, "settings.monitored_folders", folders_box)
         self.input_db_file = QLineEdit()
         self._add_form_row(layout, "settings.db_file", self.input_db_file)
         self.input_ignored_folders = QLineEdit()
@@ -316,6 +338,9 @@ class SettingsDialog(QDialog):
         self.lbl_order_help.setWordWrap(True)
         self.lbl_order_help.setObjectName("studioMuted")
         layout.addRow(self.lbl_order_help)
+        self.spin_workers = QSpinBox()
+        self.spin_workers.setRange(1, 16)
+        self._add_form_row(layout, "settings.upload_workers", self.spin_workers)
         self.spin_delay = QDoubleSpinBox()
         self.spin_delay.setRange(0.0, 30.0)
         self.spin_delay.setSingleStep(0.5)
@@ -368,8 +393,11 @@ class SettingsDialog(QDialog):
         self.input_api_id.setPlaceholderText(tr("settings.api_id_placeholder"))
         self.input_api_hash.setPlaceholderText(tr("settings.api_hash_placeholder"))
         self.btn_test_conn.setText(tr("settings.test_conn"))
-        self.input_watch_folder.setPlaceholderText(tr("settings.watch_folder_placeholder"))
         self.btn_browse_folder.setText(tr("settings.add_folder"))
+        self.btn_remove_folder.setText(tr("settings.remove_folder"))
+        self.spin_workers.setToolTip(tr("settings.upload_workers_tip"))
+        if self._folders_feedback_key:
+            self.lbl_folders_feedback.setText(tr(self._folders_feedback_key))
         self.input_ignored_folders.setPlaceholderText(tr("settings.ignored_placeholder"))
         self.chk_split_oversize.setText(tr("settings.split_oversize"))
         self.chk_split_oversize.setToolTip(tr("settings.split_oversize_tip"))
@@ -409,7 +437,11 @@ class SettingsDialog(QDialog):
         self.input_session_name.setText(str(self.cfg.get("telegram_session_name", "telegram_uploader")))
 
         watch_folders = get_configured_watch_folders(self.cfg)
-        self.input_watch_folder.setText("; ".join(watch_folders))
+        self.list_watch_folders.clear()
+        for folder in watch_folders:
+            self.list_watch_folders.addItem(folder)
+        self._set_folders_feedback(None)
+        self._update_folder_buttons()
         self.input_db_file.setText(str(self.cfg.get("db_file", "sent_files.db")))
         raw_ignored = self.cfg.get("ignored_folders", ["Screens"])
         if isinstance(raw_ignored, (list, tuple)):
@@ -428,6 +460,8 @@ class SettingsDialog(QDialog):
         if order_index < 0:
             order_index = self.combo_upload_order.findData(DEFAULT_CONFIG["upload_order"])
         self.combo_upload_order.setCurrentIndex(order_index)
+        workers_val = int(self.cfg.get("upload_workers", DEFAULT_CONFIG["upload_workers"]))
+        self.spin_workers.setValue(max(1, min(16, workers_val)))
         self.spin_delay.setValue(float(self.cfg.get("delay_between_uploads", 1.0)))
         self.spin_stable_secs.setValue(float(self.cfg.get("file_stable_seconds", 10.0)))
         self.spin_stable_checks.setValue(int(self.cfg.get("file_stable_checks", 3)))
@@ -436,9 +470,58 @@ class SettingsDialog(QDialog):
         self.chk_autostart.setChecked(bool(self.cfg.get("autostart_on_boot", is_autostart_enabled())))
         self.chk_start_minimized.setChecked(bool(self.cfg.get("start_minimized", False)))
 
+    def _watch_folder_items(self) -> list[str]:
+        return [
+            self.list_watch_folders.item(i).text().strip()
+            for i in range(self.list_watch_folders.count())
+            if self.list_watch_folders.item(i).text().strip()
+        ]
+
+    def _normalized_folder(self, path: str) -> str:
+        return os.path.normcase(os.path.abspath(os.path.join(self.profile_dir, path)))
+
+    def _set_folders_feedback(self, key: Optional[str]) -> None:
+        self._folders_feedback_key = key
+        if key:
+            self.lbl_folders_feedback.setText(tr(key))
+            set_tone(self.lbl_folders_feedback, CORAL)
+            self.lbl_folders_feedback.setVisible(True)
+        else:
+            self.lbl_folders_feedback.clear()
+            self.lbl_folders_feedback.setVisible(False)
+
+    def _update_folder_buttons(self) -> None:
+        self.btn_remove_folder.setEnabled(self.list_watch_folders.currentRow() >= 0)
+
+    def add_watch_folder(self, path: str, *, validate_exists: bool = True) -> bool:
+        cleaned = path.strip()
+        if not cleaned:
+            self._set_folders_feedback("settings.folder_missing")
+            return False
+        resolved = os.path.abspath(os.path.join(self.profile_dir, cleaned))
+        norm = os.path.normcase(resolved)
+        existing_norms = {self._normalized_folder(item) for item in self._watch_folder_items()}
+        if norm in existing_norms:
+            self._set_folders_feedback("settings.folder_duplicate")
+            return False
+        if validate_exists and not os.path.isdir(resolved):
+            self._set_folders_feedback("settings.folder_missing")
+            return False
+        self.list_watch_folders.addItem(cleaned)
+        self._set_folders_feedback(None)
+        self._update_folder_buttons()
+        return True
+
+    def _on_remove_folder(self) -> None:
+        row = self.list_watch_folders.currentRow()
+        if row >= 0:
+            self.list_watch_folders.takeItem(row)
+            self._set_folders_feedback(None)
+            self._update_folder_buttons()
+
     def get_config_dict(self) -> Dict[str, Any]:
         """Collects current dialog values into a dictionary."""
-        folders = [p.strip() for p in self.input_watch_folder.text().split(";") if p.strip()] or ["./monitorar"]
+        folders = self._watch_folder_items() or ["./monitorar"]
         return {
             **self.cfg,
             "bot_token": self.input_bot_token.text().strip(),
@@ -455,6 +538,7 @@ class SettingsDialog(QDialog):
             "target_size_mb": float(self.spin_target_mb.value()),
             "split_oversize": self.chk_split_oversize.isChecked(),
             "upload_order": self.combo_upload_order.currentData(),
+            "upload_workers": int(self.spin_workers.value()),
             "delay_between_uploads": float(self.spin_delay.value()),
             "file_stable_seconds": float(self.spin_stable_secs.value()),
             "file_stable_checks": int(self.spin_stable_checks.value()),
@@ -474,18 +558,15 @@ class SettingsDialog(QDialog):
             self.btn_toggle_token.setText(tr("settings.show"))
 
     def _on_browse_folder(self) -> None:
-        existing = [p.strip() for p in self.input_watch_folder.text().split(";") if p.strip()]
-        paths = [os.path.normcase(os.path.abspath(os.path.join(self.profile_dir, path))) for path in existing]
+        existing = self._watch_folder_items()
+        paths = [os.path.abspath(os.path.join(self.profile_dir, path)) for path in existing]
         start_dir = paths[0] if paths and os.path.isdir(paths[0]) else self.profile_dir
         selected = QFileDialog.getExistingDirectory(
             self, tr("settings.browse_title"), start_dir,
             QFileDialog.Option.ShowDirsOnly | QFileDialog.Option.DontUseNativeDialog,
         )
         if selected:
-            absolute = os.path.abspath(selected)
-            if os.path.normcase(absolute) not in paths:
-                existing.append(absolute)
-                self.input_watch_folder.setText("; ".join(existing))
+            self.add_watch_folder(os.path.abspath(selected))
 
     def _on_test_connection(self) -> None:
         data = self.get_config_dict()
@@ -533,6 +614,25 @@ class SettingsDialog(QDialog):
         self.btn_test_conn.setEnabled(True)
 
     def _on_save(self) -> None:
+        folder_items = self._watch_folder_items()
+        if not folder_items:
+            self._set_folders_feedback("settings.folder_empty")
+            QMessageBox.warning(self, tr("settings.invalid_config_title"), tr("settings.folder_empty"))
+            return
+        seen_norms: set[str] = set()
+        for folder in folder_items:
+            resolved = os.path.abspath(os.path.join(self.profile_dir, folder))
+            norm = os.path.normcase(resolved)
+            if norm in seen_norms:
+                self._set_folders_feedback("settings.folder_duplicate")
+                QMessageBox.warning(self, tr("settings.invalid_config_title"), tr("settings.folder_duplicate"))
+                return
+            seen_norms.add(norm)
+            if not os.path.isdir(resolved):
+                self._set_folders_feedback("settings.folder_missing")
+                QMessageBox.warning(self, tr("settings.invalid_config_title"), tr("settings.folder_missing"))
+                return
+        self._set_folders_feedback(None)
         values = self.get_config_dict()
         # Keep untouched values as loaded so a mode-only edit need not restart monitoring.
         cfg = self.cfg | {key: value for key, value in values.items() if value != self._loaded_values[key]}
