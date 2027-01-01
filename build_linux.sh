@@ -12,7 +12,7 @@ if command -v uv >/dev/null 2>&1; then
     if [ ! -d ".venv" ]; then
         uv venv .venv --python 3.12
     fi
-    uv pip install -r requirements.txt pyinstaller
+    uv pip install -r requirements.txt pyinstaller==6.22.3
     PYINSTALLER=".venv/bin/pyinstaller"
 elif command -v python3 >/dev/null 2>&1; then
     echo "[1/3] Setting up Python virtual environment..."
@@ -20,7 +20,7 @@ elif command -v python3 >/dev/null 2>&1; then
         python3 -m venv .build_venv
     fi
     .build_venv/bin/python -m pip install --upgrade pip
-    .build_venv/bin/python -m pip install -r requirements.txt pyinstaller
+    .build_venv/bin/python -m pip install -r requirements.txt pyinstaller==6.22.3
     PYINSTALLER=".build_venv/bin/pyinstaller"
 else
     echo "[ERROR] Neither uv nor python3 found in PATH." >&2
