@@ -7,6 +7,7 @@ This CLI runner wraps the modular tgupsend.core engine.
 """
 
 import os
+import signal
 import sys
 
 # Auto-reexec inside local virtualenv if running outside one and dependencies are missing
@@ -70,18 +71,29 @@ def main():
         sys.exit(1)
 
     engine = UploaderEngine(cfg)
+    wait = Event()
+    previous_sigterm = None
+    has_sigterm = hasattr(signal, "SIGTERM")
+    if has_sigterm:
+        def _handle_sigterm(_signum, _frame):
+            wait.set()
+
+        previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         engine.start()
         logger.info("Monitoring active. Press Ctrl+C to exit.")
-        wait = Event()
-        while engine.is_running():
+        while not wait.is_set() and engine.is_running():
             wait.wait(0.5)
+        if wait.is_set():
+            logger.info("Shutting down...")
     except KeyboardInterrupt:
         logger.info("Shutting down...")
     except InstallationBusyError:
         logger.error("This database or Telegram session is already in use.")
         sys.exit(1)
     finally:
+        if has_sigterm and previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
         engine.stop()
 
 
