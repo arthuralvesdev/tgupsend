@@ -341,6 +341,27 @@ class SettingsDialog(QDialog):
         self.spin_workers = QSpinBox()
         self.spin_workers.setRange(1, 16)
         self._add_form_row(layout, "settings.upload_workers", self.spin_workers)
+        self.spin_max_kbps = QSpinBox()
+        self.spin_max_kbps.setRange(0, 1_000_000)
+        self.spin_max_kbps.setSuffix(" KB/s")
+        self._add_form_row(layout, "settings.max_upload_kbps", self.spin_max_kbps)
+        self.chk_schedule_enabled = IOSToggleSwitch()
+        self.chk_schedule_enabled.toggled.connect(self._update_schedule_inputs)
+        self._add_form_row(layout, "settings.schedule_row", self.chk_schedule_enabled)
+        sched_row = QHBoxLayout()
+        sched_row.setSpacing(8)
+        self.input_schedule_start = QLineEdit()
+        self.input_schedule_start.setPlaceholderText("00:00")
+        self.input_schedule_start.setMaxLength(5)
+        self.lbl_schedule_to = QLabel()
+        self.lbl_schedule_to.setObjectName("studioMuted")
+        self.input_schedule_end = QLineEdit()
+        self.input_schedule_end.setPlaceholderText("23:59")
+        self.input_schedule_end.setMaxLength(5)
+        sched_row.addWidget(self.input_schedule_start)
+        sched_row.addWidget(self.lbl_schedule_to)
+        sched_row.addWidget(self.input_schedule_end)
+        self._add_form_row(layout, "settings.schedule_window_row", sched_row)
         self.spin_delay = QDoubleSpinBox()
         self.spin_delay.setRange(0.0, 30.0)
         self.spin_delay.setSingleStep(0.5)
@@ -396,6 +417,10 @@ class SettingsDialog(QDialog):
         self.btn_browse_folder.setText(tr("settings.add_folder"))
         self.btn_remove_folder.setText(tr("settings.remove_folder"))
         self.spin_workers.setToolTip(tr("settings.upload_workers_tip"))
+        self.spin_max_kbps.setSpecialValueText(tr("settings.max_upload_kbps_unlimited"))
+        self.spin_max_kbps.setToolTip(tr("settings.max_upload_kbps_tip"))
+        self.chk_schedule_enabled.setText(tr("settings.schedule_enabled_chk"))
+        self.lbl_schedule_to.setText(tr("settings.schedule_to"))
         if self._folders_feedback_key:
             self.lbl_folders_feedback.setText(tr(self._folders_feedback_key))
         self.input_ignored_folders.setPlaceholderText(tr("settings.ignored_placeholder"))
@@ -462,6 +487,11 @@ class SettingsDialog(QDialog):
         self.combo_upload_order.setCurrentIndex(order_index)
         workers_val = int(self.cfg.get("upload_workers", DEFAULT_CONFIG["upload_workers"]))
         self.spin_workers.setValue(max(1, min(16, workers_val)))
+        self.spin_max_kbps.setValue(max(0, int(self.cfg.get("max_upload_kbps", 0))))
+        self.chk_schedule_enabled.setChecked(bool(self.cfg.get("schedule_enabled", False)))
+        self.input_schedule_start.setText(str(self.cfg.get("schedule_start", DEFAULT_CONFIG["schedule_start"])))
+        self.input_schedule_end.setText(str(self.cfg.get("schedule_end", DEFAULT_CONFIG["schedule_end"])))
+        self._update_schedule_inputs()
         self.spin_delay.setValue(float(self.cfg.get("delay_between_uploads", 1.0)))
         self.spin_stable_secs.setValue(float(self.cfg.get("file_stable_seconds", 10.0)))
         self.spin_stable_checks.setValue(int(self.cfg.get("file_stable_checks", 3)))
@@ -469,6 +499,11 @@ class SettingsDialog(QDialog):
         self.chk_notifications.setChecked(bool(self.cfg.get("enable_notifications", True)))
         self.chk_autostart.setChecked(bool(self.cfg.get("autostart_on_boot", is_autostart_enabled())))
         self.chk_start_minimized.setChecked(bool(self.cfg.get("start_minimized", False)))
+
+    def _update_schedule_inputs(self) -> None:
+        enabled = self.chk_schedule_enabled.isChecked()
+        self.input_schedule_start.setEnabled(enabled)
+        self.input_schedule_end.setEnabled(enabled)
 
     def _watch_folder_items(self) -> list[str]:
         return [
@@ -539,6 +574,10 @@ class SettingsDialog(QDialog):
             "split_oversize": self.chk_split_oversize.isChecked(),
             "upload_order": self.combo_upload_order.currentData(),
             "upload_workers": int(self.spin_workers.value()),
+            "max_upload_kbps": int(self.spin_max_kbps.value()),
+            "schedule_enabled": self.chk_schedule_enabled.isChecked(),
+            "schedule_start": self.input_schedule_start.text().strip() or DEFAULT_CONFIG["schedule_start"],
+            "schedule_end": self.input_schedule_end.text().strip() or DEFAULT_CONFIG["schedule_end"],
             "delay_between_uploads": float(self.spin_delay.value()),
             "file_stable_seconds": float(self.spin_stable_secs.value()),
             "file_stable_checks": int(self.spin_stable_checks.value()),
