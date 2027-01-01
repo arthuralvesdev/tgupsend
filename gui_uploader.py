@@ -21,12 +21,21 @@ if not getattr(sys, "frozen", False) and sys.prefix == getattr(sys, "base_prefix
             os.execv(venv_python, [venv_python] + sys.argv)
 
 
+_GUI_FLAGS = frozenset({"--version", "--help", "-h", "--cli", "--minimized", "-m"})
+
+
 def main():
-    if "--version" in sys.argv:
+    args = sys.argv[1:]
+    for arg in args:
+        if arg.startswith("-") and arg not in _GUI_FLAGS:
+            print(f"Error: unknown option '{arg}'", file=sys.stderr)
+            sys.exit(2)
+
+    if "--version" in args:
         from tgupsend import __version__
         print(__version__)
         return
-    if "--help" in sys.argv or "-h" in sys.argv:
+    if "--help" in args or "-h" in args:
         print("Telegram Media Uploader (tgupsend)")
         print("Usage:")
         print("  tgupsend [CONFIG_PATH]          Launch desktop GUI (default)")
@@ -35,7 +44,7 @@ def main():
         print("  tgupsend --help                 Show this help message")
         sys.exit(0)
 
-    if "--cli" in sys.argv:
+    if "--cli" in args:
         from telegram_uploader import main as cli_main
         cli_main()
     else:
@@ -44,11 +53,11 @@ def main():
             os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.getcwd(),
             "config.json",
         )
-        for arg in sys.argv[1:]:
+        for arg in args:
             if not arg.startswith("-"):
                 config_file = arg
                 break
-        start_min = True if ("--minimized" in sys.argv or "-m" in sys.argv) else None
+        start_min = True if ("--minimized" in args or "-m" in args) else None
         sys.exit(run_gui(config_path=config_file, start_minimized=start_min))
 
 

@@ -7,6 +7,7 @@ This CLI runner wraps the modular tgupsend.core engine.
 """
 
 import os
+import signal
 import sys
 
 # Auto-reexec inside local virtualenv if running outside one and dependencies are missing
@@ -24,20 +25,40 @@ from threading import Event
 
 from tgupsend import __version__
 from tgupsend.core import UploaderEngine, load_config, setup_logging, validate_config
-from tgupsend.core.config import resolve_config_path, resolve_profile_paths
+from tgupsend.core.config import ConfigError, redact_log_text, resolve_config_path, resolve_profile_paths
 from tgupsend.core.db import InstallationBusyError
 
+_CLI_FLAGS = frozenset({"--cli", "--help", "-h", "--version"})
+
+
+def _parse_cli_args(argv):
+    config_arg = None
+    for arg in argv:
+        if arg.startswith("-"):
+            if arg not in _CLI_FLAGS:
+                print(f"Error: unknown option '{arg}'", file=sys.stderr)
+                sys.exit(2)
+            if arg == "--version":
+                print(__version__)
+                sys.exit(0)
+            if arg in ("--help", "-h"):
+                print("Telegram Media Uploader (tgupsend) — CLI")
+                print("Usage: telegram_uploader.py [CONFIG_PATH]")
+                sys.exit(0)
+        elif config_arg is None:
+            config_arg = arg
+    return resolve_config_path(config_arg)
 
 
 def main():
-    config_file = resolve_config_path()
-    for arg in sys.argv[1:]:
-        if not arg.startswith("--"):
-            config_file = resolve_config_path(arg)
-            break
+    config_file = _parse_cli_args(sys.argv[1:])
 
     existed = os.path.isfile(config_file)
-    cfg = resolve_profile_paths(config_file, load_config(config_file))
+    try:
+        cfg = resolve_profile_paths(config_file, load_config(config_file))
+    except (ConfigError, OSError) as exc:
+        print(f"tgupsend could not start: {redact_log_text(str(exc))}", file=sys.stderr)
+        sys.exit(1)
     logger = setup_logging(cfg["log_file"], config=cfg)
     logger.info("Telegram Media Uploader %s", __version__)
     if not existed:
@@ -50,18 +71,29 @@ def main():
         sys.exit(1)
 
     engine = UploaderEngine(cfg)
+    wait = Event()
+    previous_sigterm = None
+    has_sigterm = hasattr(signal, "SIGTERM")
+    if has_sigterm:
+        def _handle_sigterm(_signum, _frame):
+            wait.set()
+
+        previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         engine.start()
         logger.info("Monitoring active. Press Ctrl+C to exit.")
-        wait = Event()
-        while engine.is_running():
+        while not wait.is_set() and engine.is_running():
             wait.wait(0.5)
+        if wait.is_set():
+            logger.info("Shutting down...")
     except KeyboardInterrupt:
         logger.info("Shutting down...")
     except InstallationBusyError:
         logger.error("This database or Telegram session is already in use.")
         sys.exit(1)
     finally:
+        if has_sigterm and previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
         engine.stop()
 
 
