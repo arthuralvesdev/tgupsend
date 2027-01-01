@@ -27,7 +27,7 @@ class TestSettingsDialog(unittest.TestCase):
             "watch_folder": "/tmp/monitor",
             "encoder": "nvenc",
             "upload_workers": 8,
-            "max_file_size_mb": 2500,
+            "max_file_size_mb": 1950,
         }
         self.dialog = SettingsDialog(self.sample_cfg)
 
@@ -44,8 +44,8 @@ class TestSettingsDialog(unittest.TestCase):
         self.assertEqual(data["watch_folders"], ["/tmp/monitor"])
         self.assertEqual(data["encoder"], "nvenc")
         self.assertEqual(data["upload_workers"], 8)
-        self.assertEqual(data["max_file_size_mb"], 2500)
-        self.assertEqual(self.dialog.spin_max_mb.value(), 2500)
+        self.assertEqual(data["max_file_size_mb"], 1950)
+        self.assertEqual(self.dialog.spin_max_mb.value(), 1950)
         self.assertFalse(hasattr(self.dialog, "spin_workers"))
         self.assertTrue(data["enable_notifications"])
         self.assertEqual(data["ignored_folders"], ["Screens"])

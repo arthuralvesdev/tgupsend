@@ -141,16 +141,16 @@ def resolve_profile_paths(config_file: str | os.PathLike[str] | None, cfg: Dict[
 
 def get_ignored_folders(cfg: Optional[Dict[str, Any]] = None) -> Set[str]:
     """Returns normalized lowercase set of ignored folder names from config."""
-    if not cfg:
+    if not cfg or "ignored_folders" not in cfg:
         return {"screens"}
-    raw = cfg.get("ignored_folders", ["Screens"])
+    raw = cfg["ignored_folders"]
     if isinstance(raw, str):
         items = [x.strip() for x in raw.split(",") if x.strip()]
-    elif isinstance(raw, (list, tuple, set)):
+        return {x.lower() for x in items}
+    if isinstance(raw, (list, tuple, set)):
         items = [str(x).strip() for x in raw if str(x).strip()]
-    else:
-        items = ["screens"]
-    return {x.lower() for x in items} if items else {"screens"}
+        return {x.lower() for x in items}
+    return {"screens"}
 
 
 _CREDENTIAL_KEYS = ("bot_token", "chat_id", "telegram_api_id", "telegram_api_hash")
@@ -252,6 +252,10 @@ def _limit_errors(cfg: Dict[str, Any]) -> List[str]:
             if key in ("max_file_size_mb", "target_size_mb"):
                 sizes[key] = value
 
+    if "max_file_size_mb" in sizes and sizes["max_file_size_mb"] > _TELEGRAM_MAX_FILE_MB:
+        errors.append(
+            f"Parameter 'max_file_size_mb' must not exceed the Telegram limit ({_TELEGRAM_MAX_FILE_MB} MiB)."
+        )
     if len(sizes) == 2:
         target = sizes["target_size_mb"]
         maximum = min(sizes["max_file_size_mb"], _TELEGRAM_MAX_FILE_MB)

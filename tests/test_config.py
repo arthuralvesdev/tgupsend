@@ -21,7 +21,7 @@ class TestConfig(unittest.TestCase):
     def test_old_file_keeps_custom_values_and_gets_new_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"
-            path.write_text('{"target_size_mb": "1980", "max_file_size_mb": 4000, "other": "keep"}', encoding="utf-8")
+            path.write_text('{"target_size_mb": "1980", "max_file_size_mb": 2000, "other": "keep"}', encoding="utf-8")
             loaded = config.load_config(path)
 
         self.assertEqual(loaded["other"], "keep")
@@ -46,6 +46,10 @@ class TestConfig(unittest.TestCase):
     def test_rejects_unusable_limits_at_load_time(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"
+            path.write_text('{"max_file_size_mb": 4000, "target_size_mb": 1900}', encoding="utf-8")
+            with self.assertRaisesRegex(config.ConfigError, r"max_file_size_mb.*Telegram limit"):
+                config.load_config(path)
+
             path.write_text('{"max_file_size_mb": 4000, "target_size_mb": 2000}', encoding="utf-8")
             with self.assertRaisesRegex(config.ConfigError, r"target_size_mb.*Telegram limit"):
                 config.load_config(path)
@@ -97,6 +101,17 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(runtime["log_file"], str(profile.parent / "uploader.log"))
             self.assertEqual(raw["watch_folders"][0], "incoming")
             self.assertEqual(raw["db_file"], "queue.sqlite3")
+
+    def test_get_ignored_folders_allows_explicit_empty_and_defaults_when_missing_or_invalid(self):
+        self.assertEqual(config.get_ignored_folders(None), {"screens"})
+        self.assertEqual(config.get_ignored_folders({}), {"screens"})
+        self.assertEqual(config.get_ignored_folders({"ignored_folders": None}), {"screens"})
+        self.assertEqual(config.get_ignored_folders({"ignored_folders": 123}), {"screens"})
+        self.assertEqual(config.get_ignored_folders({"ignored_folders": []}), set())
+        self.assertEqual(config.get_ignored_folders({"ignored_folders": ""}), set())
+        self.assertEqual(config.get_ignored_folders({"ignored_folders": " , "}), set())
+        self.assertEqual(config.get_ignored_folders({"ignored_folders": ["Temp", "Previews"]}), {"temp", "previews"})
+        self.assertEqual(config.get_ignored_folders({"ignored_folders": "Temp, Previews"}), {"temp", "previews"})
 
 
 class TestLogging(unittest.TestCase):
