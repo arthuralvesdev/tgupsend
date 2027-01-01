@@ -23,7 +23,8 @@ from tgupsend.core.client import DeliveryError, TelegramMTProtoBot
 from tgupsend.core.compressor import CompressionError, VideoCompressor
 from tgupsend.core.config import (
     UPLOAD_ORDERS, PathExclusions, get_ignored_folders, get_watch_folders, is_within_schedule,
-    normalize_upload_order, redact_log_text, register_log_secrets, seconds_until_schedule_start,
+    normalize_upload_order, parse_topic_id, redact_log_text, register_log_secrets,
+    resolve_folder_route, seconds_until_schedule_start,
 )
 from tgupsend.core.db import DeliveryChoice, InstallationLock, Job, SentFilesDB, destination_key, read_rate_samples
 from tgupsend.core.events import EventEmitter, EventType
@@ -319,11 +320,16 @@ class UploaderEngine:
         self._install.acquire()
         try:
             self.db = SentFilesDB(self.db_path)
+            try:
+                default_topic = parse_topic_id(self.cfg.get("topic_id"))
+            except ValueError:
+                default_topic = None
             self.bot = TelegramMTProtoBot(
                 token=self.cfg["bot_token"], chat_id=self.cfg["chat_id"],
                 api_id=self.cfg["telegram_api_id"], api_hash=self.cfg["telegram_api_hash"],
                 session_name=self.session, upload_workers=int(self.cfg.get("upload_workers", 4)),
                 checkpoint_store=self.db, max_upload_kbps=int(self.cfg.get("max_upload_kbps", 0)),
+                topic_id=default_topic,
             )
         except BaseException:
             self._install.release()
@@ -768,6 +774,12 @@ class UploaderEngine:
         progress = self._progress(EventType.UPLOAD_PROGRESS, job)
         plain_args = dict(caption=self._caption(job, caption_suffix), operation_id=operation_id,
                           before_commit=before_commit, stop_event=cancel)
+        route_chat, route_topic = resolve_folder_route(self.cfg, job.folder or job.path)
+        default_chat = str(self.cfg.get("chat_id", "")).strip()
+        if route_chat != default_chat:
+            plain_args["chat_id"] = route_chat
+        if route_topic is not None or self.cfg.get("topic_id") is not None:
+            plain_args["topic_id"] = route_topic
 
         def on_progress(sent, total, speed, pct, bar):
             with self._metrics_lock:
@@ -1098,8 +1110,14 @@ class UploaderEngine:
 
     def _reconcile(self, job: Job, message_id: int | None = None, *, manual: bool = False) -> None:
         result = "No matching receipt found. Delivery remains unconfirmed; nothing was resent."
+        route_chat, _ = resolve_folder_route(self.cfg, job.folder or job.path)
+        default_chat = str(self.cfg.get("chat_id", "")).strip()
+        route_kwargs = {"chat_id": route_chat} if route_chat != default_chat else {}
+
         def receipt(operation_id):
-            return self.bot.reconcile(operation_id) if message_id is None else self.bot.reconcile(operation_id, message_id)
+            if message_id is None:
+                return self.bot.reconcile(operation_id, **route_kwargs)
+            return self.bot.reconcile(operation_id, message_id, **route_kwargs)
         try:
             for index, _, _, state, _ in self.db.parts(job.id):
                 if state in {"uploading", "ambiguous"}:

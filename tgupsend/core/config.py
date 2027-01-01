@@ -12,6 +12,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 import math
 import os
+from pathlib import Path
 import re
 import sys
 import tempfile
@@ -62,6 +63,8 @@ class PathExclusions:
 DEFAULT_CONFIG: Dict[str, Any] = {
     "bot_token": "YOUR_BOT_TOKEN_HERE",
     "chat_id": "YOUR_CHAT_ID_HERE",
+    "topic_id": None,
+    "folder_routes": {},
     "telegram_api_id": "YOUR_API_ID",
     "telegram_api_hash": "YOUR_API_HASH",
     "telegram_session_name": "telegram_uploader",
@@ -314,6 +317,82 @@ def seconds_until_schedule_start(cfg: Dict[str, Any], now: Optional[datetime] = 
     return max(0.0, (target - current).total_seconds())
 
 
+def parse_topic_id(value: Any) -> Optional[int]:
+    """Parse an optional Telegram forum topic_id (positive integer or None)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("topic_id cannot be boolean")
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        parsed = int(stripped)
+    elif isinstance(value, int):
+        parsed = value
+    else:
+        raise ValueError("topic_id must be an integer")
+    if parsed <= 0:
+        raise ValueError("topic_id must be positive")
+    return parsed
+
+
+def resolve_folder_route(
+    cfg: Dict[str, Any],
+    folder_or_path: Optional[str | os.PathLike[str]] = None,
+) -> tuple[str, Optional[int]]:
+    """Resolve effective (chat_id, topic_id) for a folder/file with fallback to global settings."""
+    default_chat = str(cfg.get("chat_id", "")).strip()
+    try:
+        default_topic = parse_topic_id(cfg.get("topic_id"))
+    except ValueError:
+        default_topic = None
+    routes = cfg.get("folder_routes")
+    if not folder_or_path or not isinstance(routes, dict) or not routes:
+        return default_chat, default_topic
+
+    target_abs = os.path.abspath(os.fspath(folder_or_path))
+    target_path = Path(target_abs)
+    ancestors = [target_path, *target_path.parents]
+    ancestor_norms = [os.path.normcase(str(p)) for p in ancestors]
+    ancestor_names = [p.name.casefold() for p in ancestors if p.name]
+
+    matched_route: Optional[Dict[str, Any]] = None
+    path_routes: dict[str, Dict[str, Any]] = {}
+    name_routes: dict[str, Dict[str, Any]] = {}
+    for key, route in routes.items():
+        if not isinstance(key, str) or not key.strip() or not isinstance(route, dict):
+            continue
+        cleaned = key.strip()
+        if os.sep in cleaned or "/" in cleaned or (os.altsep and os.altsep in cleaned):
+            path_routes[os.path.normcase(os.path.abspath(cleaned))] = route
+        else:
+            name_routes[cleaned.casefold()] = route
+
+    for norm in ancestor_norms:
+        if norm in path_routes:
+            matched_route = path_routes[norm]
+            break
+    if matched_route is None:
+        for name in ancestor_names:
+            if name in name_routes:
+                matched_route = name_routes[name]
+                break
+
+    if matched_route is None:
+        return default_chat, default_topic
+
+    route_chat = _configured_text(matched_route.get("chat_id")) or default_chat
+    if "topic_id" in matched_route:
+        try:
+            route_topic = parse_topic_id(matched_route.get("topic_id"))
+        except ValueError:
+            route_topic = default_topic
+    else:
+        route_topic = default_topic
+    return route_chat, route_topic
+
+
 def _limit_errors(cfg: Dict[str, Any]) -> List[str]:
     errors: List[str] = []
     sizes = {}
@@ -376,6 +455,26 @@ def _limit_errors(cfg: Dict[str, Any]) -> List[str]:
     exclusions = cfg.get("excluded_paths", [])
     if not isinstance(exclusions, list) or any(not isinstance(path, str) or not path for path in exclusions):
         errors.append("Parameter 'excluded_paths' must be a list of nonempty paths.")
+    if "topic_id" in cfg and cfg["topic_id"] not in (None, ""):
+        try:
+            parse_topic_id(cfg["topic_id"])
+        except ValueError:
+            errors.append("Parameter 'topic_id' must be a positive integer or null.")
+    routes = cfg.get("folder_routes", {})
+    if not isinstance(routes, dict):
+        errors.append("Parameter 'folder_routes' must be a JSON object mapping folders to routes.")
+    else:
+        for folder_key, route in routes.items():
+            if not isinstance(folder_key, str) or not folder_key.strip() or not isinstance(route, dict):
+                errors.append("Parameter 'folder_routes' entries must map nonempty folder keys to route objects.")
+                break
+            if "chat_id" in route and route["chat_id"] not in (None, "") and not _configured_text(route["chat_id"]):
+                errors.append(f"Route '{folder_key}' has an invalid 'chat_id'.")
+            if "topic_id" in route and route["topic_id"] not in (None, ""):
+                try:
+                    parse_topic_id(route["topic_id"])
+                except ValueError:
+                    errors.append(f"Route '{folder_key}' parameter 'topic_id' must be a positive integer or null.")
     theme = cfg.get("theme", DEFAULT_CONFIG["theme"])
     if not isinstance(theme, str) or theme not in THEMES:
         errors.append("Parameter 'theme' must be 'light', 'dark', or 'dark_oled'.")

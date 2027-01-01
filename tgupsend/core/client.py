@@ -111,6 +111,9 @@ class _UploadRateLimiter:
             await asyncio.sleep(min(wait_s, 0.25))
 
 
+_UNSET = object()
+
+
 class TelegramMTProtoBot:
     SUPPORTED_IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
     SUPPORTED_VIDEOS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".wmv", ".m4v"}
@@ -141,9 +144,11 @@ class TelegramMTProtoBot:
         upload_workers: int = 4,
         checkpoint_store: Any = None,
         max_upload_kbps: int = 0,
+        topic_id: int | None = None,
     ):
         self.token = str(token).strip()
         self.chat_id = self._norm(chat_id)
+        self.topic_id = topic_id
         try:
             self.api_id = int(str(api_id).strip())
         except (ValueError, TypeError):
@@ -299,10 +304,11 @@ class TelegramMTProtoBot:
                 raise DeliveryError("auth", "telegram.auth: Existing MTProto session does not match the configured bot.")
             self._connected = True
 
-    async def _destination(self) -> Any:
+    async def _destination(self, chat_id: Any = None) -> Any:
         await self._authenticate()
+        target = self.chat_id if chat_id is None else self._norm(chat_id)
         try:
-            return await self.client.get_input_entity(self.chat_id)
+            return await self.client.get_input_entity(target)
         except ValueError:
             raise DeliveryError("permanent", "telegram.prepare: Cannot resolve the Telegram destination.") from None
 
@@ -321,10 +327,13 @@ class TelegramMTProtoBot:
         self.connection_error = None
         return True
 
-    def send_message(self, text: str) -> bool:
+    def send_message(self, text: str, *, chat_id: Any = None, topic_id: Any = _UNSET) -> bool:
+        effective_topic = self.topic_id if topic_id is _UNSET else topic_id
+
         async def send() -> None:
-            peer = await self._destination()
-            await self.client.send_message(peer, text)
+            peer = await self._destination(chat_id)
+            kwargs = {"reply_to": effective_topic} if effective_topic is not None else {}
+            await self.client.send_message(peer, text, **kwargs)
 
         try:
             self._run(send(), timeout=self._RPC_TIMEOUT)
@@ -337,10 +346,11 @@ class TelegramMTProtoBot:
         self, path: str, caption: str = "", *, operation_id: str,
         before_commit: Callable[[], None], on_progress: _Progress | None = None,
         stop_event: threading.Event | None = None, checkpoint_store: Any = None,
+        chat_id: Any = None, topic_id: Any = _UNSET,
     ) -> int:
         return self._send(
             path, caption, "photo", operation_id, before_commit, on_progress, stop_event,
-            checkpoint_store=checkpoint_store,
+            checkpoint_store=checkpoint_store, chat_id=chat_id, topic_id=topic_id,
         )
 
     def send_video(
@@ -348,20 +358,23 @@ class TelegramMTProtoBot:
         video_meta: dict[str, Any] | None = None, on_progress: _Progress | None = None,
         stop_event: threading.Event | None = None, *, operation_id: str,
         before_commit: Callable[[], None], checkpoint_store: Any = None,
+        chat_id: Any = None, topic_id: Any = _UNSET,
     ) -> int:
         return self._send(
             path, caption, "video", operation_id, before_commit, on_progress, stop_event,
             thumb_path=thumb_path, video_meta=video_meta, checkpoint_store=checkpoint_store,
+            chat_id=chat_id, topic_id=topic_id,
         )
 
     def send_document(
         self, path: str, caption: str = "", on_progress: _Progress | None = None,
         stop_event: threading.Event | None = None, *, operation_id: str,
         before_commit: Callable[[], None], checkpoint_store: Any = None,
+        chat_id: Any = None, topic_id: Any = _UNSET,
     ) -> int:
         return self._send(
             path, caption, "document", operation_id, before_commit, on_progress, stop_event,
-            checkpoint_store=checkpoint_store,
+            checkpoint_store=checkpoint_store, chat_id=chat_id, topic_id=topic_id,
         )
 
     @staticmethod
@@ -378,6 +391,7 @@ class TelegramMTProtoBot:
         before_commit: Callable[[], None], on_progress: _Progress | None,
         stop_event: threading.Event | None, *, thumb_path: str | None = None,
         video_meta: dict[str, Any] | None = None, checkpoint_store: Any = None,
+        chat_id: Any = None, topic_id: Any = _UNSET,
     ) -> int:
         self._check_stop(stop_event)
         if not operation_id:
@@ -432,7 +446,7 @@ class TelegramMTProtoBot:
             peer, media = self._run(
                 self._prepare_media(
                     source_path, kind, operation_id, progress, stop_event, thumb_path, video_meta,
-                    checkpoint_store=checkpoint_store, on_resume=note_resumed, on_wait=touch_progress,
+                    checkpoint_store=checkpoint_store, on_resume=note_resumed, on_wait=touch_progress, chat_id=chat_id,
                 ),
                 timeout=self._UPLOAD_TIMEOUT, stop_event=stop_event, last_progress=lambda: last_progress,
             )
@@ -450,7 +464,11 @@ class TelegramMTProtoBot:
                 self._clear_checkpoint(checkpoint_store, operation_id)
             raise failure from None
 
-        request = functions.messages.SendMediaRequest(peer, media, marked_caption, random_id=random_id)
+        effective_topic = self.topic_id if topic_id is _UNSET else topic_id
+        reply_to = types.InputReplyToMessage(reply_to_msg_id=effective_topic) if effective_topic is not None else None
+        request = functions.messages.SendMediaRequest(
+            peer, media, marked_caption, reply_to=reply_to, random_id=random_id,
+        )
         self._check_stop(stop_event)
         try:
             before_commit()
@@ -627,6 +645,7 @@ class TelegramMTProtoBot:
         stop_event: threading.Event | None, thumb_path: str | None, video_meta: dict[str, Any] | None,
         *, checkpoint_store: Any = None, on_resume: Callable[[int], None] | None = None,
         on_wait: Callable[[], None] | None = None,
+        chat_id: Any = None,
     ) -> tuple[Any, Any]:
         self._check_stop(stop_event)
         name = path.name.encode("utf-8", errors="replace").decode("utf-8")
@@ -637,7 +656,7 @@ class TelegramMTProtoBot:
                 raise DeliveryError("permanent", "telegram.prepare: File is empty, not regular, or exceeds the MTProto bot limit.")
             if kind == "photo" and (size > self.MAX_PHOTO_BYTES or path.suffix.lower() not in self._PHOTO_EXTENSIONS):
                 kind = "document"
-            peer = await self._destination()
+            peer = await self._destination(chat_id)
             self._check_stop(stop_event)
             if size > self._BIG_FILE_THRESHOLD:
                 file = await self._upload_big_file(
@@ -723,14 +742,14 @@ class TelegramMTProtoBot:
                     matched = media_id
         return matched
 
-    def reconcile(self, operation_id: str, message_id: int | None = None) -> int | None:
+    def reconcile(self, operation_id: str, message_id: int | None = None, *, chat_id: Any = None) -> int | None:
         """Verify the supplied receipt or look in recent history. None never proves absence."""
         if not operation_id or (message_id is not None and _positive_id(message_id) is None):
             return None
         marker, _ = _operation_key(operation_id)
 
         async def find() -> int | None:
-            peer = await self._destination()
+            peer = await self._destination(chat_id)
             peer_id = utils.get_peer_id(peer)
             if message_id is not None:
                 message = await self.client.get_messages(peer, ids=message_id)
