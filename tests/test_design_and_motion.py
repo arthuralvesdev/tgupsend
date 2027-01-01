@@ -333,6 +333,31 @@ class TestRescanAnimationAndRecoveryUI(TestCase):
         self.assertFalse(panel.feedback.isHidden())
         self.assertEqual(panel.feedback.property("tone"), GREEN)
 
+    def test_recovery_panel_falls_back_safely_for_unknown_diagnosis_code(self):
+        panel = self.window.recovery_panel
+        row = {
+            "id": "job-unknown-diag",
+            "path": "/library/album/clip.mp4",
+            "folder": "album",
+            "stage": "upload",
+            "diagnosis": "unrecognized_future_code",
+            "created": 1700000000.0,
+            "state": "recoverable_failure",
+            "attempts": 2,
+            "error_type": "CustomError",
+            "message": "Unexpected error",
+            "error": "Unexpected error",
+            "next_attempt": None,
+            "committed_parts": 0,
+            "options": ("retry", "ignore"),
+        }
+        panel._show_page(panel._token, [row], {}, 1, "")
+        self.assertEqual(panel.table.rowCount(), 1)
+        self.assertTrue(panel.table.item(0, 3).text())
+        panel.table.selectRow(0)
+        panel._show_detail(panel._detail_token, [], [])
+        self.assertIn("job-unknown-diag", panel.detail.toPlainText())
+
     def test_apple_sidebar_navigation_contextual_visibility_and_i18n(self):
         self.window.show()
         QCoreApplication.processEvents()

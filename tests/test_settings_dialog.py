@@ -27,7 +27,7 @@ class TestSettingsDialog(unittest.TestCase):
             "watch_folder": "/tmp/monitor",
             "encoder": "nvenc",
             "upload_workers": 8,
-            "max_file_size_mb": 2500,
+            "max_file_size_mb": 1950,
         }
         self.dialog = SettingsDialog(self.sample_cfg)
 
@@ -44,8 +44,8 @@ class TestSettingsDialog(unittest.TestCase):
         self.assertEqual(data["watch_folders"], ["/tmp/monitor"])
         self.assertEqual(data["encoder"], "nvenc")
         self.assertEqual(data["upload_workers"], 8)
-        self.assertEqual(data["max_file_size_mb"], 2500)
-        self.assertEqual(self.dialog.spin_max_mb.value(), 2500)
+        self.assertEqual(data["max_file_size_mb"], 1950)
+        self.assertEqual(self.dialog.spin_max_mb.value(), 1950)
         self.assertFalse(hasattr(self.dialog, "spin_workers"))
         self.assertTrue(data["enable_notifications"])
         self.assertEqual(data["ignored_folders"], ["Screens"])
@@ -90,6 +90,24 @@ class TestSettingsDialog(unittest.TestCase):
         self.assertTrue(self.dialog.get_config_dict()["autostart_on_boot"])
         self.dialog.chk_start_minimized.setChecked(True)
         self.assertTrue(self.dialog.get_config_dict()["start_minimized"])
+
+    def test_connection_result_label_retranslates_on_language_switch(self):
+        set_language("en")
+        self.dialog.retranslate_ui()
+        self.dialog._on_connection_test_finished(True)
+        en_ok = self.dialog.lbl_conn_result.text()
+        self.assertTrue(en_ok)
+
+        set_language("pt_BR")
+        self.dialog.retranslate_ui()
+        pt_ok = self.dialog.lbl_conn_result.text()
+        self.assertNotEqual(pt_ok, en_ok)
+
+        self.dialog._on_connection_test_finished(False)
+        pt_fail = self.dialog.lbl_conn_result.text()
+        set_language("en")
+        self.dialog.retranslate_ui()
+        self.assertNotEqual(self.dialog.lbl_conn_result.text(), pt_fail)
 
 if __name__ == "__main__":
     unittest.main()
