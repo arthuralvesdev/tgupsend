@@ -323,7 +323,7 @@ class UploaderEngine:
                 token=self.cfg["bot_token"], chat_id=self.cfg["chat_id"],
                 api_id=self.cfg["telegram_api_id"], api_hash=self.cfg["telegram_api_hash"],
                 session_name=self.session, upload_workers=int(self.cfg.get("upload_workers", 4)),
-                checkpoint_store=self.db,
+                checkpoint_store=self.db, proxy=self.cfg.get("proxy"),
             )
         except BaseException:
             self._install.release()

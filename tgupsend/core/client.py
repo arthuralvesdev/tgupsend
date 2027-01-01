@@ -72,6 +72,33 @@ def _positive_id(value: Any) -> int | None:
     return value if type(value) is int and value > 0 else None
 
 
+def build_telethon_proxy(proxy_cfg: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Build a Telethon-compatible proxy dict, raising a clean DeliveryError if socks support is missing."""
+    if not isinstance(proxy_cfg, dict) or not proxy_cfg.get("enabled"):
+        return None
+    if importlib.util.find_spec("python_socks") is None and importlib.util.find_spec("socks") is None:
+        raise DeliveryError(
+            "auth",
+            "telegram.proxy: Proxy is enabled, but neither 'python-socks' nor 'PySocks' is installed.",
+        )
+    scheme = str(proxy_cfg.get("scheme", "socks5")).strip().lower()
+    host = str(proxy_cfg.get("host", "")).strip()
+    port = int(proxy_cfg.get("port", 1080))
+    proxy: dict[str, Any] = {
+        "proxy_type": scheme,
+        "addr": host,
+        "port": port,
+        "rdns": True,
+    }
+    username = str(proxy_cfg.get("username", "")).strip()
+    password = str(proxy_cfg.get("password", ""))
+    if username:
+        proxy["username"] = username
+    if password:
+        proxy["password"] = password
+    return proxy
+
+
 class TelegramMTProtoBot:
     SUPPORTED_IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
     SUPPORTED_VIDEOS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".wmv", ".m4v"}
@@ -101,6 +128,7 @@ class TelegramMTProtoBot:
         session_name: str | Session = "telegram_uploader",
         upload_workers: int = 4,
         checkpoint_store: Any = None,
+        proxy: dict[str, Any] | None = None,
     ):
         self.token = str(token).strip()
         self.chat_id = self._norm(chat_id)
@@ -116,17 +144,23 @@ class TelegramMTProtoBot:
         self._closing = threading.Event()
         self.upload_workers = max(1, min(int(upload_workers), self._MAX_UPLOAD_WORKERS))
         self.checkpoint_store = checkpoint_store
+        telethon_proxy = build_telethon_proxy(proxy)
+        client_kwargs: dict[str, Any] = {
+            "request_retries": 0,
+            "connection_retries": 0,
+            "auto_reconnect": False,
+            "flood_sleep_threshold": 0,
+            "raise_last_call_error": True,
+        }
+        if telethon_proxy is not None:
+            client_kwargs["proxy"] = telethon_proxy
 
         try:
             self.client = TelegramClient(
                 session_name,
                 max(self.api_id, 1),
                 self.api_hash or "dummy",
-                request_retries=0,
-                connection_retries=0,
-                auto_reconnect=False,
-                flood_sleep_threshold=0,
-                raise_last_call_error=True,
+                **client_kwargs,
             )
         except Exception:
             raise DeliveryError("auth", "telegram.auth: Could not open the MTProto session.") from None
