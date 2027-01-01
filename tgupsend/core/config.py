@@ -5,7 +5,7 @@ Configuration management and logging setup for tgupsend.
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from collections import deque
 import logging
@@ -80,6 +80,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "upload_order": "priority",
     "excluded_paths": [],
     "upload_workers": 4,
+    "max_upload_kbps": 0,
+    "schedule_enabled": False,
+    "schedule_start": "00:00",
+    "schedule_end": "23:59",
     "enable_notifications": True,
     "ignored_folders": ["Screens"],
     "autostart_on_boot": False,
@@ -265,6 +269,51 @@ def redact_log_text(text: str) -> str:
     return pattern.sub(_REDACTED, text) if pattern is not None else text
 
 
+_SCHEDULE_TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+
+def parse_schedule_time(value: Any) -> tuple[int, int]:
+    """Parse an 'HH:MM' 24-hour clock string into (hour, minute)."""
+    if not isinstance(value, str):
+        raise ValueError("schedule time must be an 'HH:MM' string")
+    match = _SCHEDULE_TIME_RE.match(value.strip())
+    if not match:
+        raise ValueError("schedule time must match HH:MM (00:00 to 23:59)")
+    return int(match.group(1)), int(match.group(2))
+
+
+def is_within_schedule(cfg: Dict[str, Any], now: Optional[datetime] = None) -> bool:
+    """Return True if uploads are currently allowed by the configured schedule window."""
+    if not cfg.get("schedule_enabled", False):
+        return True
+    try:
+        sh, sm = parse_schedule_time(cfg.get("schedule_start", DEFAULT_CONFIG["schedule_start"]))
+        eh, em = parse_schedule_time(cfg.get("schedule_end", DEFAULT_CONFIG["schedule_end"]))
+    except ValueError:
+        return True
+    current = now if now is not None else datetime.now()
+    now_min = current.hour * 60 + current.minute
+    start_min = sh * 60 + sm
+    end_min = eh * 60 + em
+    if start_min == end_min:
+        return True
+    if start_min < end_min:
+        return start_min <= now_min <= end_min
+    return now_min >= start_min or now_min <= end_min
+
+
+def seconds_until_schedule_start(cfg: Dict[str, Any], now: Optional[datetime] = None) -> float:
+    """Return seconds remaining until the next schedule_start when outside the window (0.0 if inside)."""
+    current = now if now is not None else datetime.now()
+    if is_within_schedule(cfg, current):
+        return 0.0
+    sh, sm = parse_schedule_time(cfg.get("schedule_start", DEFAULT_CONFIG["schedule_start"]))
+    target = current.replace(hour=sh, minute=sm, second=0, microsecond=0)
+    if target <= current:
+        target += timedelta(days=1)
+    return max(0.0, (target - current).total_seconds())
+
+
 def _limit_errors(cfg: Dict[str, Any]) -> List[str]:
     errors: List[str] = []
     sizes = {}
@@ -272,6 +321,7 @@ def _limit_errors(cfg: Dict[str, Any]) -> List[str]:
         ("max_file_size_mb", float, False),
         ("target_size_mb", float, False),
         ("upload_workers", int, False),
+        ("max_upload_kbps", int, True),
         ("file_stable_checks", int, False),
         ("file_stable_seconds", float, False),
         ("reconciliation_interval_seconds", float, False),
@@ -314,6 +364,13 @@ def _limit_errors(cfg: Dict[str, Any]) -> List[str]:
             )
     if not isinstance(cfg.get("split_oversize", DEFAULT_CONFIG["split_oversize"]), bool):
         errors.append("Parameter 'split_oversize' must be true or false.")
+    if not isinstance(cfg.get("schedule_enabled", DEFAULT_CONFIG["schedule_enabled"]), bool):
+        errors.append("Parameter 'schedule_enabled' must be true or false.")
+    for sched_key in ("schedule_start", "schedule_end"):
+        try:
+            parse_schedule_time(cfg.get(sched_key, DEFAULT_CONFIG[sched_key]))
+        except ValueError:
+            errors.append(f"Parameter '{sched_key}' must be a valid 24-hour time in HH:MM format.")
     if normalize_upload_order(cfg.get("upload_order", DEFAULT_CONFIG["upload_order"])) not in UPLOAD_ORDERS:
         errors.append("Parameter 'upload_order' must be 'priority', 'folder', or 'productive'.")
     exclusions = cfg.get("excluded_paths", [])
