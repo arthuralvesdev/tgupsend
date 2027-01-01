@@ -72,6 +72,17 @@ def _positive_id(value: Any) -> int | None:
     return value if type(value) is int and value > 0 else None
 
 
+def truncate_caption_with_marker(caption: str, marker: str, max_utf16_units: int = 1024) -> str:
+    """Truncate caption safely in UTF-16 code units while always preserving the delivery marker."""
+    marker_units = len(marker.encode("utf-16-le")) // 2
+    budget_units = max(0, max_utf16_units - marker_units - 1)
+    if not caption or budget_units == 0:
+        return marker
+    raw_utf16 = caption.encode("utf-16-le", errors="replace")[: 2 * budget_units]
+    prefix = raw_utf16.decode("utf-16-le", errors="ignore")
+    return f"{prefix}\n{marker}" if prefix else marker
+
+
 class _UploadRateLimiter:
     """Async token-bucket rate limiter that respects stop_event and keeps progress heartbeats alive."""
 
@@ -377,6 +388,102 @@ class TelegramMTProtoBot:
             checkpoint_store=checkpoint_store, chat_id=chat_id, topic_id=topic_id,
         )
 
+    def send_photo_album(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        stop_event: threading.Event | None = None,
+        checkpoint_store: Any = None,
+    ) -> dict[str, int]:
+        """Send up to 10 photos as a single Telegram album, returning {operation_id: message_id}."""
+        self._check_stop(stop_event)
+        if not items or len(items) > 10:
+            raise DeliveryError("permanent", "telegram.prepare: Album must contain between 1 and 10 items.")
+        if checkpoint_store is None:
+            checkpoint_store = self.checkpoint_store
+
+        prepared_items: list[tuple[str, str, int, Any, str, Callable[[], None]]] = []
+        peer = None
+        last_progress = time.monotonic()
+
+        def noop_progress(_sent: int, _total: int) -> None:
+            nonlocal last_progress
+            last_progress = time.monotonic()
+
+        for item in items:
+            op_id = item["operation_id"]
+            if not op_id:
+                raise DeliveryError("permanent", "telegram.prepare: Missing delivery operation ID.")
+            marker, random_id = _operation_key(op_id)
+            marked_caption = truncate_caption_with_marker(item.get("caption", ""), marker)
+            source_path = Path(item["path"])
+            item_peer, media = self._run(
+                self._prepare_media(
+                    source_path, "photo", op_id, noop_progress, stop_event, None, None,
+                    checkpoint_store=checkpoint_store,
+                ),
+                timeout=self._UPLOAD_TIMEOUT, stop_event=stop_event, last_progress=lambda: last_progress,
+            )
+            peer = item_peer
+            prepared_items.append((op_id, marker, random_id, media, marked_caption, item["before_commit"]))
+
+        multi_media = [
+            types.InputSingleMedia(media=media, random_id=random_id, message=marked_caption)
+            for _, _, random_id, media, marked_caption, _ in prepared_items
+        ]
+        request = functions.messages.SendMultiMediaRequest(peer=peer, multi_media=multi_media)
+        self._check_stop(stop_event)
+        for _, _, _, _, _, before_commit in prepared_items:
+            try:
+                before_commit()
+            except Exception:
+                raise DeliveryError(
+                    "retry", "telegram.checkpoint: Could not persist the delivery checkpoint.", category="storage",
+                ) from None
+
+        async def send() -> dict[str, int]:
+            self._check_stop(stop_event)
+            result = await self.client(request)
+            receipts: dict[str, int] = {}
+            updates = ()
+            if isinstance(result, (types.Updates, types.UpdatesCombined)):
+                updates = result.updates
+            elif isinstance(result, types.UpdateShort):
+                updates = (result.update,)
+            by_random = {random_id: op_id for op_id, _, random_id, _, _, _ in prepared_items}
+            by_marker = {marker: op_id for op_id, marker, _, _, _, _ in prepared_items}
+            peer_id = utils.get_peer_id(peer)
+            for update in updates:
+                if isinstance(update, types.UpdateMessageID) and update.random_id in by_random:
+                    msg_id = _positive_id(update.id)
+                    if msg_id is not None:
+                        receipts[by_random[update.random_id]] = msg_id
+                elif isinstance(update, (types.UpdateNewMessage, types.UpdateNewChannelMessage)):
+                    for marker, op_id in by_marker.items():
+                        if op_id not in receipts:
+                            matched = _marked_id(update.message, peer_id, marker)
+                            if matched is not None:
+                                receipts[op_id] = matched
+            if len(receipts) != len(prepared_items):
+                raise DeliveryError("ambiguous", "telegram.send: Telegram did not confirm all album message IDs.")
+            return receipts
+
+        try:
+            receipts = self._run(send(), timeout=self._RPC_TIMEOUT)
+        except DeliveryError as exc:
+            if exc.kind == "permanent":
+                for op_id, *_ in prepared_items:
+                    self._clear_checkpoint(checkpoint_store, op_id)
+            raise
+        except Exception as exc:
+            failure = self._failure(exc, "send")
+            if failure.kind == "auth" or isinstance(exc, errors.InvalidDCError):
+                self._connected = False
+            raise failure from None
+        for op_id, *_ in prepared_items:
+            self._clear_checkpoint(checkpoint_store, op_id)
+        return receipts
+
     @staticmethod
     def _clear_checkpoint(checkpoint_store: Any, operation_id: str) -> None:
         if checkpoint_store is None:
@@ -399,10 +506,7 @@ class TelegramMTProtoBot:
         if checkpoint_store is None:
             checkpoint_store = self.checkpoint_store
         marker, random_id = _operation_key(operation_id)
-        # Leave room for the unformatted marker, including when the caption contains astral characters.
-        budget = 1024 - len(marker) - 1
-        prefix = caption[:budget].encode("utf-16-le", errors="replace")[:2 * budget].decode("utf-16-le", errors="ignore")
-        marked_caption = f"{prefix}\n{marker}" if prefix else marker
+        marked_caption = truncate_caption_with_marker(caption, marker)
         start = last_progress = last_log = time.monotonic()
         last_sent = 0
         resumed_bytes = 0

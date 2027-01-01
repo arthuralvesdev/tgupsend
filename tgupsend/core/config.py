@@ -83,6 +83,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "upload_order": "priority",
     "excluded_paths": [],
     "upload_workers": 4,
+    "caption_template": "",
+    "group_photos_as_album": False,
     "max_upload_kbps": 0,
     "schedule_enabled": False,
     "schedule_start": "00:00",
@@ -272,6 +274,34 @@ def redact_log_text(text: str) -> str:
     return pattern.sub(_REDACTED, text) if pattern is not None else text
 
 
+_CAPTION_PLACEHOLDER_RE = re.compile(r"\{([a-z_]+)\}")
+
+
+def render_caption_template(
+    template: str,
+    *,
+    main_folder: str = "",
+    subfolder: str = "",
+    filename: str = "",
+    stem: str = "",
+    size_mb: float = 0.0,
+    date: str = "",
+) -> str:
+    """Safely substitute supported caption placeholders without eval or format-string injection."""
+    values = {
+        "main_folder": str(main_folder),
+        "subfolder": str(subfolder),
+        "filename": str(filename),
+        "stem": str(stem),
+        "size_mb": f"{float(size_mb):.1f}",
+        "date": str(date),
+    }
+    return _CAPTION_PLACEHOLDER_RE.sub(
+        lambda match: values.get(match.group(1), match.group(0)),
+        template,
+    )
+
+
 _SCHEDULE_TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 
@@ -443,6 +473,10 @@ def _limit_errors(cfg: Dict[str, Any]) -> List[str]:
             )
     if not isinstance(cfg.get("split_oversize", DEFAULT_CONFIG["split_oversize"]), bool):
         errors.append("Parameter 'split_oversize' must be true or false.")
+    if not isinstance(cfg.get("caption_template", DEFAULT_CONFIG["caption_template"]), str):
+        errors.append("Parameter 'caption_template' must be a string.")
+    if not isinstance(cfg.get("group_photos_as_album", DEFAULT_CONFIG["group_photos_as_album"]), bool):
+        errors.append("Parameter 'group_photos_as_album' must be true or false.")
     if not isinstance(cfg.get("schedule_enabled", DEFAULT_CONFIG["schedule_enabled"]), bool):
         errors.append("Parameter 'schedule_enabled' must be true or false.")
     for sched_key in ("schedule_start", "schedule_end"):

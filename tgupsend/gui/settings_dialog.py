@@ -376,6 +376,10 @@ class SettingsDialog(QDialog):
         self.spin_workers = QSpinBox()
         self.spin_workers.setRange(1, 16)
         self._add_form_row(layout, "settings.upload_workers", self.spin_workers)
+        self.input_caption_template = QLineEdit()
+        self._add_form_row(layout, "settings.caption_template", self.input_caption_template)
+        self.chk_group_album = IOSToggleSwitch()
+        self._add_form_row(layout, "settings.group_album_row", self.chk_group_album)
         self.spin_max_kbps = QSpinBox()
         self.spin_max_kbps.setRange(0, 1_000_000)
         self.spin_max_kbps.setSuffix(" KB/s")
@@ -460,6 +464,9 @@ class SettingsDialog(QDialog):
         self.btn_browse_folder.setText(tr("settings.add_folder"))
         self.btn_remove_folder.setText(tr("settings.remove_folder"))
         self.spin_workers.setToolTip(tr("settings.upload_workers_tip"))
+        self.input_caption_template.setPlaceholderText(tr("settings.caption_template_placeholder"))
+        self.input_caption_template.setToolTip(tr("settings.caption_template_tip"))
+        self.chk_group_album.setText(tr("settings.group_album_chk"))
         self.spin_max_kbps.setSpecialValueText(tr("settings.max_upload_kbps_unlimited"))
         self.spin_max_kbps.setToolTip(tr("settings.max_upload_kbps_tip"))
         self.chk_schedule_enabled.setText(tr("settings.schedule_enabled_chk"))
@@ -542,6 +549,8 @@ class SettingsDialog(QDialog):
         self.combo_upload_order.setCurrentIndex(order_index)
         workers_val = int(self.cfg.get("upload_workers", DEFAULT_CONFIG["upload_workers"]))
         self.spin_workers.setValue(max(1, min(16, workers_val)))
+        self.input_caption_template.setText(str(self.cfg.get("caption_template", "")))
+        self.chk_group_album.setChecked(bool(self.cfg.get("group_photos_as_album", False)))
         self.spin_max_kbps.setValue(max(0, int(self.cfg.get("max_upload_kbps", 0))))
         self.chk_schedule_enabled.setChecked(bool(self.cfg.get("schedule_enabled", False)))
         self.input_schedule_start.setText(str(self.cfg.get("schedule_start", DEFAULT_CONFIG["schedule_start"])))
@@ -683,6 +692,8 @@ class SettingsDialog(QDialog):
             "split_oversize": self.chk_split_oversize.isChecked(),
             "upload_order": self.combo_upload_order.currentData(),
             "upload_workers": int(self.spin_workers.value()),
+            "caption_template": self.input_caption_template.text().strip(),
+            "group_photos_as_album": self.chk_group_album.isChecked(),
             "max_upload_kbps": int(self.spin_max_kbps.value()),
             "schedule_enabled": self.chk_schedule_enabled.isChecked(),
             "schedule_start": self.input_schedule_start.text().strip() or DEFAULT_CONFIG["schedule_start"],
