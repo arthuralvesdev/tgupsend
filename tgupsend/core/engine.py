@@ -22,8 +22,9 @@ from watchdog.observers import Observer
 from tgupsend.core.client import DeliveryError, TelegramMTProtoBot
 from tgupsend.core.compressor import CompressionError, VideoCompressor
 from tgupsend.core.config import (
-    UPLOAD_ORDERS, PathExclusions, get_ignored_folders, get_watch_folders, normalize_upload_order,
-    parse_topic_id, redact_log_text, register_log_secrets, resolve_folder_route,
+    UPLOAD_ORDERS, PathExclusions, get_ignored_folders, get_watch_folders, is_within_schedule,
+    normalize_upload_order, parse_topic_id, redact_log_text, register_log_secrets,
+    resolve_folder_route, seconds_until_schedule_start,
 )
 from tgupsend.core.db import DeliveryChoice, InstallationLock, Job, SentFilesDB, destination_key, read_rate_samples
 from tgupsend.core.events import EventEmitter, EventType
@@ -327,7 +328,8 @@ class UploaderEngine:
                 token=self.cfg["bot_token"], chat_id=self.cfg["chat_id"],
                 api_id=self.cfg["telegram_api_id"], api_hash=self.cfg["telegram_api_hash"],
                 session_name=self.session, upload_workers=int(self.cfg.get("upload_workers", 4)),
-                checkpoint_store=self.db, topic_id=default_topic,
+                checkpoint_store=self.db, max_upload_kbps=int(self.cfg.get("max_upload_kbps", 0)),
+                topic_id=default_topic,
             )
         except BaseException:
             self._install.release()
@@ -1288,6 +1290,10 @@ class UploaderEngine:
                     deadline = min(next_connect, next_reconcile)
                     if not self._initial_scan_done.is_set():
                         self._delivery_status("scanning")
+                    elif not is_within_schedule(self.cfg):
+                        wait_secs = seconds_until_schedule_start(self.cfg)
+                        self._delivery_status("schedule", deadline=time.time() + wait_secs)
+                        deadline = min(deadline, time.monotonic() + max(1.0, min(60.0, wait_secs)))
                     elif time.monotonic() < available:
                         deadline = min(deadline, available)
                         self._delivery_status("availability", deadline=time.time() + max(0, available - time.monotonic()))

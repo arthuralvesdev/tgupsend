@@ -384,6 +384,19 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "pt_BR": "Número de envios/conexões paralelas (1 a 16). Padrão: 4.",
         "en": "Number of parallel upload workers (1 to 16). Default: 4.",
     },
+    "settings.max_upload_kbps": {"pt_BR": "Limite de Banda:", "en": "Bandwidth Limit:"},
+    "settings.max_upload_kbps_unlimited": {"pt_BR": "0 (Ilimitado)", "en": "0 (Unlimited)"},
+    "settings.max_upload_kbps_tip": {
+        "pt_BR": "Limite máximo de upload em KB/s (0 = ilimitado).",
+        "en": "Maximum upload speed in KB/s (0 = unlimited).",
+    },
+    "settings.schedule_row": {"pt_BR": "Agendamento:", "en": "Schedule:"},
+    "settings.schedule_enabled_chk": {
+        "pt_BR": "Enviar somente na janela de horário",
+        "en": "Upload only during scheduled window",
+    },
+    "settings.schedule_window_row": {"pt_BR": "Janela (HH:MM):", "en": "Window (HH:MM):"},
+    "settings.schedule_to": {"pt_BR": "até", "en": "to"},
     "settings.monitored_folders": {"pt_BR": "Pastas Monitoradas:", "en": "Monitored Folders:"},
     "settings.db_file": {"pt_BR": "Banco de Dados SQLite:", "en": "SQLite Database File:"},
     "settings.ignored_placeholder": {
@@ -712,6 +725,7 @@ STRINGS: Dict[str, Dict[str, str]] = {
     "main.delivery.encoding_progress": {"pt_BR": "Encoding: {percent}%", "en": "Encoding: {percent}%"},
     "main.delivery.availability": {"pt_BR": "Aguardando disponibilidade do arquivo", "en": "Waiting for the file to become available"},
     "main.delivery.delay": {"pt_BR": "Aguardando intervalo entre envios", "en": "Waiting between uploads"},
+    "main.delivery.schedule": {"pt_BR": "Aguardando janela de envio agendada", "en": "Waiting for scheduled upload window"},
     "main.delivery.connection": {"pt_BR": "Conectando ao Telegram", "en": "Connecting to Telegram"},
     "main.delivery.reconnecting": {"pt_BR": "Reconectando ao Telegram", "en": "Reconnecting to Telegram"},
     "main.delivery.flood": {"pt_BR": "Aguardando limite do Telegram", "en": "Waiting for the Telegram rate limit"},

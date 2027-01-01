@@ -72,6 +72,45 @@ def _positive_id(value: Any) -> int | None:
     return value if type(value) is int and value > 0 else None
 
 
+class _UploadRateLimiter:
+    """Async token-bucket rate limiter that respects stop_event and keeps progress heartbeats alive."""
+
+    def __init__(self, max_upload_kbps: int):
+        self.bytes_per_sec = max(1, int(max_upload_kbps)) * 1024
+        self._capacity = float(max(self.bytes_per_sec, 512 * 1024))
+        self._tokens = self._capacity
+        self._updated = time.monotonic()
+        self._lock: Optional[asyncio.Lock] = None
+
+    async def acquire(
+        self,
+        num_bytes: int,
+        *,
+        stop_event: threading.Event | None = None,
+        on_wait: Callable[[], None] | None = None,
+    ) -> None:
+        if num_bytes <= 0:
+            return
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                raise DeliveryError("cancelled", "telegram.prepare: Delivery cancelled during throttling.")
+            async with self._lock:
+                now = time.monotonic()
+                elapsed = max(0.0, now - self._updated)
+                self._updated = now
+                self._tokens = min(self._capacity, self._tokens + elapsed * self.bytes_per_sec)
+                if self._tokens >= num_bytes:
+                    self._tokens -= num_bytes
+                    return
+                needed = num_bytes - self._tokens
+                wait_s = needed / self.bytes_per_sec
+            if on_wait is not None:
+                on_wait()
+            await asyncio.sleep(min(wait_s, 0.25))
+
+
 _UNSET = object()
 
 
@@ -104,6 +143,7 @@ class TelegramMTProtoBot:
         session_name: str | Session = "telegram_uploader",
         upload_workers: int = 4,
         checkpoint_store: Any = None,
+        max_upload_kbps: int = 0,
         topic_id: int | None = None,
     ):
         self.token = str(token).strip()
@@ -121,6 +161,8 @@ class TelegramMTProtoBot:
         self._closing = threading.Event()
         self.upload_workers = max(1, min(int(upload_workers), self._MAX_UPLOAD_WORKERS))
         self.checkpoint_store = checkpoint_store
+        self.max_upload_kbps = max(0, int(max_upload_kbps or 0))
+        self._rate_limiter = _UploadRateLimiter(self.max_upload_kbps) if self.max_upload_kbps > 0 else None
 
         try:
             self.client = TelegramClient(
@@ -396,11 +438,15 @@ class TelegramMTProtoBot:
                 logger.info("Upload %s: %s | %.1f MiB/s", name, bar, speed)
                 last_pct, last_log = pct, now
 
+        def touch_progress() -> None:
+            nonlocal last_progress
+            last_progress = time.monotonic()
+
         try:
             peer, media = self._run(
                 self._prepare_media(
                     source_path, kind, operation_id, progress, stop_event, thumb_path, video_meta,
-                    checkpoint_store=checkpoint_store, on_resume=note_resumed, chat_id=chat_id,
+                    checkpoint_store=checkpoint_store, on_resume=note_resumed, on_wait=touch_progress, chat_id=chat_id,
                 ),
                 timeout=self._UPLOAD_TIMEOUT, stop_event=stop_event, last_progress=lambda: last_progress,
             )
@@ -469,6 +515,7 @@ class TelegramMTProtoBot:
         stop_event: threading.Event | None,
         checkpoint_store: Any,
         on_resume: Callable[[int], None] | None,
+        on_wait: Callable[[], None] | None = None,
     ) -> types.InputFileBig:
         part_size = self.PART_SIZE_BYTES
         total_parts = (size + part_size - 1) // part_size
@@ -545,6 +592,8 @@ class TelegramMTProtoBot:
                 chunk = source.read(expected_len)
                 if len(chunk) != expected_len:
                     raise DeliveryError("retry", "telegram.prepare: File changed during the upload.", category="changed")
+                if self._rate_limiter is not None:
+                    await self._rate_limiter.acquire(len(chunk), stop_event=stop_event, on_wait=on_wait)
                 ok = await self.client(
                     functions.upload.SaveBigFilePartRequest(file_id, part_index, total_parts, chunk)
                 )
@@ -595,6 +644,7 @@ class TelegramMTProtoBot:
         self, path: Path, kind: _MediaKind, operation_id: str, progress: Callable[[int, int], None],
         stop_event: threading.Event | None, thumb_path: str | None, video_meta: dict[str, Any] | None,
         *, checkpoint_store: Any = None, on_resume: Callable[[int], None] | None = None,
+        on_wait: Callable[[], None] | None = None,
         chat_id: Any = None,
     ) -> tuple[Any, Any]:
         self._check_stop(stop_event)
@@ -620,12 +670,15 @@ class TelegramMTProtoBot:
                     stop_event=stop_event,
                     checkpoint_store=checkpoint_store,
                     on_resume=on_resume,
+                    on_wait=on_wait,
                 )
                 current = os.fstat(source.fileno())
                 if current.st_size != size or current.st_mtime_ns != initial.st_mtime_ns:
                     self._clear_checkpoint(checkpoint_store, operation_id)
                     raise DeliveryError("retry", "telegram.prepare: File changed during the upload.", category="changed")
             else:
+                if self._rate_limiter is not None:
+                    await self._rate_limiter.acquire(size, stop_event=stop_event, on_wait=on_wait)
                 file = await self.client.upload_file(
                     source, file_size=size, file_name=name, part_size_kb=512, progress_callback=progress,
                 )
