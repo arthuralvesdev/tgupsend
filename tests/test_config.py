@@ -113,6 +113,65 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(config.get_ignored_folders({"ignored_folders": ["Temp", "Previews"]}), {"temp", "previews"})
         self.assertEqual(config.get_ignored_folders({"ignored_folders": "Temp, Previews"}), {"temp", "previews"})
 
+    def test_env_vars_override_config_file_and_do_not_leak_on_save_or_logs(self):
+        env_token = "999888777:ENV_SECRET_TOKEN_XYZ123456789"
+        env_hash = "env_secret_api_hash_9876543210"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(
+                json.dumps({
+                    "bot_token": "",
+                    "chat_id": "-100123456789",
+                    "telegram_api_id": "",
+                    "telegram_api_hash": "",
+                    "watch_folder": tmp,
+                }),
+                encoding="utf-8",
+            )
+            if os.name == "posix":
+                os.chmod(path, 0o644)
+
+            with patch.dict(
+                os.environ,
+                {
+                    "TGUPSEND_BOT_TOKEN": env_token,
+                    "TGUPSEND_API_ID": "424242",
+                    "TGUPSEND_API_HASH": env_hash,
+                },
+                clear=False,
+            ):
+                loaded = config.load_config(path)
+                self.assertEqual(loaded["bot_token"], env_token)
+                self.assertEqual(loaded["telegram_api_id"], "424242")
+                self.assertEqual(loaded["telegram_api_hash"], env_hash)
+                self.assertEqual(config.validate_config(loaded), [])
+
+                # Secrets from env vars are automatically redacted
+                redacted = config.redact_log_text(f"token={env_token} hash={env_hash} id=424242")
+                self.assertNotIn(env_token, redacted)
+                self.assertNotIn(env_hash, redacted)
+
+                # POSIX permissions hardened on load
+                if os.name == "posix":
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+                # Saving non-credential changes must not persist env-injected secrets to disk
+                config.save_config(loaded | {"theme": "light"}, path)
+                on_disk = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(on_disk["theme"], "light")
+                self.assertEqual(on_disk["bot_token"], "")
+                self.assertEqual(on_disk["telegram_api_hash"], "")
+                if os.name == "posix":
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_invalid_env_api_id_raises_clean_config_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text('{"chat_id": "-100123", "watch_folder": "/tmp"}', encoding="utf-8")
+            with patch.dict(os.environ, {"TGUPSEND_API_ID": "not-a-number"}, clear=False):
+                with self.assertRaisesRegex(config.ConfigError, r"TGUPSEND_API_ID"):
+                    config.load_config(path)
+
 
 class TestLogging(unittest.TestCase):
     def setUp(self):

@@ -366,6 +366,24 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "en": "folder1; folder2 (relative to the config file)",
     },
     "settings.add_folder": {"pt_BR": "Adicionar Pasta...", "en": "Add Folder..."},
+    "settings.remove_folder": {"pt_BR": "Remover", "en": "Remove"},
+    "settings.folder_duplicate": {
+        "pt_BR": "Esta pasta já está na lista de monitoramento.",
+        "en": "This folder is already in the watch list.",
+    },
+    "settings.folder_missing": {
+        "pt_BR": "A pasta informada não existe ou não é um diretório válido.",
+        "en": "The specified folder does not exist or is not a valid directory.",
+    },
+    "settings.folder_empty": {
+        "pt_BR": "Adicione pelo menos uma pasta para monitorar.",
+        "en": "Add at least one folder to monitor.",
+    },
+    "settings.upload_workers": {"pt_BR": "Workers de Upload:", "en": "Upload Workers:"},
+    "settings.upload_workers_tip": {
+        "pt_BR": "Número de envios/conexões paralelas (1 a 16). Padrão: 4.",
+        "en": "Number of parallel upload workers (1 to 16). Default: 4.",
+    },
     "settings.monitored_folders": {"pt_BR": "Pastas Monitoradas:", "en": "Monitored Folders:"},
     "settings.db_file": {"pt_BR": "Banco de Dados SQLite:", "en": "SQLite Database File:"},
     "settings.ignored_placeholder": {
