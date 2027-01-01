@@ -360,6 +360,13 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "en": "Alphanumeric API Hash",
     },
     "settings.session_name": {"pt_BR": "NOME DA SESSÃO", "en": "SESSION NAME"},
+    "settings.proxy_row": {"pt_BR": "Proxy:", "en": "Proxy:"},
+    "settings.proxy_enabled_chk": {"pt_BR": "Usar proxy SOCKS5 / HTTP para conexão Telegram", "en": "Use SOCKS5 / HTTP proxy for Telegram connection"},
+    "settings.proxy_endpoint_row": {"pt_BR": "Servidor Proxy:", "en": "Proxy Server:"},
+    "settings.proxy_host_placeholder": {"pt_BR": "127.0.0.1 ou proxy.exemplo.com", "en": "127.0.0.1 or proxy.example.com"},
+    "settings.proxy_auth_row": {"pt_BR": "Autenticação Proxy:", "en": "Proxy Auth:"},
+    "settings.proxy_user_placeholder": {"pt_BR": "Usuário (opcional)", "en": "Username (optional)"},
+    "settings.proxy_pass_placeholder": {"pt_BR": "Senha (opcional)", "en": "Password (optional)"},
     "settings.test_conn": {"pt_BR": "Testar Conexão com o Telegram", "en": "Test Telegram Connection"},
     "settings.watch_folder_placeholder": {
         "pt_BR": "pasta1; pasta2 (relativas ao arquivo de configuração)",

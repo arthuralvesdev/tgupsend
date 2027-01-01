@@ -329,7 +329,8 @@ class UploaderEngine:
                 token=self.cfg["bot_token"], chat_id=self.cfg["chat_id"],
                 api_id=self.cfg["telegram_api_id"], api_hash=self.cfg["telegram_api_hash"],
                 session_name=self.session, upload_workers=int(self.cfg.get("upload_workers", 4)),
-                checkpoint_store=self.db, max_upload_kbps=int(self.cfg.get("max_upload_kbps", 0)),
+                checkpoint_store=self.db, proxy=self.cfg.get("proxy"),
+                max_upload_kbps=int(self.cfg.get("max_upload_kbps", 0)),
                 topic_id=default_topic,
             )
         except BaseException:

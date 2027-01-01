@@ -72,6 +72,33 @@ def _positive_id(value: Any) -> int | None:
     return value if type(value) is int and value > 0 else None
 
 
+def build_telethon_proxy(proxy_cfg: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Build a Telethon-compatible proxy dict, raising a clean DeliveryError if socks support is missing."""
+    if not isinstance(proxy_cfg, dict) or not proxy_cfg.get("enabled"):
+        return None
+    if importlib.util.find_spec("python_socks") is None and importlib.util.find_spec("socks") is None:
+        raise DeliveryError(
+            "auth",
+            "telegram.proxy: Proxy is enabled, but neither 'python-socks' nor 'PySocks' is installed.",
+        )
+    scheme = str(proxy_cfg.get("scheme", "socks5")).strip().lower()
+    host = str(proxy_cfg.get("host", "")).strip()
+    port = int(proxy_cfg.get("port", 1080))
+    proxy: dict[str, Any] = {
+        "proxy_type": scheme,
+        "addr": host,
+        "port": port,
+        "rdns": True,
+    }
+    username = str(proxy_cfg.get("username", "")).strip()
+    password = str(proxy_cfg.get("password", ""))
+    if username:
+        proxy["username"] = username
+    if password:
+        proxy["password"] = password
+    return proxy
+
+
 def truncate_caption_with_marker(caption: str, marker: str, max_utf16_units: int = 1024) -> str:
     """Truncate caption safely in UTF-16 code units while always preserving the delivery marker."""
     marker_units = len(marker.encode("utf-16-le")) // 2
@@ -154,6 +181,7 @@ class TelegramMTProtoBot:
         session_name: str | Session = "telegram_uploader",
         upload_workers: int = 4,
         checkpoint_store: Any = None,
+        proxy: dict[str, Any] | None = None,
         max_upload_kbps: int = 0,
         topic_id: int | None = None,
     ):
@@ -174,17 +202,23 @@ class TelegramMTProtoBot:
         self.checkpoint_store = checkpoint_store
         self.max_upload_kbps = max(0, int(max_upload_kbps or 0))
         self._rate_limiter = _UploadRateLimiter(self.max_upload_kbps) if self.max_upload_kbps > 0 else None
+        telethon_proxy = build_telethon_proxy(proxy)
+        client_kwargs: dict[str, Any] = {
+            "request_retries": 0,
+            "connection_retries": 0,
+            "auto_reconnect": False,
+            "flood_sleep_threshold": 0,
+            "raise_last_call_error": True,
+        }
+        if telethon_proxy is not None:
+            client_kwargs["proxy"] = telethon_proxy
 
         try:
             self.client = TelegramClient(
                 session_name,
                 max(self.api_id, 1),
                 self.api_hash or "dummy",
-                request_retries=0,
-                connection_retries=0,
-                auto_reconnect=False,
-                flood_sleep_threshold=0,
-                raise_last_call_error=True,
+                **client_kwargs,
             )
         except Exception:
             raise DeliveryError("auth", "telegram.auth: Could not open the MTProto session.") from None

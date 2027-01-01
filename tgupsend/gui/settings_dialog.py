@@ -37,8 +37,9 @@ from PySide6.QtWidgets import (
 from telethon.sessions import MemorySession
 
 from tgupsend.core.config import (
-    DEFAULT_CONFIG, LANGUAGES, THEMES, UPLOAD_ORDERS, get_configured_watch_folders,
-    normalize_upload_order, parse_topic_id, register_log_secrets, validate_config,
+    DEFAULT_CONFIG, DEFAULT_PROXY, LANGUAGES, PROXY_SCHEMES, THEMES, UPLOAD_ORDERS,
+    get_configured_watch_folders, normalize_upload_order, parse_topic_id, register_log_secrets,
+    validate_config,
 )
 from tgupsend.core.client import TelegramMTProtoBot
 from tgupsend.core.autostart import set_autostart, is_autostart_enabled
@@ -299,6 +300,31 @@ class SettingsDialog(QDialog):
         routes_box.addLayout(route_actions)
         self._add_form_row(self.tab_telegram.form, "settings.folder_routes", routes_box)
 
+        self.chk_proxy_enabled = IOSToggleSwitch()
+        self.chk_proxy_enabled.toggled.connect(self._update_proxy_inputs)
+        self._add_form_row(self.tab_telegram.form, "settings.proxy_row", self.chk_proxy_enabled)
+        proxy_endpoint = QHBoxLayout()
+        proxy_endpoint.setSpacing(8)
+        self.combo_proxy_scheme = QComboBox()
+        for scheme in PROXY_SCHEMES:
+            self.combo_proxy_scheme.addItem(scheme.upper(), scheme)
+        self.input_proxy_host = QLineEdit()
+        self.spin_proxy_port = QSpinBox()
+        self.spin_proxy_port.setRange(1, 65535)
+        self.spin_proxy_port.setValue(1080)
+        proxy_endpoint.addWidget(self.combo_proxy_scheme)
+        proxy_endpoint.addWidget(self.input_proxy_host, 1)
+        proxy_endpoint.addWidget(self.spin_proxy_port)
+        self._add_form_row(self.tab_telegram.form, "settings.proxy_endpoint_row", proxy_endpoint)
+        proxy_auth = QHBoxLayout()
+        proxy_auth.setSpacing(8)
+        self.input_proxy_user = QLineEdit()
+        self.input_proxy_pass = QLineEdit()
+        self.input_proxy_pass.setEchoMode(QLineEdit.Password)
+        proxy_auth.addWidget(self.input_proxy_user, 1)
+        proxy_auth.addWidget(self.input_proxy_pass, 1)
+        self._add_form_row(self.tab_telegram.form, "settings.proxy_auth_row", proxy_auth)
+
     def _setup_storage_tab(self) -> None:
         layout = self.tab_storage.form
         folders_box = QVBoxLayout()
@@ -461,6 +487,10 @@ class SettingsDialog(QDialog):
         self.btn_add_route.setText(tr("settings.add_route"))
         self.btn_remove_route.setText(tr("settings.remove_route"))
         self.btn_test_conn.setText(tr("settings.test_conn"))
+        self.chk_proxy_enabled.setText(tr("settings.proxy_enabled_chk"))
+        self.input_proxy_host.setPlaceholderText(tr("settings.proxy_host_placeholder"))
+        self.input_proxy_user.setPlaceholderText(tr("settings.proxy_user_placeholder"))
+        self.input_proxy_pass.setPlaceholderText(tr("settings.proxy_pass_placeholder"))
         self.btn_browse_folder.setText(tr("settings.add_folder"))
         self.btn_remove_folder.setText(tr("settings.remove_folder"))
         self.spin_workers.setToolTip(tr("settings.upload_workers_tip"))
@@ -510,6 +540,16 @@ class SettingsDialog(QDialog):
         self.input_api_id.setText(str(self.cfg.get("telegram_api_id", "")))
         self.input_api_hash.setText(str(self.cfg.get("telegram_api_hash", "")))
         self.input_session_name.setText(str(self.cfg.get("telegram_session_name", "telegram_uploader")))
+        proxy_cfg = {**DEFAULT_PROXY, **(self.cfg.get("proxy") if isinstance(self.cfg.get("proxy"), dict) else {})}
+        self.chk_proxy_enabled.setChecked(bool(proxy_cfg.get("enabled", False)))
+        scheme_idx = self.combo_proxy_scheme.findData(str(proxy_cfg.get("scheme", "socks5")).strip().lower())
+        self.combo_proxy_scheme.setCurrentIndex(max(0, scheme_idx))
+        self.input_proxy_host.setText(str(proxy_cfg.get("host", "")))
+        port_val = proxy_cfg.get("port", 1080)
+        self.spin_proxy_port.setValue(int(port_val) if isinstance(port_val, int) and 1 <= port_val <= 65535 else 1080)
+        self.input_proxy_user.setText(str(proxy_cfg.get("username", "")))
+        self.input_proxy_pass.setText(str(proxy_cfg.get("password", "")))
+        self._update_proxy_inputs()
         raw_topic = self.cfg.get("topic_id")
         self.input_topic_id.setText("" if raw_topic in (None, "") else str(raw_topic))
         self.table_folder_routes.setRowCount(0)
@@ -563,6 +603,17 @@ class SettingsDialog(QDialog):
         self.chk_notifications.setChecked(bool(self.cfg.get("enable_notifications", True)))
         self.chk_autostart.setChecked(bool(self.cfg.get("autostart_on_boot", is_autostart_enabled())))
         self.chk_start_minimized.setChecked(bool(self.cfg.get("start_minimized", False)))
+
+    def _update_proxy_inputs(self) -> None:
+        enabled = self.chk_proxy_enabled.isChecked()
+        for widget in (
+            self.combo_proxy_scheme,
+            self.input_proxy_host,
+            self.spin_proxy_port,
+            self.input_proxy_user,
+            self.input_proxy_pass,
+        ):
+            widget.setEnabled(enabled)
 
     def _update_schedule_inputs(self) -> None:
         enabled = self.chk_schedule_enabled.isChecked()
@@ -682,6 +733,14 @@ class SettingsDialog(QDialog):
             "telegram_api_id": self.input_api_id.text().strip(),
             "telegram_api_hash": self.input_api_hash.text().strip(),
             "telegram_session_name": self.input_session_name.text().strip() or "telegram_uploader",
+            "proxy": {
+                "enabled": self.chk_proxy_enabled.isChecked(),
+                "scheme": self.combo_proxy_scheme.currentData() or "socks5",
+                "host": self.input_proxy_host.text().strip(),
+                "port": int(self.spin_proxy_port.value()),
+                "username": self.input_proxy_user.text().strip(),
+                "password": self.input_proxy_pass.text(),
+            },
             "watch_folder": folders[0],
             "watch_folders": folders,
             "db_file": self.input_db_file.text().strip() or "sent_files.db",
@@ -752,6 +811,7 @@ class SettingsDialog(QDialog):
                 api_id=data["telegram_api_id"],
                 api_hash=data["telegram_api_hash"],
                 session_name=MemorySession(),
+                proxy=data.get("proxy"),
             )
             try:
                 success = bot.check_connection()

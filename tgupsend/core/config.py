@@ -60,6 +60,16 @@ class PathExclusions:
             path = parent
 
 
+PROXY_SCHEMES = ("socks5", "http")
+DEFAULT_PROXY: Dict[str, Any] = {
+    "enabled": False,
+    "scheme": "socks5",
+    "host": "",
+    "port": 1080,
+    "username": "",
+    "password": "",
+}
+
 DEFAULT_CONFIG: Dict[str, Any] = {
     "bot_token": "YOUR_BOT_TOKEN_HERE",
     "chat_id": "YOUR_CHAT_ID_HERE",
@@ -68,6 +78,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "telegram_api_id": "YOUR_API_ID",
     "telegram_api_hash": "YOUR_API_HASH",
     "telegram_session_name": "telegram_uploader",
+    "proxy": dict(DEFAULT_PROXY),
     "watch_folder": "./monitorar",
     "max_file_size_mb": _TELEGRAM_MAX_FILE_MB,
     "target_size_mb": 1900,
@@ -252,6 +263,12 @@ def register_log_secrets(cfg: Dict[str, Any]) -> None:
                     secrets.add(str(int(value)))
                 except ValueError:
                     pass
+        proxy_cfg = source.get("proxy")
+        if isinstance(proxy_cfg, dict):
+            proxy_pw = _configured_text(proxy_cfg.get("password"))
+            if proxy_pw:
+                secrets.update((proxy_pw, quote(proxy_pw, safe="", errors="surrogatepass"), repr(proxy_pw)[1:-1]))
+                secrets.add(json.dumps(proxy_pw)[1:-1])
 
     with _secrets_lock:
         if secrets <= _registered_secrets:
@@ -489,6 +506,23 @@ def _limit_errors(cfg: Dict[str, Any]) -> List[str]:
     exclusions = cfg.get("excluded_paths", [])
     if not isinstance(exclusions, list) or any(not isinstance(path, str) or not path for path in exclusions):
         errors.append("Parameter 'excluded_paths' must be a list of nonempty paths.")
+    proxy_cfg = cfg.get("proxy", DEFAULT_PROXY)
+    if not isinstance(proxy_cfg, dict):
+        errors.append("Parameter 'proxy' must be a JSON object.")
+    else:
+        enabled = proxy_cfg.get("enabled", False)
+        if not isinstance(enabled, bool):
+            errors.append("Parameter 'proxy.enabled' must be true or false.")
+        elif enabled:
+            scheme = str(proxy_cfg.get("scheme", "")).strip().lower()
+            if scheme not in PROXY_SCHEMES:
+                errors.append("Parameter 'proxy.scheme' must be 'socks5' or 'http'.")
+            host = str(proxy_cfg.get("host", "")).strip()
+            if not host:
+                errors.append("Parameter 'proxy.host' is required when proxy is enabled.")
+            port = proxy_cfg.get("port")
+            if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+                errors.append("Parameter 'proxy.port' must be an integer between 1 and 65535.")
     if "topic_id" in cfg and cfg["topic_id"] not in (None, ""):
         try:
             parse_topic_id(cfg["topic_id"])
@@ -570,6 +604,8 @@ def load_config(path: str | os.PathLike[str] = "config.json", create_default_if_
         raise ConfigError(f"Configuration '{display_path}' must contain a JSON object.")
     _harden_config_permissions(os.fspath(path))
     merged.update(cfg)
+    if isinstance(cfg.get("proxy"), dict):
+        merged["proxy"] = {**DEFAULT_PROXY, **cfg["proxy"]}
     merged = _apply_env_overrides(merged, strict=True)
     register_log_secrets(merged)
     errors = _limit_errors(merged)
