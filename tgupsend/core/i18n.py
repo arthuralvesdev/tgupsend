@@ -376,6 +376,20 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "pt_BR": "Número de envios/conexões paralelas (1 a 16). Padrão: 4.",
         "en": "Number of parallel upload workers (1 to 16). Default: 4.",
     },
+    "settings.caption_template": {"pt_BR": "Modelo de Legenda:", "en": "Caption Template:"},
+    "settings.caption_template_placeholder": {
+        "pt_BR": "Padrão: 📁 {main_folder} / {filename}",
+        "en": "Default: 📁 {main_folder} / {filename}",
+    },
+    "settings.caption_template_tip": {
+        "pt_BR": "Placeholders suportados: {main_folder}, {subfolder}, {filename}, {stem}, {size_mb}, {date}. Vazio usa o padrão.",
+        "en": "Supported placeholders: {main_folder}, {subfolder}, {filename}, {stem}, {size_mb}, {date}. Blank uses the default.",
+    },
+    "settings.group_album_row": {"pt_BR": "Álbuns de Fotos:", "en": "Photo Albums:"},
+    "settings.group_album_chk": {
+        "pt_BR": "Agrupar até 10 fotos da mesma pasta em álbum",
+        "en": "Group up to 10 photos from the same folder into an album",
+    },
     "settings.monitored_folders": {"pt_BR": "Pastas Monitoradas:", "en": "Monitored Folders:"},
     "settings.db_file": {"pt_BR": "Banco de Dados SQLite:", "en": "SQLite Database File:"},
     "settings.ignored_placeholder": {
