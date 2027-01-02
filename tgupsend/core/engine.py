@@ -306,7 +306,7 @@ class UploaderEngine:
         self.idle = max(self.quiet, float(cfg.get("folder_idle_seconds", 0)))
         self.interval = max(15, float(cfg.get("reconciliation_interval_seconds", 120)))
         self.delay = max(0.0, float(cfg.get("delay_between_uploads", 1)))
-        self.upload_order = normalize_upload_order(cfg.get("upload_order", "priority"))
+        self.upload_order = normalize_upload_order(cfg.get("upload_order", "folder"))
         self.excluded_paths = PathExclusions(cfg.get("excluded_paths", ()))
         self._install = InstallationLock(self.db_path, self.session)
         self.db: SentFilesDB | None = None

@@ -987,6 +987,28 @@ class SentFilesDB:
         folder = self._resolve_strict_folder(conn, destination, peek=peek, excluding=excluding)
         if folder is None:
             return self._flexible_wait(conn, destination, None, now)
+        if self._folder_paused(conn, destination, folder):
+            head = conn.execute(
+                f"""SELECT {columns} FROM jobs WHERE destination=? AND folder=?
+                    AND {_STRICT_OPEN}{filters}
+                    ORDER BY CASE WHEN encoding='direct' THEN 0 ELSE 1 END, rowid LIMIT 1""",
+                (destination, folder, *params),
+            ).fetchone()
+            return DeliveryChoice(reason="folder_paused", path=head["path"] if head else None, preferred_folder=folder)
+
+        # Within the active folder, dispatch any immediately eligible file right away
+        # (direct first, then already-compressed files) so a single delayed retry or
+        # pending encode never stalls ready work in the same folder. Never cross folders.
+        eligible = conn.execute(
+            f"""SELECT {columns} FROM jobs WHERE destination=? AND folder=?
+                AND {_DELIVERY} AND next_attempt<=?{filters}
+                ORDER BY CASE WHEN encoding='direct' THEN 0 ELSE 1 END, rowid LIMIT 1""",
+            (destination, folder, now, *params),
+        ).fetchone()
+        if eligible is not None:
+            return DeliveryChoice(self._take(conn, eligible) if not peek else None,
+                                  path=eligible["path"], preferred_folder=folder)
+
         head = conn.execute(
             f"""SELECT {columns} FROM jobs WHERE destination=? AND folder=?
                 AND {_STRICT_OPEN}{filters}
@@ -996,8 +1018,6 @@ class SentFilesDB:
         if head is None:
             return self._flexible_wait(conn, destination, None, now)
         path, state, due = head["path"], head["state"], head["next_attempt"]
-        if self._folder_paused(conn, destination, folder):
-            return DeliveryChoice(reason="folder_paused", path=path, preferred_folder=folder)
         if state in (*_FAILED_STATES, "paused"):
             return DeliveryChoice(reason="blocked", path=path, preferred_folder=folder)
         if state in ("waiting", "retry") and due > now:
@@ -1005,8 +1025,6 @@ class SentFilesDB:
                                   path=path, deadline=due, preferred_folder=folder)
         if head["encoding"] == "pending":
             return DeliveryChoice(reason="encoding", path=path, preferred_folder=folder)
-        if head["eligible"]:
-            return DeliveryChoice(self._take(conn, head) if not peek else None, path=path, preferred_folder=folder)
         return DeliveryChoice(reason="blocked", path=path, preferred_folder=folder)
 
     @staticmethod
