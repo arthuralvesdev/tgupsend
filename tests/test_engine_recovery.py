@@ -117,7 +117,7 @@ class EngineRecoveryTests(unittest.TestCase):
         good = self.media("mixed/good.png", pixel_png(1))
         failing = self.media("mixed/oversize.png", pixel_png(2, padding=1024))
         unrelated = self.media("other/another.png", pixel_png(3))
-        engine, await_event, events = self.engine(max_file_size_mb=1024 / MIB)
+        engine, await_event, events = self.engine(max_file_size_mb=1024 / MIB, upload_order="priority")
         self.stage(engine, good, failing, unrelated)
 
         await_event(EventType.JOB_CHANGED, path=good, state="sent")
@@ -147,7 +147,7 @@ class EngineRecoveryTests(unittest.TestCase):
 
         self.deliver.side_effect = send
         self.enterContext(patch("tgupsend.core.engine.random.uniform", return_value=60))
-        engine, await_event, _ = self.engine()
+        engine, await_event, _ = self.engine(upload_order="priority")
         self.stage(engine, unstable)
 
         retry = await_event(EventType.JOB_CHANGED, path=unstable, state="retry")
@@ -221,7 +221,7 @@ class EngineRecoveryTests(unittest.TestCase):
 
         self.deliver.side_effect = send
         self.reconcile.side_effect = no_receipt
-        first, await_first, _ = self.engine()
+        first, await_first, _ = self.engine(upload_order="priority")
         self.stage(first, original)
         self.assertTrue(checkpoint.wait(DEADLINE))
         uploading = await_first(EventType.JOB_CHANGED, path=original, state="uploading")
@@ -235,7 +235,7 @@ class EngineRecoveryTests(unittest.TestCase):
         with closing(sqlite3.connect(first.db_path)) as live, closing(sqlite3.connect(snapshot)) as copy:
             live.backup(copy)
         first.stop()
-        second, await_second, _ = self.engine(db_file=snapshot)
+        second, await_second, _ = self.engine(db_file=snapshot, upload_order="priority")
         second.start()
         await_second(EventType.JOB_CHANGED, path=original, id=operation_id, state="ambiguous")
         self.assertTrue(queried.wait(DEADLINE))
@@ -361,7 +361,7 @@ class EngineRecoveryTests(unittest.TestCase):
         self.enterContext(patch.object(VideoCompressor, "get_video_metadata", return_value=None))
         self.enterContext(patch.object(VideoCompressor, "create_thumbnail", return_value=None))
         self.deliver.side_effect = send
-        engine, await_event, _ = self.engine(max_file_size_mb=1024 / MIB)
+        engine, await_event, _ = self.engine(max_file_size_mb=1024 / MIB, upload_order="priority")
         self.addCleanup(finish.set)
         self.addCleanup(finish_upload.set)
         self.stage(engine, video, same, other, later)
@@ -450,7 +450,7 @@ class EngineRecoveryTests(unittest.TestCase):
     def test_startup_queues_all_encodes_and_stages_them_without_telegram(self):
         sources = [self.media(f"{i}/large.mp4", bytes([i]) * 1500) for i in range(3)]
         photo = self.media("photo.png", pixel_png(29))
-        engine, await_event, events = self.engine(max_file_size_mb=1024 / MIB)
+        engine, await_event, events = self.engine(max_file_size_mb=1024 / MIB, upload_order="priority")
         attempts = []
 
         def compress(path, *, work_root, **kwargs):
@@ -477,7 +477,7 @@ class EngineRecoveryTests(unittest.TestCase):
         failed, *prepared = attempts
         self.assertEqual({job.path: job.state for job in engine.list_jobs()}[failed], "permanent_failure")
 
-        restarted, await_restarted, _ = self.engine(max_file_size_mb=1024 / MIB)
+        restarted, await_restarted, _ = self.engine(max_file_size_mb=1024 / MIB, upload_order="priority")
         restarted.start()
         for path in [*prepared, photo]:
             await_restarted(EventType.UPLOAD_FINISHED, path=path)
@@ -555,7 +555,7 @@ class EngineRecoveryTests(unittest.TestCase):
         encode = self.enterContext(patch.object(VideoCompressor, "compress", side_effect=compress))
         self.enterContext(patch.object(VideoCompressor, "get_video_metadata", return_value=None))
         self.enterContext(patch.object(VideoCompressor, "create_thumbnail", return_value=None))
-        engine, await_event, _ = self.engine(max_file_size_mb=1024 / MIB)
+        engine, await_event, _ = self.engine(max_file_size_mb=1024 / MIB, upload_order="priority")
         self.addCleanup(finish_first.set)
         self.stage(engine, first)
 
@@ -595,7 +595,7 @@ class EngineRecoveryTests(unittest.TestCase):
 
         self.enterContext(patch.object(VideoCompressor, "compress", side_effect=compress))
         self.deliver.side_effect = send
-        engine, await_event, _ = self.engine(max_file_size_mb=1024 / MIB)
+        engine, await_event, _ = self.engine(max_file_size_mb=1024 / MIB, upload_order="priority")
         self.addCleanup(finish_upload.set)
         self.stage(engine, movie)
 

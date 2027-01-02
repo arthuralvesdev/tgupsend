@@ -91,7 +91,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "file_stable_seconds": 10,
     "file_stable_checks": 3,
     "delay_between_uploads": 1,
-    "upload_order": "priority",
+    "upload_order": "folder",
     "excluded_paths": [],
     "upload_workers": 4,
     "caption_template": "",

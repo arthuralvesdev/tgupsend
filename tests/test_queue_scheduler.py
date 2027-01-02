@@ -92,6 +92,42 @@ class QueueSchedulerTests(unittest.TestCase):
         self.assertTrue(self.db.set_parts(vid_b.id, [(vid_b.path, vid_b.size)]))
         self.assertEqual(self.delivery("folder").job.id, vid_b.id)
 
+    def test_strict_folder_skips_delayed_item_only_within_same_folder(self):
+        # Folder A has a direct photo delayed on retry, another ready direct photo, and a ready compressed video.
+        delayed_a, ready_direct_a, vid_a = self.add("a", "01_retry.jpg", "02_ready.jpg", "03_big.mp4")
+        other_b, = self.add("b", "01_other.jpg")
+
+        # Claim delayed_a and move it to retry far in the future; mark vid_a as compressed & staged.
+        self.assertEqual(self.delivery("folder").job.id, delayed_a.id)
+        self.assertTrue(self.db.update(delayed_a.id, "ready"))
+        self.assertTrue(self.db.update(delayed_a.id, "uploading"))
+        self.assertTrue(self.db.update(delayed_a.id, "retry", error="temp", next_attempt=time.time() + 120))
+        # Claim vid_a for encoding (parallel with direct uploads in A) and stage it.
+        enc_a = self.db.claim(DESTINATION, encoding=True, mode="folder")
+        self.assertEqual(enc_a.id, vid_a.id)
+        self.assertTrue(self.db.set_parts(vid_a.id, [(vid_a.path, vid_a.size)]))
+
+        # Ready direct photo in A dispatches immediately (does not stall on delayed_a).
+        self.assertEqual(self.delivery("folder").job.id, ready_direct_a.id)
+        self.finish(ready_direct_a)
+
+        # Ready compressed video in A dispatches next (does not stall on delayed_a).
+        self.assertEqual(self.delivery("folder").job.id, vid_a.id)
+        self.assertTrue(self.db.update(vid_a.id, "ready"))
+        self.assertTrue(self.db.start_part(vid_a.id, 0))
+        self.assertTrue(self.db.confirm_part(vid_a.id, 0, 31))
+
+        # Only delayed_a remains in A -> must WAIT for retry and NEVER cross into Folder B!
+        wait = self.delivery("folder")
+        self.assertIsNone(wait.job)
+        self.assertEqual((wait.reason, wait.path), ("retry", delayed_a.path))
+
+        # Once delayed_a becomes eligible and completes, Folder B starts.
+        self.assertTrue(self.db.retry_job(delayed_a.id))
+        self.assertEqual(self.delivery("folder").job.id, delayed_a.id)
+        self.finish(delayed_a)
+        self.assertEqual(self.delivery("folder").job.id, other_b.id)
+
     def test_strict_folder_direct_only_and_compression_only_and_paused_folder_isolation(self):
         direct_a1, direct_a2 = self.add("direct_only", "a1.jpg", "a2.jpg")
         comp_b, = self.add("compression_only", "b1.mp4")
