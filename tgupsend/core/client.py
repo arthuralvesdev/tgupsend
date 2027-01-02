@@ -428,6 +428,8 @@ class TelegramMTProtoBot:
         *,
         stop_event: threading.Event | None = None,
         checkpoint_store: Any = None,
+        chat_id: Any = None,
+        topic_id: Any = _UNSET,
     ) -> dict[str, int]:
         """Send up to 10 photos as a single Telegram album, returning {operation_id: message_id}."""
         self._check_stop(stop_event)
@@ -454,18 +456,22 @@ class TelegramMTProtoBot:
             item_peer, media = self._run(
                 self._prepare_media(
                     source_path, "photo", op_id, noop_progress, stop_event, None, None,
-                    checkpoint_store=checkpoint_store,
+                    checkpoint_store=checkpoint_store, chat_id=chat_id,
                 ),
                 timeout=self._UPLOAD_TIMEOUT, stop_event=stop_event, last_progress=lambda: last_progress,
             )
             peer = item_peer
             prepared_items.append((op_id, marker, random_id, media, marked_caption, item["before_commit"]))
 
+        effective_topic = self.topic_id if topic_id is _UNSET else topic_id
+        reply_to = types.InputReplyToMessage(reply_to_msg_id=effective_topic) if effective_topic is not None else None
         multi_media = [
             types.InputSingleMedia(media=media, random_id=random_id, message=marked_caption)
             for _, _, random_id, media, marked_caption, _ in prepared_items
         ]
-        request = functions.messages.SendMultiMediaRequest(peer=peer, multi_media=multi_media)
+        request = functions.messages.SendMultiMediaRequest(
+            peer=peer, multi_media=multi_media, reply_to=reply_to,
+        )
         self._check_stop(stop_event)
         for _, _, _, _, _, before_commit in prepared_items:
             try:

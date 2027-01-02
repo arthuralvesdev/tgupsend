@@ -122,7 +122,7 @@ class TestCaptionTemplatesAndAlbums(unittest.TestCase):
             with patch("tgupsend.core.client.TelegramClient", return_value=FakeClient()):
                 bot = TelegramMTProtoBot("123456:SAMPLE", "-100111111111", 987654, "abcdef")
                 self.addCleanup(bot.close)
-                receipts = bot.send_photo_album(album_items)
+                receipts = bot.send_photo_album(album_items, chat_id="-100111111111", topic_id=42)
 
             self.assertEqual(len(receipts), 3)
             for job in jobs:
@@ -132,6 +132,8 @@ class TestCaptionTemplatesAndAlbums(unittest.TestCase):
             multi_reqs = [r for r in sent_requests if isinstance(r, functions.messages.SendMultiMediaRequest)]
             self.assertEqual(len(multi_reqs), 1)
             self.assertEqual(len(multi_reqs[0].multi_media), 3)
+            self.assertIsNotNone(multi_reqs[0].reply_to)
+            self.assertEqual(multi_reqs[0].reply_to.reply_to_msg_id, 42)
 
     def test_settings_dialog_loads_and_persists_caption_and_album_options(self):
         self.addCleanup(set_language, get_language())
